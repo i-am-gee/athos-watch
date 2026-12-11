@@ -36,6 +36,18 @@ bash tools/set-team.sh ABCDE12345 com.你的名字.athos
 - [ ] **1.3 手表开开发者模式**（只能在手表上开，iPhone 的 Watch App 里没有这个开关）
 手表 设置 → 隐私与安全性 → 滚到底 → 开发者模式 → 打开 → 重启 → 点「开启」→ 点「信任」→ 输密码
 
+> 实测：打开后 `devicectl` 立刻认到设备，不需要先在 Mac 上发起配对。详见 `WATCH-PAIRING.md` 9.1。
+
+- [ ] **1.3b 确认能选到手表 scheme**
+
+```bash
+xcodebuild -list -project AthosWatch.xcodeproj   # 要能看到 AthosWatch
+```
+
+> Xcode 自动生成的 scheme 藏在 `xcuserdata` 里、不进版本库，`xcodegen generate` 一次就会丢。
+> 本仓库已把它写进 `project.yml` 的 `schemes:` 段，落成 `xcshareddata/xcschemes/`。
+> 如果 Xcode 里下拉菜单没有 `AthosWatch`，重跑 `xcodegen generate` 并重启 Xcode。
+
 - [ ] **1.4 准备连接状态**
 数据线接 iPhone 并解锁；手表戴在手上保持解锁，**放在充电器上**；两台设备连同一个 Wi-Fi。
 （手表放充电器不是玄学：watchOS 只在充电时才积极同步 App。）
@@ -47,6 +59,30 @@ open AthosWatch.xcodeproj      # scheme 选 AthosPhone，目标选你的 iPhone�
 # 或者纯命令行：
 ./tools/redeploy.sh --dry-run  # 先看它会做什么
 ./tools/redeploy.sh            # 正式装
+```
+
+- [ ] **1.5b 单独装手表 App**（宿主 App 装完之后）
+
+scheme 切到 `AthosWatch`、目标选**手表本身**，⌘R 一次。
+
+**这一步必须走 GUI，不能用命令行替代。** 免费 Personal Team 注册新设备只对 Xcode 开放，
+`xcodebuild -allowProvisioningUpdates` 一律报 `No Accounts`。注册成功的标志是描述文件的
+`ProvisionedDevices` 里出现手表 UDID：
+
+```bash
+security cms -D -i ~/Library/Developer/Xcode/UserData/Provisioning\ Profiles/*.mobileprovision \
+  | plutil -extract ProvisionedDevices json -o - -
+# 期望：["00008301-8880B0CE22D3C02E", "00008130-001211900EF8001C"]
+```
+
+之后可以完全用命令行复核，不必再开 Xcode：
+
+```bash
+W=00008301-8880B0CE22D3C02E
+xcrun devicectl device install app -d $W \
+  ~/Library/Developer/Xcode/DerivedData/AthosWatch-*/Build/Products/Debug-watchos/Athos.app
+xcrun devicectl device process launch -d $W com.kakaqiang.athos.phone.watchkitapp
+xcrun devicectl device capture screenshot -d $W --destination /tmp/watch.png
 ```
 
 - [ ] **1.6 信任开发者证书**
@@ -177,11 +213,15 @@ make export     # 导出录音 + athos-heartbeat.log
 
 | 项 | 结果 | 备注 |
 |---|---|---|
-| ① 首启权限 | | |
-| ② 连接状态 | | |
-| ③ 录音与门控 | | |
-| ④ 传输与删除 | | |
-| ⑤ 转写（引擎） | | |
-| ⑥ 承诺闭环 | | |
-| ⑦ 后台心跳行数 | | |
-| ⑧ 中断恢复 | | |
+| ① 首启权限 | 部分通过 | 手表 App 首屏正常渲染，顶部无报错文案（`/tmp/watch-athos.png`，22:51）。麦克风授权弹窗未观察到——`devicectl` 启动不产生用户交互。iPhone 侧三项权限未逐一核对 |
+| ② 连接状态 | 通道已通，稳定态待测 | 手表侧 `link.log`：`激活完成 state=2`，`可达性变化 reachable=true` 出现 3 次，每次维持 5–6 秒。手机侧 22:52:48 记录 `手表状态变化 paired=true watchApp=true`（装机后才为真）。手机截图仍显示「已配对 · 当前未连接」——见下方说明 |
+| ③ 录音与门控 | 待测 | 需真人抬腕点按，命令行无法注入触摸 |
+| ④ 传输与删除 | 待测 | 依赖 ③ |
+| ⑤ 转写（引擎） | 待测 | 依赖 ③④ |
+| ⑥ 承诺闭环 | 待测 | 依赖 ③⑤ |
+| ⑦ 后台心跳行数 | 待测 | |
+| ⑧ 中断恢复 | 待测 | |
+
+**② 的说明（重要，不是缺陷）**：`devicectl device process launch` 能把 App 进程拉起来（截图能看到界面），但它不带 UI 会话——手表屏幕没有真正点亮，watchOS 在约 6 秒后把 App 判为后台，`isReachable` 随之变 `false`。手机端那句「App 不在前台」是如实反映，符合 `LinkStatusCard` 的设计意图（这一档刻意不写成「连接失败」，避免用户去重配对）。
+
+**所以 ②③…⑧ 的验证必须靠人**：抬腕点亮、App 停在前台，此时手机那行才会变「已连接」。命令行只能验证到「装得上、启得起、会话能激活」这三层。

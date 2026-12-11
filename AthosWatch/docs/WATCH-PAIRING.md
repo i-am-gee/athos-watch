@@ -35,7 +35,7 @@ doesn't include the currently selected device "Luna的Apple Watch"
 
 `xcodebuild` 想自动注册设备时还报 `No Accounts` —— 命令行读不到 Xcode 的账号，iPhone 能构建是因为它早已在 profile 里，不需要新建任何东西。免费 Personal Team 只能在 Xcode 里注册设备，开发者网站的设备管理页不对免费账号开放。
 
-### 9.3 第三个卡点（当前所在）：网络不可达
+### 9.3 第三个卡点（**判断有误，结论见 9.5**）：网络不可达
 
 手表进了设备列表，但隧道建不起来：
 
@@ -60,6 +60,40 @@ ERROR: A connection to this device could not be established. (CoreDeviceError 40
 - 密码别用手表小键盘输，用 iPhone 的 Watch App → 通用 → Wi-Fi。
 
 若手表已连 Wi-Fi 仍不通，则是该网络开了客户端隔离或过滤组播（本机 Wi-Fi 网关 `10.0.109.254` 连 ICMP 都不应答，属典型企业网特征）。对策是让 Mac 开「互联网共享」自建热点，手表连热点，见 4.1 选项 2。
+
+### 9.5 三个卡点全部清除（2026-12-11 22:50）
+
+**9.3 的「网络不可达」判断被推翻。** 网络是通的，失联的真正原因是**手表休眠**。整条链路走通，App 已装进手表并成功启动。
+
+判据取 `ddiServices` —— 它正是 9.3 里报 `RemotePairingError 1001` 的那一步：
+
+```
+$ xcrun devicectl device info ddiServices --device 00008301-8880B0CE22D3C02E
+  • DTDeveloperDiskImageSupport-14.0.0
+  • isUsable: true
+  • isCryptexDDI: true
+  耗时 5.0s
+```
+
+`isCryptexDDI: true` 顺带解释了 9.3 里「`watchOS DeviceSupport` 目录始终没被创建」的疑问：Xcode 26 起 DDI 改走 cryptex 挂载，**那个目录本来就不再创建**，它不是失败信号。之前把它当验收标准，属于看错了指标。
+
+同理 `dns-sd -B _remotepairing._tcp` 只看到 Mac 自己的实例，也不能当作「手表不在线」的证据 —— 该实例是 iPhone 经 USB 隧道广播的，手表走 `localNetwork`，本来就不参与这条广播。
+
+**可复用的成功路径**（每一步都在本机实测过）：
+
+| 步骤 | 命令 | 实测结果 |
+|---|---|---|
+| 1 确认隧道 | `devicectl device info ddiServices -d <watch-udid>` | 5.0 秒返回，`isUsable: true` |
+| 2 GUI 注册设备 | Xcode → scheme `AthosWatch` → 目标选表 → ⌘R | 新生成 profile `12f7f72d…`，`ProvisionedDevices` = `["00008301-…22D3C02E","00008130-…0EF8001C"]` |
+| 3 装机 | `devicectl device install app -d <watch-udid> <…/Debug-watchos/Athos.app>` | `App installed`，落盘 `Application/0A1259A1-92A8-4521-937E-D6C0FB9E4960/` |
+| 4 启动 | `devicectl device process launch -d <watch-udid> com.kakaqiang.athos.phone.watchkitapp` | `Launched application` |
+| 5 截屏验收 | `devicectl device capture screenshot -d <watch-udid> --destination out.png` | 396×484，界面正常 |
+
+第 2 步省不掉。免费 Personal Team 的设备注册只对 Xcode GUI 开放，`xcodebuild -allowProvisioningUpdates` 必报 `No Accounts` —— 这与「账号有没有登进 Xcode」无关，是免费团队的路径限制，用开发者网站的 API Key 也绕不过。
+
+`capture screenshot` 的路径参数是 `--destination`，不是位置参数；写成 `capture screenshot -d <udid> /tmp/x.png` 会报 `Unknown option '--device'`，报错信息具有误导性。
+
+**教训**：watchOS 真机连接卡住时，第一动作是唤醒手表，第二才查网络。手表息屏进低功耗后隧道会静默失败，而 1001 / 4000 的错误文案一律写「网络参数协商超时」，看起来完全像网络故障 —— 本次为此绕了两小时并误判为客户端隔离。
 
 ## 一、先摆事实
 

@@ -31,8 +31,35 @@ struct CommitmentMerger {
         self.parser = parser
     }
 
+    /// 把一句原话切成「一个承诺一个子句」。
+    ///
+    /// 口语里一句话常含两件事：「礼拜五提醒我一下要跟小张见面，然后下周二
+    /// 提醒我一下要参加市政府的演讲。」只按整句合并会得到一条，第二个时间
+    /// 被整段吞掉——实测就是这样丢的。中文逗号本身不表示换事，真正换事的
+    /// 是「然后 / 另外 / 还有」这类连接词，所以切点取连接词。
+    static func clauses(of text: String) -> [String] {
+        let connectors = ["，然后", "，另外", "，还有", "，接着", "，之后", "，再", "，同时", "；", ";"]
+        var pieces = [text]
+        for connector in connectors {
+            pieces = pieces.flatMap { $0.components(separatedBy: connector) }
+        }
+        let cleaned = pieces
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 2 }
+        return cleaned.isEmpty ? [text] : cleaned
+    }
+
     func merge(_ utterance: Utterance, existing: [Commitment]) -> MergeOutcome {
         let parsed = parser.parse(utterance.text, reference: utterance.recordedAt)
+
+        // 0. 打招呼、试音不是承诺。
+        // 录一段「哈喽，你能听到我吗？」就在待办里冒出两条，用户会直接不信这个功能。
+        // 判据同时要求「没有时间词」「没有对方」，避免把「跟小张说你好」也误杀。
+        let greetings = ["哈喽", "喂", "你好", "测试", "能听到", "听得见", "在吗", "听得到"]
+        if parsed.due == nil, parsed.counterparty == nil,
+           greetings.contains(where: { utterance.text.contains($0) }) {
+            return .ignored(reason: "听上去是打招呼或试音，不是承诺")
+        }
 
         // 1. 纯确认
         if parsed.isConfirmation {

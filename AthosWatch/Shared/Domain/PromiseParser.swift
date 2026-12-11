@@ -44,6 +44,10 @@ struct PromiseParser {
         let isReschedule = Self.rescheduleWords.contains { trimmed.contains($0) }
         let isRequestToMe = Self.requestWords.contains { trimmed.contains($0) } && isQuestion
 
+        // 「提醒我一下」表面是祈使句，实际是自我承诺——它不是问句，
+        // 也不该落到「提议」档去等对方点头，否则这条永远进不了提醒事项。
+        let isSelfReminder = ["提醒我", "记得", "别忘了", "别忘记"].contains { trimmed.contains($0) }
+
         var strength: CommitmentStrength = .offer
         if isConfirmation {
             strength = .firm
@@ -51,7 +55,7 @@ struct PromiseParser {
             strength = .tentative
         } else if isQuestion {
             strength = .offer
-        } else if looksLikeFirmCommitment(trimmed) {
+        } else if isSelfReminder || looksLikeFirmCommitment(trimmed) {
             strength = .firm
         }
 
@@ -105,6 +109,24 @@ struct PromiseParser {
             result.removeFirst(subject.count)
             break
         }
+        // 祈使前缀：「提醒我一下要跟小张见面」的动作核心是「跟小张见面」，
+        // 留着「提醒我」会让任务名变成一句指令而不是一件要办的事。
+        // 长前缀必须先匹配，否则「提醒我一下」只会被切掉「提醒我」，剩「一下要…」。
+        // 要反复剥：剥掉「提醒我一下」之后还剩一个「要」，
+        // 一轮只匹配一次会留下「要跟小张见面」这种半成品任务名。
+        var strippedPrefix = true
+        while strippedPrefix {
+            strippedPrefix = false
+            for prefix in ["提醒我一下", "提醒我一次", "提醒一下", "提醒我", "提醒",
+                           "记得", "别忘了", "别忘记", "然后", "另外", "还有", "要"] {
+                if result.hasPrefix(prefix) {
+                    result.removeFirst(prefix.count)
+                    strippedPrefix = true
+                    break
+                }
+            }
+        }
+
         for filler in ["吧", "啊", "呢", "哈", "嘛", "的话", "一下"] {
             result = result.replacingOccurrences(of: filler, with: "")
         }
@@ -118,8 +140,14 @@ struct PromiseParser {
         guard let match = text.firstMatch(#"(?:给|跟|和|向|对)\s*([\u4e00-\u9fa5]{2,4})"#),
               let raw = match.group(1) else { return nil }
 
+        // 动词要尽量全：漏一个就会把动词的尾字吃进人名。
+        // 实测「要跟小张见面」被抽成「小张见」——「见」不在表里，于是被当成名字第三个字。
         let verbBoundary: Set<Character> = ["发", "打", "说", "看", "回", "交", "送", "确", "准",
-                                            "同", "处", "搞", "做", "写", "整", "安", "推", "联", "帮"]
+                                            "同", "处", "搞", "做", "写", "整", "安", "推", "联", "帮",
+                                            "见", "聊", "谈", "问", "提", "寄", "付", "签", "汇", "通",
+                                            "过", "参", "加", "出", "开", "到", "来", "去", "会", "吃",
+                                            "喝", "买", "卖", "借", "还", "接", "约", "请", "找", "等",
+                                            "陪", "商", "定", "核", "复", "转", "带", "拿"]
         var name = ""
         for character in raw {
             if verbBoundary.contains(character) { break }

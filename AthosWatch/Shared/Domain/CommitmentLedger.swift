@@ -29,8 +29,37 @@ struct CommitmentLedger {
     @discardableResult
     mutating func ingest(_ utterance: Utterance) -> MergeOutcome {
         utterances.append(utterance)
-        let outcome = merger.merge(utterance, existing: commitments)
+        // 一句里可能有两件事：逐子句判定，各自建各自的条目。
+        // 仍然只把原句记一条 utterance，子句共享同一段音频与同一个时间点。
+        let pieces = CommitmentMerger.clauses(of: utterance.text)
+        if pieces.count > 1 {
+            var last: MergeOutcome = .ignored(reason: "子句都没有产生条目")
+            for piece in pieces {
+                let one = Utterance(
+                    segmentFile: utterance.segmentFile,
+                    offsetInSegment: utterance.offsetInSegment,
+                    duration: utterance.duration,
+                    recordedAt: utterance.recordedAt,
+                    speaker: utterance.speaker,
+                    text: piece
+                )
+                utterances.append(one)
+                let outcome = merger.merge(one, existing: commitments)
+                apply(outcome, to: one)
+                decisions.append(Decision(utterance: one, outcome: outcome, at: one.recordedAt))
+                last = outcome
+            }
+            return last
+        }
 
+        let outcome = merger.merge(utterance, existing: commitments)
+        apply(outcome, to: utterance)
+        decisions.append(Decision(utterance: utterance, outcome: outcome, at: utterance.recordedAt))
+        return outcome
+    }
+
+    /// 把一个判定结果落到账本上。抽出来是因为一句多任务的路径也要用它。
+    private mutating func apply(_ outcome: MergeOutcome, to utterance: Utterance) {
         switch outcome {
         case .created(let commitment):
             commitments.append(commitment)
@@ -56,9 +85,6 @@ struct CommitmentLedger {
         case .ignored:
             break
         }
-
-        decisions.append(Decision(utterance: utterance, outcome: outcome, at: utterance.recordedAt))
-        return outcome
     }
 
     /// 用户手点「确认」。这一步之后才允许写入提醒事项。

@@ -132,7 +132,7 @@ enum LocalTranscriber {
             }
         }
 
-        let sentences = group(result.bestTranscription.segments)
+        let sentences = mergeUnfinished(group(result.bestTranscription.segments))
         guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
         return Outcome(sentences: sentences, engine: engine)
     }
@@ -165,11 +165,17 @@ enum LocalTranscriber {
 
             let next = index + 1 < segments.count ? segments[index + 1] : nil
             // 三种断句：句末标点、明显停顿、已经太长
-            let endsSentence = segment.substring.last.map { "。！？!?…；;".contains($0) } ?? false
-            let longPause = next.map { $0.timestamp - end > 0.55 } ?? false
-            let tooLong = buffer.count > 40
+            let last = buffer.last
+            let endsSentence = last.map { "。！？!?…；;".contains($0) } ?? false
+            // 以「，、：」结尾说明话还在继续，这种地方绝不断句。
+            let continues = last.map { "，、：,:".contains($0) } ?? false
+            // 0.55 秒太短：真机录音里词与词之间常有半秒以上的自然停顿，
+            // 实测把「…提醒我一下要 / 参加市政府的 / 演讲。」切成三段，
+            // 后两段各自变成没有时间的孤立任务。
+            let longPause = next.map { $0.timestamp - end > 1.2 } ?? false
+            let tooLong = buffer.count > 60
 
-            if endsSentence || longPause || tooLong || next == nil {
+            if endsSentence || next == nil || ((longPause || tooLong) && !continues) {
                 // 标点本身留在句子里，承诺解析器靠它判断疑问句
                 flush()
             } else if needsSpace(buffer, segment.substring) {
@@ -179,6 +185,30 @@ enum LocalTranscriber {
 
         flush()
         return result
+    }
+
+    /// 二次合并：上一句没有句末标点，说明话没说完，接上下一句。
+    ///
+    /// `group` 只能看到停顿与标点，但真实录音里「…提醒我一下要」和
+    /// 「参加市政府的演讲。」之间有 1 秒多的呼吸停顿，属于同一句话。
+    /// 判据不靠时间，靠文本：没有句末标点就不算说完。
+    private static func mergeUnfinished(_ sentences: [Sentence]) -> [Sentence] {
+        var merged: [Sentence] = []
+        for sentence in sentences {
+            if let previous = merged.last,
+               let lastChar = previous.text.last,
+               !"。！？!?…；;".contains(lastChar),
+               sentence.start - (previous.start + previous.duration) < 2.5 {
+                merged[merged.count - 1] = Sentence(
+                    text: previous.text + (needsSpace(previous.text, sentence.text) ? " " : "") + sentence.text,
+                    start: previous.start,
+                    duration: sentence.start + sentence.duration - previous.start
+                )
+            } else {
+                merged.append(sentence)
+            }
+        }
+        return merged
     }
 
     /// 中文按词拼不加空格，英文单词之间要加，否则 "send the quote" 会粘成

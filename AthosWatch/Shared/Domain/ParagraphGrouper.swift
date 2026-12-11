@@ -1,0 +1,124 @@
+import Foundation
+
+/// 把语音识别出来的句子聚成「段落」与「完整句」的纯逻辑。
+///
+/// 单独放到 Shared 里，唯一理由是**可测**：这段规则原本写在手机端的
+/// `LocalTranscriber`（`import Speech`，iOS-only），在 macOS 上编不过，
+/// 于是「一段到底切多长」这种决定产品质量的判断只能靠肉眼看录音。
+/// 它决定的是「待办从多大一段话里抽」，属于语义单元，值得进 `make promises`。
+public struct ParagraphGrouper {
+
+    /// 一句话，时间戳来自 ASR 的分段，不是按字数估的——播放键要真的跳到正确位置。
+    public struct Sentence: Equatable {
+        public let text: String
+        public let start: Double
+        public let duration: Double
+
+        public init(text: String, start: Double, duration: Double) {
+            self.text = text
+            self.start = start
+            self.duration = duration
+        }
+
+        public var end: Double { start + duration }
+    }
+
+    /// 停顿 ≥ 该值算「换话题」。
+    ///
+    /// 1.5 秒太松：真机录音里连换气都算不上 1.5 秒，整场会聚成一大坨，等于没分段。
+    /// 2.0 秒以上基本是人真的停下来了。
+    public var pauseForNewTopic: Double = 2.0
+
+    /// 一段最多几句。没有停顿的连续性发言也要切，否则一段能写到几百字，
+    /// 待办抽取只能看到开头。
+    public var maxSentences: Int = 3
+
+    /// 一段最多几字（中文 140 字已是六七句）。按字符兜底，防止单句极长。
+    public var maxCharacters: Int = 140
+
+    /// 未说完的话最多等多久接下一句
+    public var pauseForUnfinished: Double = 2.5
+
+    public init() {}
+
+    // MARK: - 两次合并
+
+    /// 二次合并：上一句没有句末标点，说明话没说完，接上下一句。
+    ///
+    /// 逐句切分只能看到停顿与标点，但真实录音里「…提醒我一下要」和
+    /// 「参加市政府的演讲。」之间有 1 秒多的呼吸停顿，属于同一句话。
+    /// 判据不靠时间，靠文本：没有句末标点就不算说完。
+    public func mergeUnfinished(_ sentences: [Sentence]) -> [Sentence] {
+        var merged: [Sentence] = []
+        for sentence in sentences {
+            if let previous = merged.last,
+               let lastChar = previous.text.last,
+               !Self.sentenceEnders.contains(lastChar),
+               sentence.start - previous.end < pauseForUnfinished {
+                merged[merged.count - 1] = joined(previous, sentence)
+            } else {
+                merged.append(sentence)
+            }
+        }
+        return merged
+    }
+
+    /// 把句子聚成段落。
+    ///
+    /// 逐句上送会让每句都成为一条独立的待办依据，上下文全丢：一句「参加市政府的」
+    /// 离开「演讲」什么也不是。人换话题的标志是**长停顿**，不是句号——
+    /// 所以按停顿聚段，段内所有句子作为整体交给待办抽取。
+    ///
+    /// 三个约束缺一不可：停顿到点换段、句数封顶、字数封顶。
+    public func group(_ sentences: [Sentence]) -> [Sentence] {
+        var paragraphs: [Sentence] = []
+        for sentence in sentences {
+            guard let previous = paragraphs.last else {
+                paragraphs.append(sentence)
+                continue
+            }
+            let gap = sentence.start - previous.end
+            let sentencesSoFar = previous.text.reduce(into: 0) { count, char in
+                if Self.sentenceEnders.contains(char) { count += 1 }
+            }
+            let tooLong = previous.text.count + sentence.text.count > maxCharacters
+            if gap < pauseForNewTopic, sentencesSoFar < maxSentences, !tooLong {
+                paragraphs[paragraphs.count - 1] = joined(previous, sentence)
+            } else {
+                paragraphs.append(sentence)
+            }
+        }
+        return paragraphs
+    }
+
+    // MARK: - 文本拼接
+
+    /// 句末标点集合。用 `Set<Character>` 而不是 `CharacterSet`：后者只认 Unicode
+    /// 标量，判断「这个字的最后一个字符是不是句号」时要来回转换，容易写成 bug。
+    public static let sentenceEnders: Set<Character> = Set("。！？!?…；;")
+
+    private func joined(_ first: Sentence, _ second: Sentence) -> Sentence {
+        let separator = Self.needsSpace(first.text, second.text) ? " " : ""
+        return Sentence(
+            text: first.text + separator + second.text,
+            start: first.start,
+            duration: second.end - first.start
+        )
+    }
+
+    /// 中文直接拼，英文和数字之间要留空格，否则「发给 Benson」会变成「发给Benson」。
+    public static func needsSpace(_ previous: String, _ next: String) -> Bool {
+        guard let left = previous.unicodeScalars.last,
+              let right = next.unicodeScalars.first else { return false }
+        return !isCJK(left) && !isCJK(right)
+    }
+
+    private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x3000...0x303F, 0x4E00...0x9FFF, 0xFF00...0xFFEF:
+            return true
+        default:
+            return false
+        }
+    }
+}

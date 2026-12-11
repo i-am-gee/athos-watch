@@ -265,6 +265,15 @@ final class WatchLink: NSObject, ObservableObject {
     /// 把一个段推给手机。`transferFile` 不要求对端在线，
     /// 手机会在可达时收到——这正是我们要的语义，所以这里不判断 reachable。
     private func readInfo(_ url: URL) -> SegmentDescriptor? {
+        // 「正在写」占位优先级最高，先于任何时间启发式。
+        //
+        // 切片按 10 分钟收尾后，同一片会长时间开着而不被修改（会议里大段静默时
+        // 根本不写盘）。下面那条「mtime 闲置 5 分钟以上就当残留补发」会因此误判：
+        // 把没有 moov 的活文件发出去，手机打开失败，收到落地回执后手表还会删原件。
+        guard !FileManager.default.fileExists(atPath: url.appendingPathExtension("writing").path) else {
+            return nil
+        }
+
         let sidecar = url.deletingPathExtension().appendingPathExtension("json")
         let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
 

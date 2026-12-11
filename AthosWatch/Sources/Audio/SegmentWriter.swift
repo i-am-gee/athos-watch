@@ -35,10 +35,31 @@ final class SegmentWriter {
             commonFormat: .pcmFormatFloat32,
             interleaved: false
         )
+        // 「这段正在写」的占位文件。
+        //
+        // 切片改成 10 分钟一片后，一个文件会长时间开着而**不**被修改：会议里
+        // 大段静默时不写盘，mtime 就停在原地。发送侧原来是靠「mtime 闲置 5 分钟
+        // 以上就当残留补发」兜底的，这条规则现在会误判——把正在写的活文件发出去，
+        // 而它没有 moov，手机打开即失败，收到落地回执后手表还会删原件。
+        // 所以用占位文件显式表达「有人在写」，比任何时间启发式都可靠。
+        FileManager.default.createFile(atPath: markerURL.path, contents: nil)
         self.scratch = AVAudioPCMBuffer(
             pcmFormat: format,
             frameCapacity: AVAudioFrameCount(format.sampleRate * flushSeconds)
         )
+    }
+
+    /// 写入占位文件。`close()` 删除它，`start()` 清扫上次被强杀的残留。
+    var markerURL: URL { url.appendingPathExtension("writing") }
+
+    /// 启动时清扫占位文件。新进程里不可能有打开的 writer，所有残留都是
+    /// 上次被系统杀掉的痕迹——不清掉，那些分片会被发送侧永久当成「正在写」，
+    /// 永远等不到补发，白占手表存储。
+    static func sweepStaleMarkers(in directory: URL) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names where name.hasSuffix(".writing") {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
     }
 
     func write(_ buffer: AVAudioPCMBuffer) {
@@ -91,6 +112,10 @@ final class SegmentWriter {
         MP4Compactor.compact(url: url)
         let info = SegmentInfo(url: url, startedAt: startedAt, duration: duration, bytes: byteSize)
         SegmentInfo.writeSidecar(info)
+        // 顺序要紧：先写完 sidecar 再摘占位文件。反过来的话，发送侧可能在
+        // 「占位已摘、sidecar 还没落」的空隙里读到无元数据的分片，退到「从文件
+        // 名猜时长」的老路径。先写后摘，摘的那一刻文件一定是完整的。
+        try? FileManager.default.removeItem(at: markerURL)
         return info
     }
 

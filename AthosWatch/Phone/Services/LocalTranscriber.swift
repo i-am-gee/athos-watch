@@ -29,13 +29,24 @@ enum LocalTranscriber {
         return made
     }
 
-    struct Sentence {
-        let text: String
-        /// 这句话在音频里的起点（秒）。来自 `SFTranscriptionSegment.timestamp`，
-        /// 不是按字数估的——首页那个播放键要靠它真的跳到正确位置。
-        let start: Double
-        let duration: Double
+    /// 句子模型与聚段规则都在 `Shared/Domain/ParagraphGrouper.swift`。
+    /// 放在那边是为了能在 macOS 上跑用例——本文件 `import Speech`，macOS 编不过，
+    /// 规则留在这里就永远进不了 `make promises`。
+    typealias Sentence = ParagraphGrouper.Sentence
+
+    private static let grouper = ParagraphGrouper()
+
+    /// 调试用语言开关：`-locale en-US`。
+    ///
+    /// 存在的理由很具体——要验证「10 分钟长片会不会被识别引擎截断」，
+    /// 手边只有英文语音包（中文语音没下载，`say` 只吐出 10 毫秒静音）。
+    /// 而 SFSpeech 的时长上限与语种无关，用英文能验同一件事。
+    private static var debugLocale: Locale? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: "-locale"), index + 1 < args.count else { return nil }
+        return Locale(identifier: args[index + 1])
     }
+
 
     struct Outcome {
         let sentences: [Sentence]
@@ -78,7 +89,8 @@ enum LocalTranscriber {
 
     // MARK: 转写
 
-    static func transcribe(url: URL, locale: Locale = Locale(identifier: "zh-CN")) async throws -> Outcome {
+    static func transcribe(url: URL, locale: Locale? = nil) async throws -> Outcome {
+        let locale = locale ?? debugLocale ?? Locale(identifier: "zh-CN")
         guard await requestAuthorization() else { throw TranscribeError.unauthorized }
 
         // 一次失败就重试一次。系统识别器偶尔会在上一个 task 的资源
@@ -132,7 +144,7 @@ enum LocalTranscriber {
             }
         }
 
-        let sentences = groupTopics(mergeUnfinished(group(result.bestTranscription.segments)))
+        let sentences = grouper.group(grouper.mergeUnfinished(group(result.bestTranscription.segments)))
         guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
         return Outcome(sentences: sentences, engine: engine)
     }
@@ -178,7 +190,7 @@ enum LocalTranscriber {
             if endsSentence || next == nil || ((longPause || tooLong) && !continues) {
                 // 标点本身留在句子里，承诺解析器靠它判断疑问句
                 flush()
-            } else if needsSpace(buffer, segment.substring) {
+            } else if ParagraphGrouper.needsSpace(buffer, segment.substring) {
                 buffer += " "
             }
         }
@@ -187,63 +199,4 @@ enum LocalTranscriber {
         return result
     }
 
-    /// 把句子聚成「一个话题一段」。
-    ///
-    /// 逐句上送会让每句都成为一条独立的待办依据，上下文全丢：一句「参加市政府的」
-    /// 离开「演讲」什么也不是。人换话题的标志是**长停顿**，不是句号——
-    /// 所以按停顿聚段，段内所有句子作为整体交给待办抽取。
-    /// 阈值 1.5 秒：小于它是句内换气，大于它才是换了话题。
-    private static func groupTopics(_ sentences: [Sentence]) -> [Sentence] {
-        var topics: [Sentence] = []
-        for sentence in sentences {
-            if let previous = topics.last,
-               sentence.start - (previous.start + previous.duration) < 1.5 {
-                topics[topics.count - 1] = Sentence(
-                    text: previous.text + (needsSpace(previous.text, sentence.text) ? " " : "") + sentence.text,
-                    start: previous.start,
-                    duration: sentence.start + sentence.duration - previous.start
-                )
-            } else {
-                topics.append(sentence)
-            }
-        }
-        return topics
-    }
-
-    /// 二次合并：上一句没有句末标点，说明话没说完，接上下一句。
-    ///
-    /// `group` 只能看到停顿与标点，但真实录音里「…提醒我一下要」和
-    /// 「参加市政府的演讲。」之间有 1 秒多的呼吸停顿，属于同一句话。
-    /// 判据不靠时间，靠文本：没有句末标点就不算说完。
-    private static func mergeUnfinished(_ sentences: [Sentence]) -> [Sentence] {
-        var merged: [Sentence] = []
-        for sentence in sentences {
-            if let previous = merged.last,
-               let lastChar = previous.text.last,
-               !"。！？!?…；;".contains(lastChar),
-               sentence.start - (previous.start + previous.duration) < 2.5 {
-                merged[merged.count - 1] = Sentence(
-                    text: previous.text + (needsSpace(previous.text, sentence.text) ? " " : "") + sentence.text,
-                    start: previous.start,
-                    duration: sentence.start + sentence.duration - previous.start
-                )
-            } else {
-                merged.append(sentence)
-            }
-        }
-        return merged
-    }
-
-    /// 中文按词拼不加空格，英文单词之间要加，否则 "send the quote" 会粘成
-    /// "sendthequote"，承诺解析器里的动词表就一个都匹配不上。
-    private static func needsSpace(_ buffer: String, _ next: String) -> Bool {
-        guard let last = buffer.unicodeScalars.last, let first = next.unicodeScalars.first else { return false }
-        return !isCJK(last) && !isCJK(first)
-    }
-
-    private static func isCJK(_ scalar: Unicode.Scalar) -> Bool {
-        (0x4E00...0x9FFF).contains(scalar.value)
-            || (0x3000...0x303F).contains(scalar.value)
-            || (0xFF00...0xFFEF).contains(scalar.value)
-    }
 }

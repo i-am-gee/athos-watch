@@ -127,3 +127,79 @@ if clockFailures > 0 {
     exit(1)
 }
 print("时长格式全部通过")
+
+// MARK: - 切片边界（每 10 分钟一片，静默不收片）
+
+// 这一节专门盯住两条容易被改回去的规则：
+//   1. 静默只「暂停写盘」，**不许**发 `.rotated`（那是收片信号，一收就传手机）
+//   2. 切片按时钟走，满 10 分钟必发 `.rotated`，哪怕这 10 分钟里大半是静默
+//
+// 造一段 700 秒的信号：每 30 秒说 10 秒，其余静默 —— 说话只占 1/3。
+// 若切片仍按「累计说话时长」计时，第一次 `.rotated` 会落在 600/0.333 ≈ 1800 秒
+// 之后，这个用例就会失败。这正是要防的回归。
+
+print("---------------------------------------------")
+print("切片边界（10 分钟一片，静默只暂停不收片）：")
+
+let chunkConfig = SonicGateConfig()
+let chunkGate = SonicGate(config: chunkConfig)
+let chunkTotalSeconds: Double = 700
+var chunkTime: Double = 0
+var rotations: [Double] = []
+var closes = 0
+var sawChunkResetToZero = false
+var previousChunkSeconds: Double = 0
+
+// 复用 makeFrame 的语音段判据，但换成每 30 秒响 10 秒的长周期
+func chunkFrame(at time: Double) -> [Float] {
+    var frame = [Float](repeating: 0, count: frameCount)
+    let phase = time.truncatingRemainder(dividingBy: 30)
+    let inSpeech = phase >= 10 && phase < 20
+    for index in 0..<frameCount {
+        let t = time + Double(index) / sampleRate
+        if inSpeech {
+            let value = 0.05 * sin(2 * Double.pi * 200 * t) + 0.03 * sin(2 * Double.pi * 700 * t)
+            frame[index] = Float(value) + 0.0005 * noise()
+        } else {
+            frame[index] = 0.0008 * noise()
+        }
+    }
+    return frame
+}
+
+while chunkTime < chunkTotalSeconds {
+    let event = chunkGate.process(frame: chunkFrame(at: chunkTime), sampleRate: sampleRate)
+    switch event {
+    case .rotated(let reading):
+        rotations.append(chunkTime + frameDuration)
+        previousChunkSeconds = reading.chunkSeconds
+        sawChunkResetToZero = reading.chunkSeconds == 0
+    case .closed:
+        closes += 1
+    default:
+        break
+    }
+    chunkTime += frameDuration
+}
+
+var chunkFailures = 0
+func check(_ ok: Bool, _ text: String) {
+    if !ok { chunkFailures += 1 }
+    print("  \(ok ? "PASS" : "FAIL")  \(text)")
+}
+
+check(rotations.count == 1, "700 秒里只切一次（实际 \(rotations.count) 次）")
+if let first = rotations.first {
+    check(abs(first - 600) < 0.05, "切点在 600 秒（实际 \(String(format: "%.2f", first)) 秒）")
+}
+check(sawChunkResetToZero, "切完 chunkSeconds 归零")
+// 说话只占 1/3，却有 100 多秒的静默收场事件：它们一个都不许被当成收片
+check(closes > 5, "静默确实产生了 \(closes) 次收场事件（用于证明下面这条不是空跑）")
+
+print("---------------------------------------------")
+if chunkFailures > 0 {
+    print("切片边界有 \(chunkFailures) 项不符")
+    exit(1)
+}
+print("切片边界全部通过")
+

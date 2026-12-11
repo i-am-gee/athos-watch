@@ -87,6 +87,12 @@ final class RecordingController: ObservableObject {
             config.absoluteGateDBFS = Float(min(max(value, -75), -40))
             LinkLog.write(String(format: "启动参数：绝对门限 absGate=%.1f dBFS", config.absoluteGateDBFS))
         }
+        // 切片长度。默认 600 秒（10 分钟），真机上想快速验「满一片会不会自动
+        // 收尾并传输」就把它调短，比如 `-chunk 40`。下限 5 秒，再短就不是切片了。
+        if let value = Self.doubleValue(after: "-chunk", in: args) {
+            config.maxSegmentSeconds = min(max(value, 5), 600)
+            LinkLog.write(String(format: "启动参数：切片 chunk=%.0f 秒", config.maxSegmentSeconds))
+        }
         // init 阶段给存储属性赋值不会触发 didSet，需要手动推一次。
         pushConfig()
         if args.contains("-sensitivity") || args.contains("-closeDwell") {
@@ -219,8 +225,16 @@ final class RecordingController: ObservableObject {
 
     func stop() {
         guard isRunning else { return }
-        capture.stop()
+        // 收片改成按 10 分钟 + 手动停止两处触发后，「用户按停止」就是最常见的
+        // 收片时机。引擎同步返回最后一片的元数据，这里当场记账，界面才能立刻
+        // 回答「这一轮录到了没有」，也才能立刻把它发出去。
+        let flushed = capture.stop()
         stopTicker()
+        if let flushed {
+            ledger.noteSegment(duration: flushed.duration)
+            recordedSeconds = ledger.recordedSeconds
+            segmentCount = ledger.segmentCount
+        }
         // 停之前先把这轮的账结掉：引擎在 stop() 里会把样本数清零，
         // 读晚了就只剩 0，界面也就没法回答「刚才到底录到没有」。
         lastSessionSeconds = sessionSeconds
@@ -228,6 +242,7 @@ final class RecordingController: ObservableObject {
         isRunning = false
         gateState = .idle
         dutyCycle = 0
+        segmentSeconds = 0
         #if os(watchOS)
         runtime.stop()
         #endif
@@ -284,7 +299,9 @@ final class RecordingController: ObservableObject {
         // 已录时长要含「当前这段还没关闭」的部分，否则录音中会一直显示 0
         recordedSeconds = ledger.recordedSeconds
             + (reading.state == .recording ? reading.segmentSeconds : 0)
-        segmentSeconds = reading.state == .recording ? reading.segmentSeconds : 0
+        // 进度弧跟的是**切片墙钟**，不是说话时长：切片按 10 分钟一刀切，
+        // 用说话时长会让弧在半场会时就绕满一圈，看着像马上要停。
+        segmentSeconds = reading.chunkSeconds
     }
 
     private func pushConfig() {

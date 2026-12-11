@@ -105,6 +105,10 @@ final class AudioCaptureEngine {
         converter = conv
         preRollLimitFrames = AVAudioFramePosition(1.5 * targetFormat.sampleRate)
 
+        // 上次被强杀留下的「正在写」占位必须在这里清掉：新进程里没有 writer，
+        // 留着它们等于把这些分片判成永远发不出去，白占手表存储。
+        SegmentWriter.sweepStaleMarkers(in: directory)
+
         input.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
             self?.handle(buffer: buffer, targetFormat: targetFormat)
         }
@@ -122,7 +126,17 @@ final class AudioCaptureEngine {
         Self.writeHeartbeat("session start")
     }
 
-    func stop() {
+    /// 停止采集，并**同步**收尾当前切片。
+    ///
+    /// 返回值是最后一片的元数据。这里必须同步返回而不是走 `onSegment` 回调：
+    /// 调用方（`RecordingController.stop()`）紧接着就要判断「这一轮到底录到没有」，
+    /// 异步回调赶到之前它只能看到旧计数，于是明明录了一大段却报「没听到人声」。
+    ///
+    /// 更要紧的是：切片改按 10 分钟收尾后，**用户按下停止就是最常见的收片时机**。
+    /// 之前 `flushWriter()` 只 close 不返回 info，最后一片永远不会登记、不会传，
+    /// 等于每次手动停止都丢一段。
+    @discardableResult
+    func stop() -> SegmentInfo? {
         if engine.isRunning {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -130,11 +144,12 @@ final class AudioCaptureEngine {
         Self.writeHeartbeat("session stop frames=\(processedFrames)")
         processedFrames = 0
         framesSinceHeartbeat = 0
-        flushWriter()
+        let flushed = finishOpenChunk()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         gate.reset()
         preRoll.removeAll()
         preRollFrames = 0
+        return flushed
     }
 
     /// 被来电等中断抢占后恢复。不重建 tap，只重启引擎。
@@ -181,14 +196,16 @@ final class AudioCaptureEngine {
                 flushPreRollThenOpenSegment(format: converted.format)
                 recordedInThisBuffer = true
             case .closed:
-                Self.trace("gate closed")
+                Self.trace("gate closed（只暂停写盘，不收片）")
+                // 不再 closeSegment()。收片（关文件 → 触发传输 → 手机转写）
+                // 只发生在切片满 10 分钟或用户手动停止时，见 `.rotated` 与 `stop()`。
+                // 之前在这里收片，等于每静默 45 秒就发半句话给手机去转写，
+                // 待办只能从碎片里抽，这就是「仍然马上转写并传过去」的来源。
                 recordedInThisBuffer = true
-                closeSegment()
             case .rotated:
-                Self.trace("gate rotated")
+                Self.trace("gate rotated（满一片，收尾并开新片）")
                 recordedInThisBuffer = true
-                closeSegment()
-                openSegment(format: converted.format)
+                rotateChunk(format: converted.format)
             case .level:
                 break
             }
@@ -325,10 +342,25 @@ final class AudioCaptureEngine {
 
         writerQueue.async { [weak self] in
             guard let self else { return }
-            self.openSegmentLocked(format: format)
+            // **关键**：同一片里反复开口（说一段 → 静默 → 接着说）不能新建文件。
+            // 之前无条件 openSegmentLocked，而它第一件事是 `writer?.close()`，
+            // 于是每次重新开口都把前一半音频关进一个不再有人认领的文件里。
+            if self.writer == nil {
+                self.openSegmentLocked(format: format)
+            }
             for buffer in buffered {
                 self.writer?.write(buffer)
             }
+        }
+    }
+
+    /// 满一片：收尾当前文件（触发 `onSegment` → 传输 → 手机转写），
+    /// 若此刻正在说话则顺手开新片，让下一分钟的内容直接进新文件。
+    private func rotateChunk(format: AVAudioFormat) {
+        let stillRecording = gate.state == .recording
+        closeSegment()
+        if stillRecording {
+            openSegment(format: format)
         }
     }
 
@@ -381,10 +413,17 @@ final class AudioCaptureEngine {
         }
     }
 
-    private func flushWriter() {
-        writerQueue.sync {
-            _ = self.writer?.close()
+    /// 同步收尾当前切片并返回元数据。时长 < 0.5 秒的当作噪声，删掉不登记。
+    private func finishOpenChunk() -> SegmentInfo? {
+        writerQueue.sync { () -> SegmentInfo? in
+            guard let finished = self.writer else { return nil }
+            let info = finished.close()
             self.writer = nil
+            guard info.duration >= 0.5 else {
+                try? FileManager.default.removeItem(at: info.url)
+                return nil
+            }
+            return info
         }
     }
     // MARK: - 合成信号（仅模拟器验证用）

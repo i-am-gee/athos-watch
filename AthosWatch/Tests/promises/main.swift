@@ -188,9 +188,60 @@ check("结论句包含关键数字", review.headline.contains("3 条") && review
 
 print()
 print("---------------------------------------------")
+print("段落聚段（ParagraphGrouper）：")
+
+// 三条规则各自单独验一遍。它们决定「待办从多大一段话里抽」，
+// 一旦被改回去，待办就会退回「一句一条、上下文全丢」的老样子。
+let grouper = ParagraphGrouper()
+
+func sentences(_ items: [(String, Double, Double)]) -> [ParagraphGrouper.Sentence] {
+    items.map { ParagraphGrouper.Sentence(text: $0.0, start: $0.1, duration: $0.2) }
+}
+
+// 1. 停顿 < 2.0 秒 → 同一段
+let tight = grouper.group(sentences([
+    ("我周五前把报价发给小李。", 0, 2),
+    ("顺便跟他说下周二开会。", 2.5, 2),
+]))
+check("小停顿并成一段", tight.count == 1, "实际 \(tight.count) 段")
+check("并段后文本首尾相连", tight.first?.text == "我周五前把报价发给小李。顺便跟他说下周二开会。",
+      tight.first?.text ?? "-")
+
+// 2. 停顿 ≥ 2.0 秒 → 换段
+let loose = grouper.group(sentences([
+    ("我周五前把报价发给小李。", 0, 2),
+    ("另外市政府的演讲你准备一下。", 6, 3),
+]))
+check("大停顿切成两段", loose.count == 2, "实际 \(loose.count) 段")
+
+// 3. 一段最多 3 句：连着说五句、中间没有停顿也要切
+let runOn = grouper.group(sentences([
+    ("第一句。", 0, 1), ("第二句。", 1.2, 1), ("第三句。", 2.4, 1),
+    ("第四句。", 3.6, 1), ("第五句。", 4.8, 1),
+]))
+check("连续五句必须切开", runOn.count >= 2, "实际 \(runOn.count) 段")
+check("每段不超过 3 句", runOn.allSatisfy { $0.text.reduce(into: 0) { n, c in if "。".contains(c) { n += 1 } } <= 3 },
+      runOn.map(\.text).joined(separator: " | "))
+
+// 4. 未说完的话要接上：上一句没有句末标点，即使隔了 2 秒也算同一句
+let unfinished = grouper.mergeUnfinished(sentences([
+    ("提醒我一下要", 0, 1.5),
+    ("参加市政府的演讲。", 3.5, 2),
+]))
+check("没标点的句子接上下一句", unfinished.count == 1, "实际 \(unfinished.count) 句")
+check("接上后整句完整", unfinished.first?.text == "提醒我一下要参加市政府的演讲。",
+      unfinished.first?.text ?? "-")
+
+// 5. 英文之间要留空格，中文不加
+check("英文单词间加空格", ParagraphGrouper.needsSpace("send the", "quote"))
+check("中文之间不加空格", !ParagraphGrouper.needsSpace("发给", "小李"))
+
+print()
+print("---------------------------------------------")
 if failures == 0 {
     print("全部通过（\(checks) 项）")
 } else {
     print("\(failures)/\(checks) 项不符")
     exit(1)
 }
+

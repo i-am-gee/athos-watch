@@ -100,7 +100,9 @@ final class WatchLink: NSObject, ObservableObject {
 
         // 先把「交出去很久却没回执」的段撤回，再列目录——
         // 顺序反了的话，这一轮就会把它们当成已发送直接跳过。
-        reviveStaleSends(olderThan: 600)
+        // 180 秒：正常回执几秒内就到，超过这个时长还没有回执基本可判定没送到。
+        // 不能设太长——上一版 600 秒，真机上「发出去没回执」的段要干等 10 分钟。
+        reviveStaleSends(olderThan: 180)
 
         let files = ((try? FileManager.default.contentsOfDirectory(
             at: SegmentInfo.directory,
@@ -275,6 +277,17 @@ final class WatchLink: NSObject, ObservableObject {
                 bytes: info.bytes
             )
         }
+
+        // 到这儿说明 sidecar 不存在。`SegmentWriter.close()` 的顺序是先 compact
+        // 再写 sidecar，所以「没有 sidecar」= 这一段还没收尾，很可能正在写入。
+        // 正在写的 m4a 没有 moov，发出去就是一段打不开的残 file——而手机只要
+        // 写盘成功就会回落地回执，手表收到回执立刻删原件，音频就这么没了。
+        // 实测 23:19 那段 336KB 正是如此：手机报「识别失败：Cannot Open」。
+        // 因此只有「很久没被改过」的才当作强杀残留补发。
+        let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate
+        let idleSeconds = modified.map { Date().timeIntervalSince($0) } ?? .greatestFiniteMagnitude
+        guard idleSeconds > 300 else { return nil }
 
         // sidecar 没写出来（上一次被强杀）也不能把这段永远留在手表里：
         // 从文件名和文件本身恢复出可用的元数据，照发。

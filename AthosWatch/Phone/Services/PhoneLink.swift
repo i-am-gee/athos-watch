@@ -463,8 +463,39 @@ extension PhoneLink: WCSessionDelegate {
     }
 
     nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
-        let copied = file
-        Task { @MainActor in self.handle(file: copied) }
+        // 必须在这个回调返回前把文件搬走。系统只保证临时文件在回调期间存在，
+        // 一旦返回随时清理。原来写的是 `Task { @MainActor in handle(file:) }`，
+        // 主线程一忙，任务真正跑起来时源文件已经没了——真机日志里的
+        // `source=false` + `NSCocoaErrorDomain#4` 就是这么来的，而且时好时坏，
+        // 因为这是一场竞态。
+        let metadata = file.metadata ?? [:]
+        let raw = metadata[LinkKey.payload] as? Data
+        let descriptor = raw.flatMap { LinkPayload.unpack($0, as: SegmentDescriptor.self) }
+        let source = file.fileURL
+        let identifier = descriptor?.id ?? source.lastPathComponent
+
+        var copyError: NSError?
+        let target = PhoneStorage.received.appendingPathComponent(identifier)
+        if descriptor != nil {
+            do {
+                try? FileManager.default.removeItem(at: target)
+                try FileManager.default.copyItem(at: source, to: target)
+            } catch {
+                copyError = error as NSError
+            }
+        }
+
+        let error = copyError
+        Task { @MainActor in
+            guard let descriptor, error == nil else {
+                let detail = error.map { "\($0.domain)#\($0.code) \($0.localizedDescription)" }
+                    ?? "解不出段信息"
+                let sourceExists = FileManager.default.fileExists(atPath: source.path)
+                LinkLog.write("手机：拷贝失败 \(identifier) → \(detail)  source=\(sourceExists) srcPath=\(source.path)")
+                return
+            }
+            self.accept(descriptor: descriptor, at: target)
+        }
     }
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {

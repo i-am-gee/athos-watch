@@ -106,3 +106,14 @@ schemes:
       config: Debug
     archive:
       config: Release
+  # 手表要单独一个 scheme 才能把运行目标选到真手表。
+  # 之前只靠 Xcode 的自动 scheme，它存在 xcuserdata 里、不进版本库，
+  # 换个 clone 或重生成工程就消失，GUI 里也就选不到了。
+  AthosWatch:
+    build:
+      targets:
+        AthosWatch: all
+    run:
+      config: Debug
+    archive:
+      config: Release

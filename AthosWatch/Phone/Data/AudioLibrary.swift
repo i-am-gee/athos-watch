@@ -59,12 +59,12 @@ final class AudioLibrary: ObservableObject {
     private var records: [String: TranscriptRecord] = [:]
     private var failures: [String: String] = [:]
 
-    var inbox: URL {
-        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Inbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        return directory
-    }
+    /// 与 `PhoneLink` 写盘用的是同一个目录。
+    ///
+    /// 两处各写一份路径，改一处忘另一处就会「文件在盘上、列表是空的」——
+    /// 接收目录从 Inbox 改名 Received 时就踩了这个，用户看到的就是
+    /// 「录音没传到手机」。现在统一从这里取。
+    var inbox: URL { PhoneStorage.received }
 
     private var recordsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -293,4 +293,25 @@ final class AudioLibrary: ObservableObject {
         formatter.dateFormat = "M 月 d 日 HH:mm"
         return formatter
     }()
+}
+
+/// 手机端落盘目录的唯一真源。
+///
+/// 名字绝不能是 `Inbox`：iOS 把 `Documents/Inbox` 当作 WCSession 自己的投递区，
+/// 里面会出现 `com.apple.watchconnectivity/<UUID>/FileMetadata/contents.index`。
+/// 往同一目录写自有文件会报「没权限写入 Inbox」，真机上正是这个错误让三段音频全部落盘失败。
+enum PhoneStorage {
+    static var received: URL {
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Received", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            } catch {
+                let ns = error as NSError
+                LinkLog.write("手机：Received 建目录失败 → \(ns.domain)#\(ns.code) \(ns.localizedDescription)")
+            }
+        }
+        return directory
+    }
 }

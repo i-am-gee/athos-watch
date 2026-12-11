@@ -78,25 +78,8 @@ final class PhoneLink: NSObject, ObservableObject {
 
     private override init() { super.init() }
 
-    var inbox: URL {
-        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            // 不能叫 "Inbox"：iOS 把 `Documents/Inbox` 当 WCSession 投递区自己管，
-            // 里面会生成 `com.apple.watchconnectivity/<UUID>/FileMetadata/contents.index`。
-            // 我们往同一个目录写自己的文件，就出现了「没权限写入 Inbox」这种
-            // 看起来完全说不通的错误。
-            .appendingPathComponent("Received", isDirectory: true)
-        // 这里原来是 try?：建目录失败会被吞掉，后面才以「文件不存在 / 没权限」
-        // 的形式在别处报错，查起来完全指错方向。宁可多写一行日志。
-        if !FileManager.default.fileExists(atPath: directory.path) {
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            } catch {
-                let ns = error as NSError
-                LinkLog.write("手机：Inbox 建目录失败 → \(ns.domain)#\(ns.code) \(ns.localizedDescription)")
-            }
-        }
-        return directory
-    }
+    /// 唯一真源在 `PhoneStorage`：`AudioLibrary` 读列表用的也是它。
+    var inbox: URL { PhoneStorage.received }
 
     func activate() {
         guard WCSession.isSupported() else {

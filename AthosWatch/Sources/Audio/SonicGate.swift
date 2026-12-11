@@ -16,8 +16,12 @@ public struct SonicGateConfig: Sendable {
     /// 收场需要连续静音该时长，防止句子间的自然停顿把录音切碎
     public var closeDwellSeconds: Double = 2.0
 
-    /// 绝对静音门限。低于此值无论噪声底多低都不开，用于压制极安静的稳态底噪
-    public var absoluteGateDBFS: Float = -55
+    /// 绝对静音门限。低于此值无论噪声底多低都不开，用于压制极安静的稳态底噪。
+    ///
+    /// 从 -55 调到 -60 是实测结论：真机手表的说话段 RMS 只有 -49 左右、
+    /// 峰值 -32，而 -55 的绝对门限让它必须在「很响」时才开门。门限按 RMS 比，
+    /// 而人对音量的感受接近峰值，两者差约 10 dB——这就是「要喊才触发」的来源。
+    public var absoluteGateDBFS: Float = -60
 
     /// 单段最长时长，超过则切段。
     /// 定这个值的真正理由是「强杀损失上界」：MP4 的 moov 只在文件关闭时才落盘，
@@ -117,8 +121,8 @@ public final class SonicGate {
 
         updateNoiseFloor(with: level)
 
-        let openAt = max(noiseFloorDBFS + config.openAboveFloorDB, config.absoluteGateDBFS)
-        let closeAt = max(noiseFloorDBFS + config.closeBelowFloorDB, config.absoluteGateDBFS - 8)
+        let openAt = currentOpenAt
+        let closeAt = currentCloseAt
 
         switch state {
         case .idle:
@@ -156,14 +160,30 @@ public final class SonicGate {
         return .level(makeReading(level: level, zcr: zcr))
     }
 
+    // MARK: - 阈值口径
+
+    /// 开场阈值。相对噪声底，但不低于绝对门限。
+    private var currentOpenAt: Float {
+        max(noiseFloorDBFS + config.openAboveFloorDB, config.absoluteGateDBFS)
+    }
+
+    /// 收场阈值 = 开场阈值减去迟滞宽度。
+    ///
+    /// 不能自己再套一层绝对下限：原来写 `max(floor+6, absGate-8)`，绝对门限一旦
+    /// 下调，收场值就被拽到环境噪声（实测 RMS -68）以下，门开了再也关不上——
+    /// 真机上出现过 59 秒一整段、以及「要喊才触发」的连带效应。
+    private var currentCloseAt: Float {
+        currentOpenAt - (config.openAboveFloorDB - config.closeBelowFloorDB)
+    }
+
     // MARK: - 内部
 
     private func makeReading(level: Float, zcr: Double) -> GateReading {
         GateReading(
             levelDBFS: level,
             noiseFloorDBFS: noiseFloorDBFS,
-            openThresholdDBFS: max(noiseFloorDBFS + config.openAboveFloorDB, config.absoluteGateDBFS),
-            closeThresholdDBFS: max(noiseFloorDBFS + config.closeBelowFloorDB, config.absoluteGateDBFS - 8),
+            openThresholdDBFS: currentOpenAt,
+            closeThresholdDBFS: currentCloseAt,
             zeroCrossingRate: zcr,
             state: state,
             recordingSeconds: recordingSeconds,

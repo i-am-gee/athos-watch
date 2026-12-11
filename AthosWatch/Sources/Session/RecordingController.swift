@@ -71,6 +71,12 @@ final class RecordingController: ObservableObject {
         if let value = Self.doubleValue(after: "-closeDwell", in: args) {
             closeDwellSeconds = min(max(value, 0.5), 10)
         }
+        // 绝对门限也要能在真机上现调，否则每次试都要重新构建安装一轮。
+        // 下限 -75：再往下噪声底自身的抖动就会反复推开门。
+        if let value = Self.doubleValue(after: "-absGate", in: args) {
+            config.absoluteGateDBFS = Float(min(max(value, -75), -40))
+            LinkLog.write(String(format: "启动参数：绝对门限 absGate=%.1f dBFS", config.absoluteGateDBFS))
+        }
         // init 阶段给存储属性赋值不会触发 didSet，需要手动推一次。
         pushConfig()
         if args.contains("-sensitivity") || args.contains("-closeDwell") {

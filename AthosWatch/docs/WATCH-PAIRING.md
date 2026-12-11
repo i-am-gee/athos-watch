@@ -2,6 +2,65 @@
 
 > 记录时间：2026-12-11　环境：Xcode 27.2 (27B52) / macOS Tahoe / iPhone 15 Pro Max (iOS 26.5.2, `luna`) / Apple Watch Series 8 (watchOS 26.5)
 
+## 九、实测结论（2026-12-11 晚）
+
+前面八节的方法论在真机上验证后，有一处判断被推翻，卡点也换了位置。记录下来，免得下次重走。
+
+### 9.1 手表开发者模式可以直接开
+
+**推翻**第二节的推断。那一节写的是「首次配对时手表上的开发者模式菜单不出现，必须先在 Device Hub 发起配对」。
+
+实际是：**在手表上直接打开开发者模式就够了**。打开之后 `devicectl` 立刻认到设备：
+
+```
+Luna的Apple Watch   00008301-8880B0CE22D3C02E   Apple Watch Series 8 (Watch6,15)   physical
+```
+
+`xcodebuild -showdestinations` 也同步出现：
+
+```
+{ platform:watchOS, arch:arm64_32, id:00008301-8880B0CE22D3C02E, name:Luna的Apple Watch }
+```
+
+所以手表侧的开关可以主动开，不必等 Mac 发起配对。
+
+### 9.2 第二个卡点是描述文件缺手表 UDID
+
+```
+Provisioning profile "iOS Team Provisioning Profile: com.kakaqiang.athos.phone.watchkitapp"
+doesn't include the currently selected device "Luna的Apple Watch"
+```
+
+本机两个 profile（团队 `CORE MAFIA` / `UAXGUNTFU8`）的 `ProvisionedDevices` 都只有 iPhone 的 `00008130-001211900EF8001C`。
+
+`xcodebuild` 想自动注册设备时还报 `No Accounts` —— 命令行读不到 Xcode 的账号，iPhone 能构建是因为它早已在 profile 里，不需要新建任何东西。免费 Personal Team 只能在 Xcode 里注册设备，开发者网站的设备管理页不对免费账号开放。
+
+### 9.3 第三个卡点（当前所在）：网络不可达
+
+手表进了设备列表，但隧道建不起来：
+
+```
+ERROR: A connection to this device could not be established. (CoreDeviceError 4000)
+       Timed out while attempting to establish tunnel using negotiated network parameters.
+       (RemotePairingError 1001)
+```
+
+`Transport Type` 是 `localNetwork` —— **直连局域网，不经 iPhone 的 USB 中继**。所以 Mac 和手表必须同一个可互通的二层网络。
+
+实测：局域网里查 `_remotepairing._tcp` 只有 Mac 自己的一个实例，**手表的广播到不了 Mac**。临时关掉有线、只留 Wi-Fi 再测，结果一样，排除了多网卡路由冲突。
+
+于是 `prepare` 卡了 10 分钟，`~/Library/Developer/Xcode/watchOS DeviceSupport/` 始终没被创建，设备状态从 `available (paired)` 退回 `connecting`。
+
+### 9.4 待确认与对策
+
+首选确认项：**手表有没有连 Wi-Fi**。Apple Watch 平时只靠蓝牙连 iPhone，Wi-Fi 是独立开关；没连上就在局域网里不存在。
+
+- 手表控制中心看 Wi-Fi 图标是否蓝色；设置 → Wi-Fi 看已连网络名。
+- 与 Mac 连同一个网络。
+- 密码别用手表小键盘输，用 iPhone 的 Watch App → 通用 → Wi-Fi。
+
+若手表已连 Wi-Fi 仍不通，则是该网络开了客户端隔离或过滤组播（本机 Wi-Fi 网关 `10.0.109.254` 连 ICMP 都不应答，属典型企业网特征）。对策是让 Mac 开「互联网共享」自建热点，手表连热点，见 4.1 选项 2。
+
 ## 一、先摆事实
 
 下面每一条都是在本机实测或从 Apple 官方文档直接取得的，不是推测。

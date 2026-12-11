@@ -14,6 +14,12 @@ settings:
     # Xcode 27 的 explicit modules 在调 SwiftUI 的 @State 宏时会让
     # swift-plugin-server 返回 malformed response，关掉后正常。
     SWIFT_ENABLE_EXPLICIT_MODULES: NO
+    # 宏展开要起 swift-plugin-server 子进程，而这个子进程默认被 sandbox-exec
+    # 包一层。若外层环境本身已在沙箱里（自动化脚本、远程会话、CI 容器），
+    # 嵌套沙箱会报 `sandbox_apply: Operation not permitted`，前端只好回一句
+    # “produced malformed response”，表现为「StateMacro could not be found」。
+    # 这个错误看起来像 Xcode 坏了，其实是环境不允许二次沙箱。
+    OTHER_SWIFT_FLAGS: "$(inherited) -disable-sandbox"
     # 由 tools/set-team.sh 自动填写，也可手动替换成你的 10 位 Team ID
     DEVELOPMENT_TEAM: "UAXGUNTFU8"
     CODE_SIGN_STYLE: Automatic
@@ -51,6 +57,9 @@ targets:
         TARGETED_DEVICE_FAMILY: "1"
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
+        # 图标由 tools/make-icon.swift 生成到 Phone/Assets.xcassets
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: YES
     scheme:
       gatherCoverageData: false
 
@@ -84,6 +93,9 @@ targets:
         PRODUCT_NAME: Athos
         TARGETED_DEVICE_FAMILY: "4"
         SKIP_INSTALL: YES
+        # 图标由 tools/make-icon.swift 生成到 Sources/Assets.xcassets
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: YES
 
 schemes:
   AthosPhone:

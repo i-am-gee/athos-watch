@@ -37,6 +37,19 @@ final class AudioCaptureEngine {
     private var frameCounter = 0
     private(set) var droppedBuffers = 0
 
+    // MARK: 后台存活心跳
+    //
+    // 「切到后台还在录吗」这个问题没法靠读文档回答——watchOS 的实现细节会变，
+    // 而且我们的用法（AVAudioEngine 的 tap + .record 会话）不在 Apple 示例里。
+    // 所以让它自己留证据：录音期间每积满 30 秒音频写一行，
+    // 带累计帧数与门控状态。手表放下五分钟再抬手，看这个文件就够了：
+    // 行数跟着时间涨 → 后台仍在回调；断在中途 → 那一刻被挂起了。
+    //
+    // 模拟器验不了这件事（没有麦克风，tap 只产出零缓冲）。
+    private var framesSinceHeartbeat = 0
+    private var processedFrames = 0
+    private var lastReading: GateReading?
+
     /// 回调在主线程
     var onEvent: ((GateEvent) -> Void)?
     var onSegment: ((SegmentInfo) -> Void)?
@@ -93,6 +106,10 @@ final class AudioCaptureEngine {
             input.removeTap(onBus: 0)
             throw CaptureError.engineStartFailed(error.localizedDescription)
         }
+
+        processedFrames = 0
+        framesSinceHeartbeat = 0
+        Self.writeHeartbeat("session start")
     }
 
     func stop() {
@@ -100,6 +117,9 @@ final class AudioCaptureEngine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
         }
+        Self.writeHeartbeat("session stop frames=\(processedFrames)")
+        processedFrames = 0
+        framesSinceHeartbeat = 0
         flushWriter()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         gate.reset()
@@ -161,6 +181,11 @@ final class AudioCaptureEngine {
             }
 
             frameCounter += 1
+            // 记住最近一帧的读数，给心跳用。心跳里带 dBFS 是有原因的：
+            // 「数字不动」有两种可能——麦克风没输入（-140 dBFS 死值），
+            // 或者有输入但一直是环境噪声（比如 -55 dBFS 附近浮动）。
+            // 只看门控状态分不出来，看这一对数一眼就能分。
+            lastReading = event.reading
             if frameCounter % 5 == 0 {
                 let captured = event
                 DispatchQueue.main.async { [weak self] in self?.onEvent?(captured) }
@@ -177,6 +202,54 @@ final class AudioCaptureEngine {
         // 未开门时维护预录环形缓冲
         if gate.state == .idle {
             appendPreRoll(converted)
+        }
+
+        noteHeartbeat(converted.frameLength)
+    }
+
+    /// 每积满 30 秒音频写一行心跳。写盘放到 utility 队列，
+    /// 音频线程上只做加法——这里慢一帧，麦克风就会丢缓冲。
+    private func noteHeartbeat(_ frames: AVAudioFrameCount) {
+        guard let format = Self.targetFormat else { return }
+        let count = Int(frames)
+        processedFrames += count
+        framesSinceHeartbeat += count
+        guard framesSinceHeartbeat >= Int(format.sampleRate * 30) else { return }
+        framesSinceHeartbeat = 0
+
+        let total = processedFrames
+        let state = gate.state.rawValue
+        let running = engine.isRunning
+        let level = lastReading?.levelDBFS ?? -999
+        let floor = lastReading?.noiseFloorDBFS ?? -999
+        let open = lastReading?.openThresholdDBFS ?? -999
+        writerQueue.async {
+            Self.writeHeartbeat(String(
+                format: "frames=%d state=%@ engine=%@ lvl=%.1f floor=%.1f open=%.1f",
+                total, state, running ? "true" : "false", level, floor, open
+            ))
+        }
+    }
+
+    /// 心跳日志。和 trace 分开存：trace 只在合成信号下写、行数极多，
+    /// 混在一起会把这个「几行就能看出结论」的证据埋掉。
+    static func writeHeartbeat(_ message: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "\(stamp) \(message)\n"
+        guard let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let url = base.appendingPathComponent("athos-heartbeat.log")
+
+        // 手表空间小，也怕长期录音把日志写大。超过 200 KB 就从头来过。
+        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 200_000 {
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(Data(line.utf8))
+            try? handle.close()
+        } else {
+            try? Data(line.utf8).write(to: url)
         }
     }
 

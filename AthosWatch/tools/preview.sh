@@ -10,7 +10,7 @@ set -uo pipefail
 
 cd "$(dirname "$0")/.." || exit 1
 
-BUNDLE_ID="com.kakaqiang.athos"
+BUNDLE_ID="com.kakaqiang.athos.phone.watchkitapp"
 SHOT_PATH="/tmp/athos-preview.png"
 
 # ---------- 1. 找运行时 ----------

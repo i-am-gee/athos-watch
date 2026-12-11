@@ -7,6 +7,7 @@ struct SegmentsView: View {
 
     @StateObject private var store = SegmentStore()
     @StateObject private var player = SegmentPlayer()
+    @ObservedObject private var link = WatchLink.shared
 
     var body: some View {
         List {
@@ -64,6 +65,12 @@ struct SegmentsView: View {
         .navigationTitle("录音")
         .onAppear { store.reload() }
         .onDisappear { player.stop() }
+        // 手机收下后原件会被删掉，列表必须跟着消失。
+        // 不监听这个计数的话，用户会看到一堆「点开播不了」的幽灵条目。
+        .onChange(of: link.purgeRevision) { _, _ in
+            player.stop()
+            store.reload()
+        }
     }
 
     private func iconName(for info: SegmentInfo) -> String {

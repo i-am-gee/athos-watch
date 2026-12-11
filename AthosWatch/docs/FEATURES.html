@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Athos · 功能清单与主界面交互</title>
+<style>
+  :root {
+    --ink: #16181d;
+    --ink-2: #4a4f5a;
+    --ink-3: #767c88;
+    --line: #e3e6ec;
+    --bg: #fbfbfc;
+    --card: #ffffff;
+    --accent: #216bef;
+    --pending: #e0850f;
+    --resched: #8c59db;
+    --done: #6b7280;
+    --green: #128a4a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ink: #ecedf0;
+      --ink-2: #b3b8c2;
+      --ink-3: #868c98;
+      --line: #2b2f38;
+      --bg: #14161a;
+      --card: #1b1e24;
+      --accent: #6c9bff;
+      --pending: #f0a63c;
+      --resched: #a07cf0;
+      --done: #9aa0aa;
+      --green: #3ecf86;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.65 -apple-system, "SF Pro SC", "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 44px 22px 90px; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 22px; margin-bottom: 34px; }
+  .eyebrow { font-size: 12px; letter-spacing: .12em; text-transform: uppercase; color: var(--ink-3); margin: 0 0 10px; }
+  h1 { font-size: 30px; line-height: 1.28; margin: 0 0 12px; letter-spacing: -.01em; }
+  .lede { color: var(--ink-2); margin: 0; max-width: 62ch; }
+  h2 {
+    font-size: 20px; margin: 46px 0 6px; letter-spacing: -.005em;
+    padding-top: 18px; border-top: 1px solid var(--line);
+  }
+  h2:first-of-type { border-top: none; padding-top: 0; }
+  h3 { font-size: 15px; margin: 26px 0 8px; color: var(--ink); }
+  p { margin: 10px 0; }
+  .sub { color: var(--ink-3); font-size: 13px; margin: 2px 0 14px; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0 18px; table-layout: fixed; }
+  th, td {
+    text-align: left; vertical-align: top; padding: 9px 10px;
+    border-bottom: 1px solid var(--line); font-size: 13.5px;
+    word-break: break-word; overflow-wrap: anywhere;
+  }
+  th { font-weight: 600; color: var(--ink-2); font-size: 12.5px; background: var(--bg); }
+  td code, p code, li code {
+    font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    padding: 1px 5px; border-radius: 4px;
+  }
+  .tag {
+    display: inline-block; font-size: 11.5px; padding: 1px 7px; border-radius: 999px;
+    border: 1px solid currentColor; line-height: 1.6; white-space: nowrap;
+  }
+  .t-ok { color: var(--green); }
+  .t-warn { color: var(--pending); }
+  .t-no { color: var(--done); }
+  .t-info { color: var(--accent); }
+  ul { padding-left: 20px; margin: 10px 0; }
+  li { margin: 5px 0; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 16px 18px; margin: 16px 0;
+  }
+  .flow { margin: 14px 0 18px; }
+  .step { display: flex; gap: 12px; padding: 7px 0; }
+  .step .n {
+    flex: 0 0 22px; height: 22px; border-radius: 999px; background: var(--accent);
+    color: #fff; font-size: 11.5px; font-weight: 600; display: flex;
+    align-items: center; justify-content: center; margin-top: 2px;
+  }
+  .step .b { flex: 1 1 auto; }
+  .step .b b { font-weight: 600; }
+  .step .b span { color: var(--ink-3); }
+  .note { color: var(--ink-3); font-size: 13px; border-left: 2px solid var(--line); padding-left: 12px; margin: 14px 0; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin: 14px 0; }
+  .k { font-size: 12px; color: var(--ink-3); margin: 0 0 3px; }
+  .v { margin: 0; font-size: 14px; }
+  .screen {
+    border: 1px solid var(--line); border-radius: 12px; background: var(--card);
+    padding: 14px 16px; margin: 14px 0;
+  }
+  .screen h4 { margin: 0 0 4px; font-size: 14.5px; }
+  .screen .path { color: var(--ink-3); font-size: 12px; margin: 0 0 10px; }
+  .screen table { margin: 6px 0 2px; }
+  .screen table th, .screen table td { font-size: 13px; padding: 7px 8px; }
+  .screen table tr:last-child td { border-bottom: none; }
+  footer { margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--line); color: var(--ink-3); font-size: 12.5px; }
+  @media (max-width: 560px) {
+    .wrap { padding: 28px 16px 70px; }
+    h1 { font-size: 24px; }
+    th, td { font-size: 12.5px; padding: 8px 6px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <p class="eyebrow">Athos · Apple Watch + iPhone</p>
+  <h1>功能清单与主界面交互</h1>
+  <p class="lede">一句话说清分工：<strong>手表负责录，也负责判断「我答应了什么」；手机只负责把它听懂、存好、写进系统。</strong>判断留在手表，是因为结论不该等网络；转写放在手机，是因为 watchOS 没有 Speech 框架——这是系统边界，不是取舍。</p>
+</header>
+
+<h2>一、两端分工</h2>
+<table>
+  <colgroup><col style="width:16%"><col style="width:46%"><col style="width:38%"></colgroup>
+  <thead><tr><th>端</th><th>负责什么</th><th>刻意不做</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><strong>Apple Watch</strong></td>
+      <td>只在有人说话时写盘；把一天切成可回听的片段；判断「谁答应了什么」；把结论推给手机</td>
+      <td>不做语音识别（watchOS 无 Speech 框架）；不写提醒事项（EKEventStore 在 watchOS 上被标为禁止）</td>
+    </tr>
+    <tr>
+      <td><strong>iPhone</strong></td>
+      <td>把手表送来的音频转成文字；回传文本；展示结论、等你确认、写进提醒事项；每周复盘</td>
+      <td>不做承诺判断（判断的真相在手表，手机只是镜像）</td>
+    </tr>
+  </tbody>
+</table>
+<p class="note">两边共用的只有两样东西：受话协议（WCSession 消息格式）和承诺领域模型（纯 Foundation，命令行可断言）。</p>
+
+<h2>二、Apple Watch 端功能清单</h2>
+
+<h3>2.1 采集与门控</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>前台启动采集</td><td>点主屏圆球开始；系统不允许任何 App 自行起麦，必须人手点</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>后台持续录音</td><td>息屏、切表盘、放下手腕继续录；<strong>必须在前台开始</strong>（watchOS 4+ 系统能力）</td><td><span class="tag t-warn">真机未验</span></td></tr>
+    <tr><td>静音门控</td><td>按 dBFS 判定：自适应噪声底 + 迟滞 + 驻留，静音时段一个字节都不写</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>过零率过滤</td><td>滤掉键盘、水流这类高频噪声，避免被当成说话</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>预录 1.5 秒</td><td>开门瞬间回吐之前 1.5 秒缓冲，第一个字不会被切掉</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>自动切段</td><td>静音 2 秒收尾；单段上限 120 秒，到点就旋转新段</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>中断处理</td><td>来电或他人抢麦时硬中断，如实标记并保留中断前内容，恢复后重启引擎</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>阈值可调</td><td>启动参数 <code>-sensitivity</code> / <code>-closeDwell</code>（手表上没有设置界面）</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h3>2.2 写盘与存储</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>音频格式</td><td>16 kHz 单声道 AAC（.m4a），一小时约 8–9 MB</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>分批写盘</td><td>0.5 秒攒一批；音频线程不做磁盘 I/O，积压时丢弃最旧缓冲并计数</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>体积压缩</td><td>摘掉 AVAudioFile 预留的 23 KB free 原子，避免每个文件白占空间</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>元数据旁挂</td><td>每段一个同名 sidecar，记录开始时间、时长、字节数</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>后台心跳</td><td>录音期间每 30 秒写一行到 <code>athos-heartbeat.log</code>，含帧数、门控状态、电平</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h3>2.3 判断（手表自己算）</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>接收转写文本</td><td>手机按句回传，手表拼回完整段落</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>承诺识别</td><td>动作 / 对象 / 时间 / 语气四要素；对方提问型的请求不算我的承诺</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>合并与改期</td><td>同一条承诺改时间不新建，挂到修订链上；「改到下周一」并入原条</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>账本快照</td><td>每次判断后把承诺与原文推给手机（只保留最新一份）</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>离线可用</td><td>手机不在身边也能看到「刚说的那句被记成了什么」</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h3>2.4 蓝牙同步</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>自动补发</td><td>每产生一段就尝试发送；发不出去的记在 <code>sentSegments</code> 之外，下次活跃补传</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>双通道传输</td><td>≤56 KB 走 <code>sendMessage</code> 即时通道，更大的走 <code>transferFile</code></td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>落地即删</td><td>收到手机「已落盘」回执后才删除手表原件；不回执绝不删</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>重复到达处理</td><td>手机已存过的段再送来，补发一次回执而不是重复转写</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h3>2.5 界面</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>页面</th><th>内容</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>主屏</td><td>一个圆球（唯一按钮）+ 三字状态 + 已录总时长 + 底部两个入口</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>答应了什么</td><td>两段列表：等你点头 / 接下来；底部一行链路状态</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>录音</td><td>最近若干段，可就地试听、左滑删除</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>三段配色</td><td>灰=待机、青=在听、绿=记录中；背景渐变跟着走，颜色比文字先到眼睛</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>常亮屏适配</td><td>AOD 时停掉环上动画，只留静态图形省电</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h2>三、iPhone 端功能清单</h2>
+
+<h3>3.1 转写</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>本机转写</td><td><code>SFSpeechRecognizer</code>，强制本机识别（<code>requiresOnDeviceRecognition</code>），音频与文字都不上传</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>按句重建</td><td>中文识别器按词切分，需按句末标点 / 0.55 秒停顿 / 40 字上限重新聚句，否则「我 / 周五 / 前」这种碎片解析器一句都认不出</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>串行队列</td><td>多段并发会互相抢资源，还会让「先答应后改期」的顺序颠倒</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>失败可重做</td><td>失败原因落盘 <code>failures.json</code>，重启后仍显示「转写失败」而非退回「待转写」</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>单段重转</td><td>详情页可只重转这一段，不必重走蓝牙</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h3>3.2 同步与存储</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>接收落盘</td><td>音频原样搬进 <code>Documents/Inbox</code>，先落盘再转写，转写失败也能重来</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>落地回执</td><td>落盘后立刻回执「可以删了」，不等转写——转写失败率远高于传输失败率</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>索引重建</td><td>时间来源按可靠度降序：sidecar → 文件名时间戳 → 文件修改时间</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>按日归档</td><td>月历打点、按日过滤、当天正序</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>连接状态</td><td>已连接 / 已配对未连接 / 手表没装 App / 未配对 四态，外加「最后收到 N 分钟前」</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h3>3.3 账本与系统集成</h3>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>功能</th><th>行为</th><th>状态</th></tr></thead>
+  <tbody>
+    <tr><td>账本镜像</td><td>手表推来的快照决定首页三段列表；手机不自行判断</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>确认 / 不是承诺</td><td>确认后下发指令给手表，并写进系统提醒事项</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>写提醒事项</td><td>标题带日期，正文附原文；写入结果以徽章回显（成功 / 失败可点重试）</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>写单段提醒</td><td>录音详情页可把某一段直接写成提醒，标题「听 M月d日 HH:mm 的录音」</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>周复盘</td><td>四个指标全部可追溯到原话；给出结论句与一条建议</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+
+<h2>四、两端共用的判断引擎</h2>
+<table>
+  <colgroup><col style="width:24%"><col style="width:52%"><col style="width:24%"></colgroup>
+  <thead><tr><th>模块</th><th>作用</th><th>验证</th></tr></thead>
+  <tbody>
+    <tr><td>PromiseParser</td><td>一句话 → 动作 / 对象 / 时间 / 语气；识别「对方在请求我」而非我的承诺</td><td><span class="tag t-ok">38 项断言</span></td></tr>
+    <tr><td>ChineseDueParser</td><td>中文时间 → Date，覆盖周、明日、月底、时刻等 16 种说法；<strong>宁可返回 nil 也不猜</strong></td><td><span class="tag t-ok">16 组用例</span></td></tr>
+    <tr><td>CommitmentMerger</td><td>四条合并规则 + bigram 相似度：改期不新建、征询等确认、对方请求不入账</td><td><span class="tag t-ok">已断言</span></td></tr>
+    <tr><td>CommitmentLedger</td><td>原话进，结论出；保留完整修订链</td><td><span class="tag t-ok">已实现</span></td></tr>
+    <tr><td>WeeklyReview</td><td>周指标与结论句，全部来自原话计数</td><td><span class="tag t-ok">已实现</span></td></tr>
+  </tbody>
+</table>
+<p class="note">这套判断没有任何 AI 参与，是纯规则。理由很实际：判断错了会静默污染整条账本，而规则出错能一条条指出来、加用例修掉。</p>
+
+<h2>五、主界面交互</h2>
+
+<div class="screen">
+  <h4>手表 · 主屏</h4>
+  <p class="path">抬起手腕即见</p>
+  <table>
+    <colgroup><col style="width:34%"><col style="width:66%"></colgroup>
+    <thead><tr><th>操作 / 元素</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>点中央圆球</td><td>在「开始监听」与「停止」之间切换；这是全屏唯一按钮</td></tr>
+      <tr><td>灰色圆球 + 「待机」</td><td>麦克风未工作，不写盘</td></tr>
+      <tr><td>青色圆球 + 「在听」</td><td>麦克风在工作但没人说话，<strong>一个字节都不写</strong>——这是最常态</td></tr>
+      <tr><td>绿色圆球 + 「记录中」</td><td>判定有人声，正在写盘；环上短棒随音量跳动</td></tr>
+      <tr><td>中间数字</td><td>已录内容总时长（不是会话运行时长）。听了一小时没人说话，它仍然是 00:00，这是对的</td></tr>
+      <tr><td>底部「承诺」</td><td>进入「答应了什么」</td></tr>
+      <tr><td>底部「录音」</td><td>进入录音列表</td></tr>
+      <tr><td>权限被拒时</td><td>弹窗提示去「设置 → 隐私 → 麦克风」开启</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="screen">
+  <h4>手表 · 答应了什么</h4>
+  <p class="path">主屏 →「承诺」</p>
+  <table>
+    <colgroup><col style="width:34%"><col style="width:66%"></colgroup>
+    <thead><tr><th>操作 / 元素</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>「等你点头」段</td><td>语气不明确、需要你确认的承诺，橙色截止时间</td></tr>
+      <tr><td>「接下来」段</td><td>已确认的承诺，青色截止时间；改过期会标「改 N 次」</td></tr>
+      <tr><td>待确认条目<strong>右滑</strong></td><td>「确认」——这条进待办，并同步给手机</td></tr>
+      <tr><td>已确认条目<strong>右滑</strong></td><td>「完成」——标记为做完</td></tr>
+      <tr><td><strong>左滑</strong></td><td>「不是」——判定错误，移出账本</td></tr>
+      <tr><td>底部状态行</td><td>蓝牙未连接 / 待发送 N 段 / 手机已连接 / 手机不在附近</td></tr>
+      <tr><td>空态</td><td>三种诊断分开说：还没录音、录了但没送到手机、送到了但没听出承诺</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="screen">
+  <h4>手表 · 录音</h4>
+  <p class="path">主屏 →「录音」</p>
+  <table>
+    <colgroup><col style="width:34%"><col style="width:66%"></colgroup>
+    <thead><tr><th>操作 / 元素</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>头部汇总</td><td>N 段 · 总时长 · 总大小</td></tr>
+      <tr><td>点某一行</td><td>就地播放这一段（不用离开页面）</td></tr>
+      <tr><td><strong>左滑</strong></td><td>删除这一段（不可恢复）</td></tr>
+      <tr><td>「更早的 N 段未在这里列出」</td><td>手表只列最近若干段，全量请用电脑导出</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="screen">
+  <h4>iPhone · 我答应了什么</h4>
+  <p class="path">Tab 1</p>
+  <table>
+    <colgroup><col style="width:34%"><col style="width:66%"></colgroup>
+    <thead><tr><th>操作 / 元素</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>顶部一行状态</td><td>手表已连接 / 已配对但未连接 / 没有配对的手表 / 手表上还没装 Athos</td></tr>
+      <tr><td>本周概览</td><td>本周承诺 · 没定时间 · 后来改期，三个数字</td></tr>
+      <tr><td>「待你确认」段</td><td>没点头之前不会变成待办</td></tr>
+      <tr><td><strong>点任意一行</strong></td><td>展开原话时间线：每句话、谁说、几点说的，附播放按钮</td></tr>
+      <tr><td>展开后的「确认」</td><td>下发手表 + 写进系统提醒事项，成功与否以徽章回显</td></tr>
+      <tr><td>展开后的「不是承诺」</td><td>从账本里移除，并同步给手表</td></tr>
+      <tr><td>行内徽章</td><td>「改期 N」「对方提的」「已写入提醒事项」</td></tr>
+      <tr><td>「接下来」段</td><td>按截止时间排序，最容易搞砸的排在最前</td></tr>
+      <tr><td>「已经结束」段</td><td>已完成的，标题加删除线</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="screen">
+  <h4>iPhone · 录音</h4>
+  <p class="path">Tab 2</p>
+  <table>
+    <colgroup><col style="width:34%"><col style="width:66%"></colgroup>
+    <thead><tr><th>操作 / 元素</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>连接状态卡</td><td>先回答「手表连上了没有」，再往下看数字。没连上时下面的数字本来就不会动，顺序不能反</td></tr>
+      <tr><td>同步总览卡</td><td>N 段 / 已转写 / 待转写 / 失败，一句话说清东西在哪</td></tr>
+      <tr><td>月历左右箭头</td><td>切换月份；有录音的日期下方打点</td></tr>
+      <tr><td>点某个日期</td><td>下方列出当天全部录音，按时间正序</td></tr>
+      <tr><td>点某条录音</td><td>打开详情页</td></tr>
+      <tr><td>详情 · 播放</td><td>播放 Inbox 里的副本；拖动进度条可跳转</td></tr>
+      <tr><td>详情 · 全文</td><td>转写文字可选中复制</td></tr>
+      <tr><td>详情 · 重新转写</td><td>仅在待转写 / 失败时出现；点完自动关闭，回到列表看状态变化</td></tr>
+      <tr><td>详情 · 写成提醒事项</td><td>标题带日期，正文附全文；写完就地回显结果</td></tr>
+      <tr><td>详情 · 删除这段录音</td><td><strong>不可恢复</strong>——手机是这段音频的唯一副本，手表上的原件在同步成功后已删</td></tr>
+      <tr><td>右上刷新</td><td>重新扫描 Inbox 并重建索引</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="screen">
+  <h4>iPhone · 本周复盘</h4>
+  <p class="path">Tab 3</p>
+  <table>
+    <colgroup><col style="width:34%"><col style="width:66%"></colgroup>
+    <thead><tr><th>操作 / 元素</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><td>标题句</td><td>一句话概括这周的问题，数字全部来自原话</td></tr>
+      <tr><td>答应时没定时间</td><td>条数 + 占本周比例</td></tr>
+      <tr><td>后来改期</td><td>没定时间的那批里，多少比例改过——这是「含糊承诺」的真实代价</td></tr>
+      <tr><td>还等你确认</td><td>没点头就不进待办</td></tr>
+      <tr><td>对方在等你回应</td><td>这些不是你答应的，单独计数</td></tr>
+      <tr><td>建议卡</td><td>一条可以改的具体习惯</td></tr>
+      <tr><td>这周的原话</td><td>每个数字都能点回来说过的某一句</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2>六、一条承诺的完整旅程</h2>
+<div class="flow">
+  <div class="step"><div class="n">1</div><div class="b"><b>手表在听</b> <span>— 麦克风常开，门控判定没人说话就不写盘，省电也省云端成本</span></div></div>
+  <div class="step"><div class="n">2</div><div class="b"><b>你说「我周五前把报价发给小李」</b> <span>— 0.3 秒后开门，预录缓冲回吐，第一个字不丢</span></div></div>
+  <div class="step"><div class="n">3</div><div class="b"><b>静音 2 秒收尾，落成一段 m4a</b> <span>— 带上开始时间、时长、字节数</span></div></div>
+  <div class="step"><div class="n">4</div><div class="b"><b>蓝牙送到手机</b> <span>— 小段走即时通道，大段走文件通道；发不出去就排队</span></div></div>
+  <div class="step"><div class="n">5</div><div class="b"><b>手机先落盘，立刻回执</b> <span>— 手表收到回执才删原件；此刻起音频只留一份</span></div></div>
+  <div class="step"><div class="n">6</div><div class="b"><b>手机转成文字，按句回传</b> <span>— 本机识别，音频与文字都不出设备</span></div></div>
+  <div class="step"><div class="n">7</div><div class="b"><b>手表判断：动作 / 对象 / 时间 / 语气</b> <span>— 合并进账本，改期不新建</span></div></div>
+  <div class="step"><div class="n">8</div><div class="b"><b>快照推回手机</b> <span>— 首页出现这条承诺，等你点头</span></div></div>
+  <div class="step"><div class="n">9</div><div class="b"><b>你确认</b> <span>— 写进系统提醒事项，同时回告手表</span></div></div>
+  <div class="step"><div class="n">10</div><div class="b"><b>周末复盘</b> <span>— 这四个数字，每一个都能点回第 2 步的那句原话</span></div></div>
+</div>
+
+<h2>七、边界：刻意不做的事</h2>
+<ul>
+  <li><strong>不自行开始录音。</strong>系统不允许，必须人手点一次。</li>
+  <li><strong>不做云端转写。</strong>本机识别，音频与文字都不上传。</li>
+  <li><strong>不用大模型做判断。</strong>规则可解释、可断言；错一条能修一条。</li>
+  <li><strong>不在手表上写提醒事项。</strong>watchOS 把 EKEventStore 的写入接口标为禁止。</li>
+  <li><strong>不猜时间。</strong>解析不出来就返回空，宁可不记也不记错。</li>
+</ul>
+
+<h2>八、完成度</h2>
+<table>
+  <colgroup><col style="width:52%"><col style="width:48%"></colgroup>
+  <thead><tr><th>能力</th><th>当前状态</th></tr></thead>
+  <tbody>
+    <tr><td>门控 → 切段 → 写盘</td><td><span class="tag t-ok">模拟器端到端验证</span></td></tr>
+    <tr><td>手表 ↔ 手机 蓝牙</td><td><span class="tag t-ok">端到端跑通（6 段全收，手表剩 0）</span></td></tr>
+    <tr><td>转写</td><td><span class="tag t-warn">真实中文音频成功过，真机待复验</span></td></tr>
+    <tr><td>承诺判断</td><td><span class="tag t-ok">38 项断言全过</span></td></tr>
+    <tr><td>写提醒事项</td><td><span class="tag t-ok">授权 → 写入 → 读回已验证</span></td></tr>
+    <tr><td>后台持续录音</td><td><span class="tag t-warn">系统支持，真机未验证</span></td></tr>
+    <tr><td>说话人分离</td><td><span class="tag t-no">未实现，目前整段按「我」处理</span></td></tr>
+  </tbody>
+</table>
+
+<footer>
+  依据当前代码（<code>Sources/</code>、<code>Phone/</code>、<code>Shared/</code>）与 <code>README.md</code> 逐项核对整理，非产品规划稿。标注「未验证」的条目均未在真机上跑过。
+</footer>
+
+</div>
+</body>
+</html>

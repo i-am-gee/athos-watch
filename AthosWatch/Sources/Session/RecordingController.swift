@@ -144,7 +144,10 @@ final class RecordingController: ObservableObject {
         isRunning = true
         startTicker()
         try? await Task.sleep(nanoseconds: 300_000_000)
-        capture.runSyntheticPass()
+        // 默认 12 秒够验证门控与切段，但验证「后台心跳」需要跨过 30 秒那个阈值，
+        // 所以给一个可调的时长：-syntheticSeconds 45。
+        let seconds = Self.doubleValue(after: "-syntheticSeconds", in: ProcessInfo.processInfo.arguments) ?? 12
+        capture.runSyntheticPass(totalSeconds: seconds)
     }
     #endif
 

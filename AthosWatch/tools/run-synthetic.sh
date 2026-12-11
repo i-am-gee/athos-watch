@@ -11,7 +11,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-BUNDLE_ID="com.kakaqiang.athos"
+BUNDLE_ID="com.kakaqiang.athos.phone.watchkitapp"
 WAIT_SECONDS="${1:-20}"
 shift || true
 # bash 3.2 在 set -u 下展开空数组会报 unbound variable，先判长度再拼。

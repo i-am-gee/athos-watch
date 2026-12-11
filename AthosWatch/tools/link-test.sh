@@ -13,8 +13,28 @@ set -eu
 cd "$(dirname "$0")/.."
 
 SCHEME=AthosPhone
-PHONE_ID=${PHONE_ID:-47EC022C-2E1A-42DA-8362-08B37A8B451A}
-WATCH_ID=${WATCH_ID:-6D308C7E-CDFE-4244-B820-BD0059E4FC9B}
+
+# 手机和手表必须是一对「已连接」的配对设备，否则 WCSession 永远激活不了
+# （reachable 恒为 false，手表上 sendMessage 却还会回调「送达」——假成功）。
+# 之前这里写死两个 UDID，删掉那台模拟器后就再也跑不通，所以改成从配对表里解析。
+pick_paired() {
+  xcrun simctl list pairs 2>/dev/null \
+    | grep -A 2 "active, connected" \
+    | grep "$1:" \
+    | head -1 \
+    | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/'
+}
+
+PHONE_ID=${PHONE_ID:-$(pick_paired Phone)}
+WATCH_ID=${WATCH_ID:-$(pick_paired Watch)}
+
+if [ -z "$PHONE_ID" ] || [ -z "$WATCH_ID" ]; then
+  echo "✗ 没找到已连接的模拟器配对（iPhone + Apple Watch）。"
+  echo "  看一眼现状：xcrun simctl list pairs"
+  echo "  没有就建一对：xcrun simctl pair <watch-udid> <phone-udid>"
+  exit 1
+fi
+
 PHONE_BUNDLE=com.kakaqiang.athos.phone
 WATCH_BUNDLE=com.kakaqiang.athos.phone.watchkitapp
 
@@ -32,7 +52,7 @@ for arg in "$@"; do
 done
 
 if [ "$BUILD" = "1" ]; then
-  echo "▸ 构建（Xcode 27 的宏插件在增量编译下必挂，所以每次都全量）"
+  echo "▸ 构建（每次全新 DerivedData，起点干净；宏插件的坑已由 -disable-sandbox 修掉）"
   rm -rf build-phone
   xcodegen generate >/dev/null
   xcodebuild -project AthosWatch.xcodeproj -scheme "$SCHEME" -configuration Debug \

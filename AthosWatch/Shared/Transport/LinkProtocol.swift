@@ -69,6 +69,11 @@ struct LedgerSnapshot: Codable {
     let commitments: [Commitment]
     let utterances: [Utterance]
     let generatedAt: Date
+    /// 手表上还没搬到手机的录音段数。
+    ///
+    /// 手机端唯一看不到的就是这件事——它只能知道自己收到了什么，
+    /// 不知道那边还压着多少。可选类型保证旧版本推送的快照仍能解码。
+    var pendingSegments: Int?
 }
 
 /// 手机 → 手表的动作指令。
@@ -87,6 +92,20 @@ struct LinkCommand: Codable {
     let action: Action
     let commitmentID: UUID
     let at: Date
+}
+
+/// 手机收下音频后的回执。手表凭它删除本地原件。
+///
+/// 语义刻意定成「已落盘」而不是「已转写」：音频一旦完整写进手机的 Inbox，
+/// 就再也不会丢——转写随时可以重做，原件没必要在手表上留第二份。
+/// 反过来，如果等转写成功才删，识别失败的段就会永远卡在手表里
+/// （权限没授权的头几次很常见），用户看着录音列表却不知道它们为什么不消失。
+struct LandedReceipt: Codable {
+    let segmentID: String
+    /// 落盘完成的时刻
+    let at: Date
+    /// 手机写下去的实际字节数，用来核对是否完整
+    let bytes: Int
 }
 
 /// 从文件名里读出这段录音的起始时间。

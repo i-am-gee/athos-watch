@@ -8,6 +8,7 @@ import SwiftUI
 struct PromiseHomeView: View {
 
     @EnvironmentObject private var store: PromiseStore
+    @ObservedObject private var link = PhoneLink.shared
     @State private var audioMessage: String?
     @State private var player: AVAudioPlayer?
 
@@ -15,9 +16,18 @@ struct PromiseHomeView: View {
         NavigationStack {
             List {
                 Section {
-                    WeekSummaryBar(review: store.review)
-                        .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
-                        .listRowBackground(Color.clear)
+                    // 连接状态做成一行状态文字，不做成按钮：
+                    // 放进工具栏会被 iOS 26 的玻璃背景包成胶囊，长得像可点，实际不可点。
+                    // 它不是一个操作，就不该有操作的形状。
+                    //
+                    // 和下面的概览卡并成同一行，是为了不留下一条分区横线——
+                    // 那条线会把「一句说明」和「一张卡」切成两件事。
+                    VStack(alignment: .leading, spacing: 8) {
+                        LinkPill(link: link)
+                        WeekSummaryBar(review: store.review)
+                    }
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 8, trailing: 0))
+                    .listRowBackground(Color.clear)
                 }
 
                 if !store.pending.isEmpty {

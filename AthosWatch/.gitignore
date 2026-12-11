@@ -1,0 +1,18 @@
+# 构建产物
+build-*/
+build/
+DerivedData/
+*.xcarchive
+
+# 导出目录
+export/
+export-phone/
+export*/
+
+# Xcode 用户态文件
+xcuserdata/
+*.xcuserdatad
+*.xcscmblueprint
+
+# macOS
+.DS_Store

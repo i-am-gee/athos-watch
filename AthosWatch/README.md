@@ -24,13 +24,18 @@
 | 录音列表与就地试听 | **已实现**，手表上可看时长/大小并播放、左滑删除 |
 | 时长格式化 | **已实现并有单元断言**（`make gate` 里 13 组边界用例） |
 | 电脑端导出脚本 | **已提供**（`tools/pull-recordings.sh`），未接真机验证 |
-| 手机端：承诺账本首页 | **已实现并运行**（iPhone 18 Pro / iOS 27.2 模拟器） |
+| 手机端：承诺账本首页 | **已实现并运行**（iPhone 18 Pro Max / iOS 27.2 模拟器） |
 | 手机端：确认后写入 Apple 提醒事项 | **已实现并已验证**（授权 → 写入 → 读回 1 条，见「验证记录」） |
 | 承诺合并（改期不新建、征询等确认、对方请求不入账） | **已实现，38 项命令行断言全过**（`make promises`） |
 | 中文时间解析（周、明日、月底、时刻、无时间） | **已实现并断言**，覆盖 16 种说法 |
 | 手机端：周复盘 | **已实现并运行**，指标全部来自原话 |
 | 转写（语音转文字） | **已接入手机端 `SFSpeechRecognizer`**，用真实中文音频成功识别过 6 段；模拟器的系统识别服务后来进入持续报错状态，**真机未验**（见「验证记录」） |
 | 手表 ↔ 手机 蓝牙链路（WCSession） | **已实现并端到端跑通**：真实音频从手表送到手机，文本回传，手表生成承诺，快照回到手机首页 |
+| 后台继续录音（息屏 / 放下手腕 / 切到表盘） | **系统层面支持**（Apple 文档明确 watchOS 4+ 可后台录音，前提是在前台开始），已加 30 秒心跳自证；**真机未验**，验法见「后台到底还录不录」 |
+| 手机端：录音页（同步状态 / 月历 / 回放 / 写成提醒） | **已实现并运行**，三种状态、月历标记、播放与提醒写入均在模拟器截图确认 |
+| 手机端：手表连接状态 | **已实现并运行**，已连接 / 已配对未连接 / 未装表 App / 未配对 四态；启动手表 App 后手机端实时翻绿，无需重启 |
+| 手机收下后删除手表原件 | **已实现并端到端验证**：6 段全部收到落地回执并删除，手表剩余 0 个音频文件 |
+| 两端 App 图标 | **已实现并装机确认**：程序化生成，手机端含深色/着色变体，`actool` 编译通过 |
 | 说话人分离（谁在说） | **未实现**，目前一段音频整体按「我」处理 |
 | iCloud 同步、Live Activity | **未实现**，见「下一步」 |
 
@@ -99,6 +104,20 @@ open AthosWatch.xcodeproj
 
 停止后音频在 App 沙盒 `Documents/Segments/` 下，每段一个 `.m4a` 加一个同名 `.json` 元数据。
 
+### 模拟器：默认发到哪一台
+
+手机端的默认目标是 **iPhone 18 Pro Max**，手表端自动取当前已配对的 Apple Watch。想临时换一台：
+
+```bash
+ATHOS_PHONE_DEVICE="iPhone 17" make phone
+```
+
+`make link`（端到端链路测试）不写死 UDID，而是从 `xcrun simctl list pairs` 里取**当前已连接的那一对**——手机和手表必须真的配对，否则 `WCSession` 永远激活不了，症状是「手表显示已送达、手机一条都没收到」。
+
+```bash
+xcrun simctl list pairs     # 看现有配对
+```
+
 ---
 
 ## 蓝牙：录音怎么从手表到手机
@@ -134,6 +153,21 @@ AthosWatch:
 | 转写文本 | `sendMessage` + 回执，失败退 `transferUserInfo` | 小、要快；手表在后台时退回排队通道保证送达 |
 | 账本快照 | `updateApplicationContext` | 只保留最新一份，旧的自然覆盖——账本要的就是这个语义 |
 | 确认/放弃/完成 | `transferUserInfo` | 手表多半不在前台，动作必须最终送达 |
+| 落地回执 | `sendMessage`，失败退 `transferUserInfo` | 手机收下后告诉手表「可以删了」，这条必须真的送到 |
+
+### 落地即删：音频只留一份
+
+手机把音频完整写进 `Documents/Inbox/` 之后，立刻回一条 `LandedReceipt`。手表收到就删掉本地原件（音频 + sidecar），日志里写「删除：xxx 已由手机落盘确认」。
+
+**为什么是「已落盘」而不是「已转写」：** 音频一旦在手机上，就再也不会丢——转写随时可以重做。反过来，如果等转写成功才删，识别失败的段会永久卡在手表上（权限没授权的头几次特别常见），用户看着录音列表却不知道它们为什么不消失。
+
+三条安全边界：
+
+1. **回执丢了不会丢数据。** 手表那边只是不删，段继续留着并会重发；手机端对重复到达的段会**补发回执**（不再重转一遍），最终一定能收敛。
+2. **重复回执不会误删。** `purge()` 对不存在的文件直接返回，只清理发送记录。
+3. **可以关掉。** `UserDefaults` 里 `athos.link.purgeLanded = false` 就保留双份，排查「手机到底存下来了没有」时会用到。
+
+代价要说清：手机上那份成了唯一副本。所以录音详情页的删除按钮是有真实风险的，文案里写明了这一点。
 
 ### 为什么判断留在手表
 
@@ -302,7 +336,7 @@ make doctor
 
 | 结论 | 下一步 |
 |---|---|
-| 可以装到真机 | `⌘R`，或 `./redeploy.sh <手表UDID>` |
+| 可以装到真机 | `⌘R`，或 `./tools/redeploy.sh` |
 | 签名就绪但没检测到手表 | 接上手表重跑体检，或先 `make sim` |
 | 只能跑模拟器 | 按下面第 1~3 步补签名 |
 
@@ -365,19 +399,25 @@ open AthosWatch.xcodeproj
 
 ### 5. 每周重装
 
-7 天后 App 图标点不开。两种方式：
+免费 Personal Team 签的 App **7 天后图标点不开**（提示「Athos 已不可用」）。两种方式续期：
 
 - Xcode 里重新 **⌘R**
-- 或跑脚本（先 `chmod +x redeploy.sh`）：
+- 或跑脚本（脚本已在 `tools/` 里，不用自己写）：
 
 ```bash
-xcrun devicectl list devices        # 找到手表的 UDID
-./redeploy.sh <手表UDID>
+./tools/redeploy.sh                 # 自动找唯一连接的 iPhone
+./tools/redeploy.sh --dry-run       # 只打印命令，不执行
 ```
+
+脚本做三件事：`xcodebuild` 重新签名构建 → `devicectl install` 装进 iPhone → 手表 App 作为伴随 App 由系统同步过去。
+
+> ⚠️ 两个已知前提：
+> ① 命令行构建 `iphoneos` 目标时若报 `StateMacro could not be found / malformed response`，不是签名也不是代码问题——是外层环境不允许嵌套沙箱，详见「端到端跑通时抓到的五个真实缺陷」第 5 条。`project.yml` 已通过 `-disable-sandbox` 修掉。
+> ② 如果手表上没跟着更新，回 Xcode 把 scheme 切到 `AthosWatch`、目标选这只表，⌘R 一次。
 
 > ⚠️ 重装前先把 `Documents/Segments/` 里的录音导出——重签重装有可能清空 App 沙盒。
 
-签名与 Bundle ID 已经写好在 `project.yml` 里（Team `UAXGUNTFU8`、`com.kakaqiang.athos`），换电脑或换账号时改这两行即可，不必在 Xcode 图形界面里再改一遍——**图形界面里改的签名会被下一次 `xcodegen generate` 冲掉**。
+签名与 Bundle ID 已经写好在 `project.yml` 里（Team `UAXGUNTFU8`；手机 `com.kakaqiang.athos.phone`，手表 `com.kakaqiang.athos.phone.watchkitapp`——伴随 App 的 bundle id 必须以宿主为前缀，否则安装被拒）。换电脑或换账号时改这几行，或直接跑 `bash tools/set-team.sh`，不必在 Xcode 图形界面里改——**图形界面里改的签名会被下一次 `xcodegen generate` 冲掉**。
 
 ### 装不上时的排查顺序
 
@@ -426,9 +466,40 @@ defaults read com.apple.dt.Xcode IDEProvisioningTeamByIdentifier
 屏幕上的三种状态（灰=待机、青=在听、绿=记录中）见上面「运行」一节的表。其中「在听」是最常态：麦克风在工作，但没人说话，一个字节都不写。
 
 - 说话后 **0.3 秒**开始写，静音后 **2 秒**收尾；句子之间的短暂停顿不会把一段话切碎
-- 息屏、切到表盘、放下手腕都可以继续录（`UIBackgroundModes: audio`），表盘顶部会有系统录音红点——这是给被录音者看的，不要关掉
+- **息屏、切到表盘、放下手腕都会继续录**——但必须在前台点开录音，切到后台之后不能重新开始，只能继续
 - 来电或别的 App 抢麦克风会硬中断，App 会保留中断前的内容并提示，不会假装还在录
 - 表盘常亮（AOD）时环上的动画会自动停下，只留静态图形，省电；数字照常显示，因为它是静态的
+- 息屏时表盘顶部会有系统录音红点——这是给被录音者看的，不要想办法关掉
+
+### 后台到底还录不录：一个可以自己验的结论
+
+**会录。** 依据不是猜的，是 Apple 的 Info.plist 键值文档对 `UIBackgroundModes` 的原文：
+
+> In watchOS 4 and later, you no longer need the key to play audio in the background. […] **Additionally, all watchOS 4 apps can record audio in the background. You must start recording in the foreground, but recording continues when the app transitions to the background.**
+
+两个要点，第二个最容易被忽略：
+
+1. **后台录音不需要 `UIBackgroundModes`**。这个键在 watchOS 4 之后是给**播放**用的（本工程仍然保留，因为表上手滑即有回听需求）。
+2. **必须在前台开始录音**。已经放下手腕的 App 不能自己开始采集——系统不允许任何 App 自行起麦，这也解释了为什么「录一整天」必须由用户手动开始。
+
+但文档是文档，实现会变，所以工程里留了一个自证装置：录音期间每积满 30 秒音频，往 `Documents/athos-heartbeat.log` 写一行。
+
+```
+2026-11-17T13:55:25Z frames=481424 state=idle engine=true lvl=-140.0 floor=-60.0 open=-48.0
+```
+
+| 字段 | 含义 |
+|---|---|
+| `frames` | 累计已处理帧数。481424 ≈ 30 秒 × 16 kHz |
+| `state` | 门控状态：`idle` / `recording` |
+| `engine` | `AVAudioEngine` 是否在跑 |
+| `lvl` / `floor` / `open` | 当前电平 / 噪声底 / 开门阈值，单位 dBFS |
+
+`lvl` 是排障的关键：`-140.0` 是数字静音（全零缓冲），说明麦克风没有输入；在 `-55 ~ -45` 之间浮动才是真实环境声。**光看门控状态分不出「没接麦克风」和「麦克风好着但房间很安静」，看这两个数一眼就能分**——模拟器卡的正是前一种。
+
+**验证方法**：开始录音 → 放下手腕等 5 分钟 → 抬手停止 → `make export`。行数跟着时间涨，说明后台一直在回调；如果断在某一刻，那一刻就是被挂起了，行数停在哪儿一目了然。这比「看界面还在不在动」可靠——界面本来就不该在息屏时刷新。
+
+模拟器验不了这件事（没有麦克风，tap 只产出零缓冲），所以这条结论在真机上才算最终成立，`make export` 会一并把这个日志带出来。
 
 一小时大约产生 8–9 MB 音频（16 kHz 单声道 AAC）。电量开销取决于你说了多少话，见「真机功耗实测协议」。
 
@@ -461,10 +532,10 @@ defaults read com.apple.dt.Xcode IDEProvisioningTeamByIdentifier
 
 ```bash
 cd AthosWatch
-chmod +x tools/pull-recordings.sh
 
-./tools/pull-recordings.sh ./export          # 自动：有真机走真机，没有就走已启动的模拟器
-./tools/pull-recordings.sh ./export --sim    # 强制走模拟器
+./tools/pull-recordings.sh ./export              # 手表录音（真机优先，没有就走已启动的模拟器）
+./tools/pull-recordings.sh ./export --sim        # 强制走模拟器
+./tools/pull-recordings.sh ./export-phone --phone  # 手机端收到的副本 + link.log
 ```
 
 脚本做的事：
@@ -472,6 +543,56 @@ chmod +x tools/pull-recordings.sh
 1. 找设备（真机优先，`devicectl list devices` 里的模拟器会被排除）
 2. 把 `Documents/Segments` 整个拷到 `./export`
 3. 生成 `index.csv`：文件名、开始时间、时长（秒）、字节，供后续转写/统计直接读
+
+`--phone` 的用途不一样：它拿的是**蓝牙传过去之后**手机沙盒里的 `Documents/Inbox`，外加 `Documents/link.log`。判断「到底同步成功没有」只能靠这份日志——手机界面上看不见这件事。
+
+### 3. 手机端：录音页（推荐日常用）
+
+手机 App 有三个 Tab：答应了什么 / 录音 / 复盘。中间的「录音」就是同步状态的答案页。
+
+**最上面是连接状态。** 它先于同步数字回答一个更前置的问题：**手表连上了没有。** 顺序是有意的——没连上的时候，下面那张卡的数字全都不动，会让人误以为卡住了。
+
+这里刻意不用一个「已连接 / 未连接」的布尔值，因为三种「没连上」要用户做的事完全不同：
+
+![连接状态：已连接 / 已配对但未连接](docs/phone-link-away.png)
+
+| 显示 | 含义 | 用户该做什么 |
+|---|---|---|
+| 已连接 | 手表就在旁边，可即时传 | 不用管 |
+| 已配对 · 当前未连接 | 配对和安装都正常，只是手表 App 不在前台 | **什么都不用做**，回前台自动恢复 |
+| 手表上还没装 Athos | 表配好了，App 没装 | 去 iPhone 的 Watch App 装 |
+| 没有已配对的手表 | 从没配对过 | 去 Watch App 配对新表 |
+
+第二行是这张卡存在的理由。若把它显示成「未连接」，用户会去重配对——把一个正常工作的情况当成故障处理。所以文案写的是「手表 App 回到前台会自动恢复；录下的音频会排队，下次连上时补传，不会丢」。
+
+三项指标（配对 / 手表 App / 即时通道）对应 `WCSession` 的三个不同事实，右上角还有一句「最后收到 N 分钟前」：**可达性回答「现在能不能发」，最后收到回答「它最近还活着吗」**——手表在后台不可达，但十分钟前刚传过音频，说明链路是好的。这两个不能互相替代。
+
+首页顶部也有一行同名状态（不带卡片，只是一句话），因为「今天到底会不会传过来」是每天都要确认一次的事。
+
+**下面是同步总览。** 一行数字回答「传过来了没有」：多少段、多少已转写、多少待转写、多少失败。下面一句话说清东西在哪，例如「6 段已安全存在这台手机上 · 3 段没转出文字，点开能看到原因」。如果手表还在推，会写成「手表上还有 N 段在排队」——这个数字来自手表推来的账本快照，手机自己算不出来。
+
+**中间是月历。** 有录音的日期下面一个小圆点，点某天即在下方列出当天全部录音，按时间正序（同一天的顺序就是实际说话顺序）。跨月用两侧箭头。
+
+**每一条显示**：时间、时长、状态徽章（已转写 / 待转写 / 转写失败）、以及转写文本前两行。点开进入详情。
+
+**详情页能做四件事**：
+
+| 操作 | 说明 |
+|---|---|
+| 播放 | 拖动进度条可跳转；手表上的原件已删，播的是 Inbox 里的副本 |
+| 看全文 | 转写文字可选中复制 |
+| 写成提醒事项 | 写进系统「提醒事项」，标题带日期，正文附原文 |
+| 重新转写 | 只在失败/待转写时出现，点完回到列表看状态变化 |
+
+> 手机上这段音频是**唯一副本**：手表确认「手机已落盘」后就把原件删了。所以删除按钮有明确风险，文案里也写明了这一点。
+
+不依赖界面时，仍可用命令行：
+
+| 想听什么 | 怎么做 |
+|---|---|
+| 手机收到的副本 | `make pull-phone`，然后 `afplay ./export-phone/Inbox/*.m4a` |
+| 确认同步是否成功 | 同上，看 `./export-phone/link.log` 里的「收下 / 落地回执 / 转写完成」 |
+| 手表上还没搬走的 | `make export`（同步完成后手表上通常是 0 段） |
 
 ```
 → 目标设备：模拟器 6D308C7E-…
@@ -486,7 +607,7 @@ for f in export/*.m4a; do afinfo "$f" | grep duration; done     # 只看时长
 open export/index.csv                                          # 清单
 ```
 
-真机路径**未在本机验证过**（手上没有真机）：`devicectl device copy from --domain-type appDataContainer --domain-identifier com.kakaqiang.athos --source Documents/Segments`。第一次跑如果报 `Transfer Files is not supported`，说明连的是模拟器；如果报超时，多半是手表锁屏或没在充电。
+真机路径**未在本机验证过**（手上没有真机）：`devicectl device copy from --domain-type appDataContainer --domain-identifier com.kakaqiang.athos.phone.watchkitapp --source Documents/Segments`。第一次跑如果报 `Transfer Files is not supported`，说明连的是模拟器；如果报超时，多半是手表锁屏或没在充电。
 
 连不上手表时的兜底：**Xcode → Window → Devices and Simulators → 选中手表 → 选中 Athos → 齿轮菜单 → Download Container…**，得到的 `.xcappdata` 右键「显示包内容」，进 `AppData/Documents/Segments`。
 
@@ -528,6 +649,73 @@ MP4 的 `moov`（索引）只在文件**关闭**时才写。App 被系统杀掉�
 
 ---
 
+## 图标
+
+两端共用一套图形语言，直接沿用 `SonicOrbView` 的主视觉：**一圈长短不一的声波短棒 + 中心一个对勾**。语义是「录下来 → 兑现」，缩到最小仍在讲同一件事。
+
+![手机端与手表端图标](docs/icons/preview-watch-grid.png)
+
+### 为什么是画出来的，不是导出来的
+
+图标最小要显示到 60pt。这个尺寸下，边缘差半个像素、描边粗细不齐、圆角半径差 2px，都会被放大成「廉价感」。位图缩放会带进这些噪声，矢量几何不会：每次输出逐像素一致，调一个参数就能重出全套七张图。
+
+生成脚本是 `tools/make-icon.swift`，用 CoreGraphics 直接绘制：
+
+```bash
+make icon     # 或：swift tools/make-icon.swift docs/icons .
+```
+
+第二个参数是工程根目录，给了它就会同时写出 `Phone/Assets.xcassets` 与 `Sources/Assets.xcassets`。少了这个参数只出预览图，不动工程。
+
+### 几个调出来的参数
+
+| 参数 | 值 | 为什么 |
+|---|---|---|
+| 短棒外端半径 | 最长 430 + 圆头 17 = 447 | 画布半宽 512。第一版给到 544，四周被切平——**出界比构图松散严重得多** |
+| 短棒宽度 | 34 | 与长度的比例约 1:5，够粗才不会被 60pt 缩没 |
+| 短棒半径 | 内端 255 | 与对勾之间留出「呼吸」，太近会粘成一团 |
+| 对勾尺寸 | 300 × 195，线宽 66 | 折角做成钝角；锐角在小尺寸下会糊成一坨 |
+| 手表 inset | 0.95 | 见下 |
+
+手表版为什么只收 5%：短棒外端本来只到半径 447，落在内切圆 512 之内，天然不会被圆形蒙版切到。一度按「四角看不见」的思路收到 0.84，结果内容只占圆半径七成，在手表网格里发空——**圆形蒙版不会切掉内切圆以内的东西**，这个想当然的判断按几何算一遍就破了。
+
+### 去掉的那条外圈细环
+
+初版在半径 470 处画了一圈 alpha 0.09 的细环给构图收边。装到设备上才发现它一定被蒙版切断：iOS 的方圆形在四个对角、watchOS 的整圈，都会把这条环切出缺口，留下一条断掉的白发丝。60pt 下看不见，1024 下是明确瑕疵。**能被蒙版切到的装饰线，不要画。**
+
+### 深色与着色变体
+
+iOS 18 起系统会按用户设置挑图标。不提供深色/着色版，系统会拿主图硬算，结果通常发灰发脏。手机端三档都给：
+
+![默认 / 深色 / 着色三档](docs/icons/preview-phone-variants.png)
+
+| 变体 | 背景 | 短棒 | 对勾 |
+|---|---|---|---|
+| 默认 | 深蓝径向渐变 | 青 `#5CD4F5` | 近白 |
+| 深色 | 近黑 `#0D1730 → #030510` | 略提亮的青 | 近白 |
+| 着色 | 灰度 0.02 | 灰度 0.66 | 纯白 |
+
+着色版必须是灰度的：系统拿明度乘用户选的色相，彩色图会算歪。`actool` 会给它打上 `ISAppearanceTintable` 标记，`xcrun assetutil --info Assets.car` 里能看到。
+
+### 怎么验的
+
+不靠肉眼看大图，靠三条可复现的证据：
+
+```bash
+# 1. 资源目录能否编译（不碰 Swift，绕开一切构建环境问题）
+xcrun actool Phone/Assets.xcassets --compile /tmp/act --platform iphoneos \
+  --minimum-deployment-target 17.0 --app-icon AppIcon --target-device iphone
+# 2. 三档变体是否真进了包
+xcrun assetutil --info /tmp/act/Assets.car | grep -i appearance
+# 3. 装到模拟器，回桌面截图标本身
+xcrun simctl terminate <UDID> com.kakaqiang.athos.phone
+xcrun simctl io <UDID> screenshot /tmp/home.png
+```
+
+第 3 条是唯一能证明「系统真的这样画」的方法，前两条只证明「资源没错」。手表端截不到应用网格（模拟器导航需要辅助功能权限，被系统拒绝），所以手表图标是按 watchOS 的圆形蒙版做等价渲染确认的，**不是真机实拍**。
+
+---
+
 ## 目录结构
 
 ```
@@ -564,20 +752,25 @@ AthosWatch/
 │   │   └── SegmentStore.swift       读取 sidecar、试听、删除
 │   ├── Session/
 │   │   └── RecordingController.swift 权限、中断、状态广播
-│   └── UI/
+│   ├── UI/
 │       ├── SonicOrbView.swift       主视觉：环形声波 + 光晕 + 分段进度弧
 │       ├── SegmentsView.swift       录音列表 + 就地试听
 │       └── PromisesView.swift       表上的「我答应了什么」（含链路状态与空态诊断）
+│   └── Assets.xcassets/AppIcon.appiconset  App 图标（由 tools/make-icon.swift 生成）
 ├── Phone/                           手机端
-│   ├── App/AthosPhoneApp.swift      入口 + 两个 Tab
+│   ├── App/AthosPhoneApp.swift      入口 + 三个 Tab
 │   ├── Data/PromiseStore.swift      账本容器、演示数据、-reminderProbe 自检
+│   ├── Data/AudioLibrary.swift      Inbox 索引：同步状态、按日分组、转写记录持久化
 │   ├── Services/ReminderWriter.swift 写系统提醒事项（只有 iOS 能做）
-│   ├── Services/PhoneLink.swift      蓝牙：收音频、转写、回传、收快照、下发指令
+│   ├── Services/PhoneLink.swift      蓝牙：收音频、回执、转写、回传、收快照、下发指令
 │   ├── Services/LocalTranscriber.swift SFSpeechRecognizer 封装 + 按停顿聚句
 │   └── UI/
 │       ├── PromiseHomeView.swift    我答应了什么：三段列表 + 原话时间线
+│       ├── LinkStatusCard.swift     手表连接状态：四种状态 + 三项事实 + 最后收到时间
+│       ├── AudioLibraryView.swift   录音：同步总览 + 月历 + 当日列表 + 播放/提醒详情
 │       ├── ReviewView.swift         周复盘：结论句 + 指标 + 这周的原话
 │       └── Theme.swift              配色与时间文案
+│   └── Assets.xcassets/AppIcon.appiconset  App 图标（含深色 / 着色变体）
 ├── Tests/
 │   ├── main.swift                   手表端：门控、功耗、时长格式
 │   └── promises/main.swift          手机端：时间解析、合并语义、复盘口径
@@ -585,10 +778,12 @@ AthosWatch/
 │   ├── build-phone.sh               手机端一键构建 + 装机 + 截图
 │   ├── link-test.sh                 蓝牙链路端到端验证（真实中文语音）
 │   ├── doctor.sh                    环境体检（能不能装真机、卡在哪步）
-│   ├── pull-recordings.sh           把真机上的录音导到本机
+│   ├── pull-recordings.sh           导出手表录音，或手机 Inbox + link.log（--phone）
+│   ├── redeploy.sh                  免费团队 7 天过期后的重签重装（xcodebuild + devicectl）
 │   ├── run-synthetic.sh             模拟器上跑全链路（合成信号）
 │   ├── preview.sh                   手表端一键预览
 │   ├── set-team.sh                  写入 Team ID
+│   ├── make-icon.swift              画图标 + 写出两端 Assets.xcassets
 │   └── setup-xcode.sh               装完 Xcode 的收尾配置
 ├── Makefile                         常用命令入口（make help 看全部）
 └── docs/                            界面截图
@@ -667,6 +862,8 @@ GATE_OPEN=8 GATE_TAIL=1.0 make gate     # 开场 +8dB，收场驻留 1.0 秒
 | 看界面 | `make sim` |
 | 验证门控+写盘整条链路 | `make run` |
 | 把录音拿到电脑 | `make export` |
+| 看手机到底收到没有 | `make pull-phone`（含 `link.log`） |
+| 证书过期后重装 | `./tools/redeploy.sh` |
 | 确认真机能编过 | `make device` |
 | 新增文件后 | `make gen` |
 | 全部清掉 | `make clean` |
@@ -676,9 +873,9 @@ GATE_OPEN=8 GATE_TAIL=1.0 make gate     # 开场 +8dB，收场驻留 1.0 秒
 模拟器没有麦克风输入，但可以灌合成信号，把除真实采集外的整条链路跑通：
 
 ```bash
-xcrun simctl launch <DEVICE_UDID> com.kakaqiang.athos -synthetic
+xcrun simctl launch <DEVICE_UDID> com.kakaqiang.athos.phone.watchkitapp -synthetic
 # 12 秒后读取：
-C=$(xcrun simctl get_app_container <DEVICE_UDID> com.kakaqiang.athos data)
+C=$(xcrun simctl get_app_container <DEVICE_UDID> com.kakaqiang.athos.phone.watchkitapp data)
 ls -l "$C/Documents/Segments"        # 两个 .m4a + 两个 .json
 cat "$C/Documents/athos-trace.log"   # 每次开关门的读数
 ```
@@ -724,18 +921,37 @@ cat "$C/Documents/athos-trace.log"   # 每次开关门的读数
 
 教训是：**watchOS 上不要假设根视图会给你全屏提议**。凡是依赖 `Spacer` 分空间的布局，先用 `GeometryReader` 把尺寸钉死。
 
-**5. Xcode 27 的增量编译会让 SwiftUI 宏插件失效（环境级）**
+**5. 「StateMacro could not be found」不是 Xcode 坏了，是嵌套沙箱被拒**
 
-改完任何 SwiftUI 文件再增量构建，必报：
+改完任何 SwiftUI 文件再构建，可能报：
 
 ```
 external macro implementation type 'SwiftUIMacros.StateMacro' could not be found
 for macro 'State()'; swift-plugin-server produced malformed response
 ```
 
-报错位置指向 `@State` 那一行，看着像代码问题，其实和代码无关。同一份代码全量构建必过、增量构建必挂，与沙盒、与 `SWIFT_ENABLE_EXPLICIT_MODULES` 都无关（两者都试过，无效）。
+报错位置指向 `@State` 那一行，看着像代码问题。这里曾经误判成「Xcode 27 增量编译的 bug」，于是试了一堆不相干的开关：`-skipMacroValidation`、`SWIFT_ENABLE_EXPLICIT_MODULES=NO`、`pkill swift-plugin-server`、换全新 DerivedData、甚至怀疑是增量编译——全部无效，因为它们都不是原因。
 
-绕过：`tools/build-phone.sh` 每次先 `rm -rf build-phone`。代价是一次全量约 50 秒，比反复猜这个错便宜。
+真实原因躲在报错的第一行，很容易被后面几百行诊断淹没：
+
+```
+sandbox-exec: sandbox_apply: Operation not permitted
+```
+
+展开宏要起 `swift-plugin-server` 子进程，Swift 驱动默认用 `sandbox-exec` 把它包一层。如果**外层环境本身已经在沙箱里**（自动化脚本、远程会话、CI 容器、某些 IDE 的内置终端），沙箱里再开沙箱会被内核拒绝，插件服务器直接起不来，前端只能回一句 `malformed response`。
+
+验证方法不需要整个工程，一段代码就够：
+
+```bash
+printf 'import SwiftUI\nstruct P: View { @State var n = 0; var body: some View { Text("\\(n)") } }\n' > /tmp/p.swift
+xcrun swiftc -target arm64-apple-ios17.0-simulator \
+  -sdk "$(xcrun --sdk iphonesimulator --show-sdk-path)" -c /tmp/p.swift -o /tmp/p.o
+# 报 sandbox_apply → 加上 -disable-sandbox 再跑一次，能出 .o 就说明是这个问题
+```
+
+修复：`project.yml` 的 `OTHER_SWIFT_FLAGS` 里加 `-disable-sandbox`（已加）。它只关掉编译器给子进程套的那层沙箱，不关编译产物本身的任何检查。
+
+顺带纠正一个旧结论：**增量编译没有坏**，宏插件好着，之前「全量必过、增量必挂」的规律只是碰巧——真正的分界线是「这一跑有没有成功起过插件服务器」。`tools/build-phone.sh` 里每次 `rm -rf` 全量重建的做法还是留着（省得排查），但不再是必需。
 
 同源的另一坑：新增源文件后不跑 `xcodegen generate`，编译期会报「cannot find `ReminderWriter` in scope」——工程文件是生成的，不会自动收录新文件。构建脚本里已经固定先 generate 再 build。
 
@@ -807,7 +1023,7 @@ for macro 'State()'; swift-plugin-server produced malformed response
 界面上没有阈值入口了（屏幕留给状态表达），改参数走启动参数：
 
 ```bash
-xcrun simctl launch <UDID> com.kakaqiang.athos -synthetic -sensitivity 8 -closeDwell 1.5
+xcrun simctl launch <UDID> com.kakaqiang.athos.phone.watchkitapp -synthetic -sensitivity 8 -closeDwell 1.5
 ```
 
 | 参数 | 默认 | 含义 |
@@ -857,7 +1073,7 @@ xcrun simctl launch <UDID> com.kakaqiang.athos -synthetic -sensitivity 8 -closeD
 
 写入之后用 `fetchReminders` 读回来核对标题，不是「没报错就算成功」。
 
-**手机端界面**：`docs/phone-home.png`、`docs/phone-review.png`，iPhone 18 Pro / iOS 27.2 模拟器实拍。
+**手机端界面**：`docs/phone-home.png`、`docs/phone-link-ready.png`、`docs/phone-link-away.png`、`docs/phone-review.png`、`docs/phone-audio.png`、`docs/phone-audio-detail.png`，iOS 27.2 模拟器实拍。
 
 **手表端**：见「当前状态」里的门控与写盘记录；`make gate` 13 项时长格式断言。
 
@@ -867,10 +1083,15 @@ xcrun simctl launch <UDID> com.kakaqiang.athos -synthetic -sensitivity 8 -closeD
 
 - **不能自行开始监听**。iOS/watchOS 都不允许 App 在后台自动启动录音，必须由人点击。后续可用快捷指令自动化（接电源 / 连耳机时启动）绕开这一步。
 - **来电会硬中断**。通话抢占麦克风，任何录音 App 都一样。当前实现会保留中断前内容并提示，不会假装还在录。
-- **后台保活未验证**。`UIBackgroundModes: audio` 在 watchOS 上的实际行为需要在真机上验证（参照 Just Press Record 等同行的表现）。若息屏后引擎被挂起，需要叠加 workout session 或 `WKExtendedRuntimeSession` 保活，这部分我留了接口但没写实现。
-- **模拟器无声**。Xcode 预览里门控不会因为真实说话而动，要看链路请用 `-synthetic`（合成信号），要看真实电平必须真机。
-- **无转写**。音频只是落盘，转写是下一层的事。承诺引擎目前吃的是文本，所以演示数据是手写的对话；把真录音接上之前，判断链路只是在「已知原文」的条件下被验证过。
-- **两端还没连起来**。手表录的片段不会自动出现在手机上（缺 WCSession 传文件），手机上的承诺也不会回到手表。现在两个 target 各自能跑，但不是一个闭环。
+- **后台保活未在真机验证**。系统层面 watchOS 4+ 支持后台录音（见「后台到底还录不录」），本工程也留了 30 秒心跳用于真机验证，但目前尚未在真机上跑过这条。若实测被挂起，需要叠加 workout session 或 `WKExtendedRuntimeSession`。
+- **模拟器里的麦克风是「假的」——它给的是全零缓冲，不是安静的房间。** 实测心跳日志 `lvl=-140.0 dBFS`：`-140` 是数字静音（所有采样点都是 0）的取值，真实安静房间大约在 `-55 ~ -45 dBFS` 之间浮动。所以模拟器上点开始录音后：
+
+  - 引擎确实起来了（`engine=true`），音频回调也确实在跑（30 秒累计 481424 帧，与 16 kHz 吻合）；
+  - 但门控永远读到 `state=idle`，因为 `-140 dBFS` 离开门阈值 `-48 dBFS` 差着 92 dB；
+  - 于是一个字节都不写盘，主屏那个「已录时长」自然不动。
+
+  **这不是卡死**，而是「没有声音可录」时正确的结果——这个数字统计的是已录内容，不是会话运行时长。要看到它动，用 `-synthetic`（合成信号）或上真机。
+
 - **说话人分离未做**。「谁答应的」目前靠 `Utterance.speaker` 这个字段，真实场景下需要声纹或按键区分——没有它，对方提的请求可能被误记成我的承诺。
 - **规则引擎的覆盖上限**。「帮我把那个东西弄一下」这类没有动作词、没有时间的句子会被忽略。这是有意的保守，但意味着漏记。
 

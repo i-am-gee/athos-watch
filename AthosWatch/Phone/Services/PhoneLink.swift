@@ -20,6 +20,40 @@ final class PhoneLink: NSObject, ObservableObject {
     @Published private(set) var lastNote: String?
     @Published private(set) var log: [String] = []
 
+    // MARK: 链路状态
+    //
+    // 三个量必须分开存，不能合成一个「已连接」：
+    //   isPaired / isWatchAppInstalled  是静态事实，配一次管很久；
+    //   isReachable 是此刻能不能即时送达，只在手表 App 前台时为真。
+    // 合成一个布尔的话，「手表 App 在后台」会被显示成「没连上」，
+    // 用户就会去重配对——把一个正常工作的情况当成故障处理。
+    @Published private(set) var isReachable = false
+    @Published private(set) var isPaired = false
+    @Published private(set) var isWatchAppInstalled = false
+
+    /// 最后一次从手表收到任何数据的时间。
+    /// 可达性回答「现在能不能发」，这个回答「它最近还活着吗」——两者不能互替：
+    /// 手表在后台不可达，但十分钟前刚传过音频，说明链路是好的。
+    @Published private(set) var lastContactAt: Date?
+
+    /// 链路健康度。外显一句话，内部必须能分辨状态——因为每种状态要用户做的事不一样。
+    enum LinkHealth {
+        case unsupported
+        case activating
+        case notPaired
+        case watchAppMissing
+        case ready
+        case away
+    }
+
+    var health: LinkHealth {
+        guard WCSession.isSupported() else { return .unsupported }
+        guard isActivated else { return .activating }
+        guard isPaired else { return .notPaired }
+        guard isWatchAppInstalled else { return .watchAppMissing }
+        return isReachable ? .ready : .away
+    }
+
     /// 手表推来的账本快照。手机首页就是它的镜像。
     var onSnapshot: ((LedgerSnapshot) -> Void)?
 
@@ -76,6 +110,7 @@ final class PhoneLink: NSObject, ObservableObject {
     // MARK: 收文件 → 转写 → 回传
 
     private func handle(file: WCSessionFile) {
+        touch()
         let metadata = file.metadata ?? [:]
         guard let raw = metadata[LinkKey.payload] as? Data,
               let descriptor = LinkPayload.unpack(raw, as: SegmentDescriptor.self) else {
@@ -99,6 +134,7 @@ final class PhoneLink: NSObject, ObservableObject {
     /// 小段走的是字典通道，音频是 Data 而不是文件 URL。
     /// 落盘之后再走同一条处理路径——两条通道不应该有第二套逻辑。
     private func handleIncoming(_ userInfo: [String: Any]) {
+        touch()
         guard let audio = userInfo[LinkKey.audio] as? Data,
               let raw = userInfo[LinkKey.payload] as? Data,
               let descriptor = LinkPayload.unpack(raw, as: SegmentDescriptor.self) else {
@@ -120,7 +156,10 @@ final class PhoneLink: NSObject, ObservableObject {
     /// 文件已经在 Inbox 里了，接下来是排进转写队列
     private func accept(descriptor: SegmentDescriptor, at destination: URL, force: Bool = false) {
         guard force || !transcribed.contains(descriptor.id) else {
-            LinkLog.write("手机：\(descriptor.id) 已转写过，跳过")
+            // 这段早转写过了，说明它又被重发了一次——多半是上次的落地回执
+            // 没到手表，那边就一直不敢删。补发一次回执，别再转一遍。
+            LinkLog.write("手机：\(descriptor.id) 已转写过，补发落地回执")
+            sendLanded(descriptor)
             return
         }
         receivedCount += 1
@@ -129,6 +168,16 @@ final class PhoneLink: NSObject, ObservableObject {
             descriptor.id, descriptor.duration, descriptor.bytes / 1024
         ))
         appendLog("收到 \(descriptor.id)")
+
+        // 元数据落到 sidecar。不写的话，下次冷启动只能靠文件名猜时间与时长，
+        // 而「按日期看录音」这个功能完全依赖 startedAt 准确。
+        AudioLibrary.writeSidecar(descriptor, for: destination)
+        AudioLibrary.shared.reload()
+
+        // 立刻回执。此刻音频已经完整躺在 Inbox 里，手表那份可以删了——
+        // 不等转写，是因为转写失败率比传输失败率高得多，等它会把
+        // 识别不出的段永久卡在手表上。
+        sendLanded(descriptor)
 
         // 注入模式：等整批音频到齐再一次放出去，而不是启动后定时器空转等。
         // 触发点放在「段落地之后」，就不会出现「定时器跑完了文件还没来」。
@@ -175,6 +224,7 @@ final class PhoneLink: NSObject, ObservableObject {
             send(payload, for: descriptor.id)
 
             transcribed.insert(descriptor.id)
+            AudioLibrary.shared.markTranscribed(descriptor.id, chunks: chunks, engine: outcome.engine)
             LinkLog.write("手机：转写完成 \(descriptor.id) → \(chunks.count) 句 [\(outcome.engine)]")
             for chunk in chunks {
                 LinkLog.write(String(format: "    %5.2fs  %@", chunk.start, chunk.text))
@@ -183,6 +233,28 @@ final class PhoneLink: NSObject, ObservableObject {
         } catch {
             LinkLog.write("手机：转写失败 \(descriptor.id) → \(error.localizedDescription)")
             appendLog("转写失败：\(error.localizedDescription)")
+            AudioLibrary.shared.markFailed(descriptor.id, reason: error.localizedDescription)
+        }
+    }
+
+    /// 告诉手表「这段我收下了，你那边可以删」。
+    ///
+    /// 必须真的送到：它触发的是一次不可逆的删除，所以宁可走排队通道多等一会儿，
+    /// 也不能用一条可能立刻丢掉的即时消息打发过去。
+    private func sendLanded(_ descriptor: SegmentDescriptor) {
+        let receipt = LandedReceipt(segmentID: descriptor.id, at: Date(), bytes: descriptor.bytes)
+        guard let payload = LinkPayload.envelope(receipt) else { return }
+
+        if WCSession.default.isReachable {
+            WCSession.default.sendMessage(payload, replyHandler: { _ in
+                LinkLog.write("手机：落地回执已确认 \(descriptor.id)")
+            }, errorHandler: { error in
+                LinkLog.write("手机：落地回执未确认 → \(error.localizedDescription)，改排队")
+                WCSession.default.transferUserInfo(payload)
+            })
+        } else {
+            WCSession.default.transferUserInfo(payload)
+            LinkLog.write("手机：落地回执排队 \(descriptor.id)")
         }
     }
 
@@ -206,6 +278,41 @@ final class PhoneLink: NSObject, ObservableObject {
     }
 
     // MARK: 重放
+
+    /// 只重转一段。用户在录音详情里点了「重新转写」。
+    ///
+    /// 不必重走蓝牙——Inbox 里已经有一份完整副本，这也是当初落盘时
+    /// 先拷贝再转写的原因：转换随时能重来，原件已经在手表上删了。
+    func retranscribe(_ identifier: String) {
+        let url = inbox.appendingPathComponent(identifier)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            LinkLog.write("手机：重转失败，Inbox 里没有 \(identifier)")
+            return
+        }
+        guard let started = SegmentStamp.date(from: identifier) else {
+            LinkLog.write("手机：重转失败，文件名解不出时间 \(identifier)")
+            return
+        }
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        var duration = 0.0
+        if let file = try? AVAudioFile(forReading: url) {
+            let rate = file.processingFormat.sampleRate
+            duration = rate > 0 ? Double(file.length) / rate : 0
+        }
+        AudioLibrary.shared.clearFailure(identifier)
+        transcribed.remove(identifier)
+        LinkLog.write("手机：重转 \(identifier)")
+        accept(
+            descriptor: SegmentDescriptor(
+                id: identifier,
+                startedAt: started,
+                duration: duration,
+                bytes: size
+            ),
+            at: url,
+            force: true
+        )
+    }
 
     /// 把 Inbox 里已经收下的段重新转写一遍。
     ///
@@ -288,6 +395,7 @@ final class PhoneLink: NSObject, ObservableObject {
     // MARK: 收快照
 
     private func handle(context: [String: Any]) {
+        touch()
         guard let data = context[LinkKey.payload] as? Data,
               let snapshot = LinkPayload.unpack(data, as: LedgerSnapshot.self) else { return }
         LinkLog.write("手机：收到账本快照 \(snapshot.commitments.count) 条承诺")
@@ -299,6 +407,21 @@ final class PhoneLink: NSObject, ObservableObject {
         lastNote = line
         log.append(line)
         if log.count > 20 { log.removeFirst(log.count - 20) }
+    }
+
+    /// 每次收到手表的任何一帧都调一次。这是「它还在」的唯一证据来源。
+    private func touch() {
+        lastContactAt = Date()
+    }
+
+    /// 把 WCSession 的四个事实搬进可观察属性。
+    /// 必须集中在一处读：分散读会漏掉 `sessionWatchStateDidChange`
+    /// （用户在 Watch App 里装了/删了表 App 时只有这个回调）。
+    private func refresh(from session: WCSession) {
+        isActivated = session.activationState == .activated
+        isReachable = session.isReachable
+        isPaired = session.isPaired
+        isWatchAppInstalled = session.isWatchAppInstalled
     }
 }
 
@@ -312,7 +435,7 @@ extension PhoneLink: WCSessionDelegate {
         error: Error?
     ) {
         Task { @MainActor in
-            self.isActivated = activationState == .activated
+            self.refresh(from: session)
             if let error {
                 LinkLog.write("手机：激活失败 \(error.localizedDescription)")
             } else {
@@ -351,7 +474,17 @@ extension PhoneLink: WCSessionDelegate {
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
         Task { @MainActor in
+            self.refresh(from: session)
             LinkLog.write("手机：可达性变化 reachable=\(session.isReachable)")
+        }
+    }
+
+    /// 用户在 Watch App 里装上或删掉表 App 时只有这个回调。
+    /// 不实现它，「手表 App 未安装」会一直停在上次的样子。
+    nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
+        Task { @MainActor in
+            self.refresh(from: session)
+            LinkLog.write("手机：手表状态变化 paired=\(session.isPaired) watchApp=\(session.isWatchAppInstalled)")
         }
     }
 

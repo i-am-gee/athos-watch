@@ -21,6 +21,29 @@ final class WatchLink: NSObject, ObservableObject {
     /// 还没送达手机的段数，底部那行小字用
     @Published private(set) var pendingCount = 0
     @Published private(set) var lastNote: String?
+    /// 每次因「手机已收下」而删除本地段，这个数就 +1。
+    /// 录音列表用它触发重载——删除发生在后台回调里，视图不会自己知道。
+    @Published private(set) var purgeRevision = 0
+    /// 已搬到手机的段数，界面上用来回答「现在还留着几段」
+    @Published private(set) var purgedCount = 0
+
+    /// 手机确认收下后，是否删掉手表上的原件。
+    ///
+    /// 默认开：音频已经在手机里存了完整副本，手表留着只是白占空间——
+    /// 一块 64GB 的表和一台 512GB 的手机，该把冷数据放哪边没有悬念。
+    /// 留了一个关掉的开关，因为在排查「手机那边到底存下来了没有」时，
+    /// 有人会想两边对照着听。
+    var autoPurgeLanded: Bool {
+        get {
+            UserDefaults.standard.object(forKey: purgeKey) as? Bool ?? true
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: purgeKey)
+            objectWillChange.send()
+        }
+    }
+
+    private let purgeKey = "athos.link.purgeLanded"
 
     /// 手机回传一段转写。在 `didReceiveUserInfo` 里同步回调。
     var onTranscript: ((TranscriptEnvelope) -> Void)?
@@ -73,6 +96,7 @@ final class WatchLink: NSObject, ObservableObject {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
 
         var queued = 0
+        LinkLog.write("同步：目录 \(SegmentInfo.directory.lastPathComponent) 共 \(files.count) 个 m4a，已记录 \(sent.count) 个")
         for url in files {
             let name = url.lastPathComponent
             guard !sent.contains(name) else { continue }
@@ -150,6 +174,42 @@ final class WatchLink: NSObject, ObservableObject {
         recount()
     }
 
+    // MARK: 落地即删
+
+    /// 手机已收下这一段，删掉手表上的原件。
+    ///
+    /// 只删音频和 sidecar，不动账本：账本里那条 utterance 早就把文本和
+    /// 时间戳存下来了，回放靠 `segmentFile` 这个名字去手机端找文件。
+    @discardableResult
+    func purge(_ identifier: String) -> Bool {
+        let audio = SegmentInfo.directory.appendingPathComponent(identifier)
+        let sidecar = audio.deletingPathExtension().appendingPathExtension("json")
+
+        guard FileManager.default.fileExists(atPath: audio.path) else {
+            // 已经删过了。回执重复到达很常见——`sendMessage` 成功之后，
+            // 兜底的 `transferUserInfo` 可能还是送到了。不当成错误处理，
+            // 只把 sent 里的残渣清掉，免得 pending 计数永远减不下去。
+            if sent.remove(identifier) != nil { recount() }
+            return false
+        }
+
+        do {
+            try FileManager.default.removeItem(at: audio)
+        } catch {
+            LinkLog.write("删除失败 \(identifier)：\(error.localizedDescription)")
+            return false
+        }
+        try? FileManager.default.removeItem(at: sidecar)
+
+        sent.remove(identifier)
+        purgedCount += 1
+        purgeRevision += 1
+        lastNote = "已搬到手机，本地删除"
+        LinkLog.write("删除：\(identifier) 已由手机落盘确认")
+        recount()
+        return true
+    }
+
     /// 把一个段推给手机。`transferFile` 不要求对端在线，
     /// 手机会在可达时收到——这正是我们要的语义，所以这里不判断 reachable。
     private func readInfo(_ url: URL) -> SegmentDescriptor? {
@@ -209,7 +269,11 @@ final class WatchLink: NSObject, ObservableObject {
             LinkLog.write("推送：session 未激活，快照留在本地")
             return
         }
-        guard let data = LinkPayload.pack(ledger.snapshot) else { return }
+        var snapshot = ledger.snapshot
+        // 顺手告诉手机「这边还压着几段」。手机界面上那句
+        // 「手表上还有 3 段在排队」就是从这里来的。
+        snapshot.pendingSegments = pendingCount
+        guard let data = LinkPayload.pack(snapshot) else { return }
         do {
             try session.updateApplicationContext([LinkKey.payload: data])
             LinkLog.write("推送：\(ledger.commitments.count) 条承诺 → 手机")
@@ -231,6 +295,16 @@ final class WatchLink: NSObject, ObservableObject {
             LinkLog.write("收到转写 \(transcript.segmentID)  \(transcript.chunks.count) 句  engine=\(transcript.engine)")
             lastNote = "手机回了 \(transcript.chunks.count) 句"
             onTranscript?(transcript)
+            return
+        }
+        if let receipt = LinkPayload.unpack(data, as: LandedReceipt.self) {
+            LinkLog.write("收到落地回执 \(receipt.segmentID)  \(receipt.bytes / 1024)KB")
+            if autoPurgeLanded {
+                purge(receipt.segmentID)
+            } else {
+                lastNote = "已到手机，本地保留"
+                LinkLog.write("落地回执收到，但自动清理已关闭")
+            }
             return
         }
         if let command = LinkPayload.unpack(data, as: LinkCommand.self) {

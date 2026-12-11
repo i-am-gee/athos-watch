@@ -17,6 +17,8 @@ final class PromiseStore: ObservableObject {
     /// 上层链路的一句话状态：有没有收到手表快照、收到了几段
     @Published private(set) var syncNote: String = "正在连接手表"
     @Published private(set) var lastSyncAt: Date?
+    /// 手表上还没搬过来的录音段数。手机自己算不出来——它只知道收到了什么。
+    @Published private(set) var watchPendingSegments: Int?
 
     /// 演示模式：界面截图和设计评审用，数据是手写的，不接蓝牙。
     private let isDemo: Bool
@@ -51,6 +53,7 @@ final class PromiseStore: ObservableObject {
         guard !isDemo else { return }
         ledger = CommitmentLedger(snapshot: snapshot)
         lastSyncAt = snapshot.generatedAt
+        watchPendingSegments = snapshot.pendingSegments
         let open = snapshot.commitments.filter(\.isOpenMine).count
         let pending = snapshot.commitments.filter(\.awaitingMyConfirmation).count
         syncNote = pending > 0

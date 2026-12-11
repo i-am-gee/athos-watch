@@ -27,13 +27,15 @@ enum Appearance: String {
 }
 
 enum Style: String, CaseIterable {
-    case wave   // A 波峰：折线，节奏感
-    case curve  // B 上扬弧：加速感
-    case dots   // C 跃点：递进感
-    case legacy // 旧版对照，仅拼图用
+    case letterR // D 字母 R：一笔写成的倾斜 R + 一个红点
+    case wave    // A 波峰：折线，节奏感
+    case curve   // B 上扬弧：加速感
+    case dots    // C 跃点：递进感
+    case legacy  // 旧版对照，仅拼图用
 
     var title: String {
         switch self {
+        case .letterR: return "D 字母 R + 星"
         case .wave: return "A 波峰"
         case .curve: return "B 上扬弧"
         case .dots: return "C 跃点"
@@ -76,6 +78,27 @@ struct Palette {
                 bgStart: CGColor(red: 0.62, green: 0.97, blue: 0.72, alpha: 1),
                 bgEnd: CGColor(red: 0.02, green: 0.78, blue: 0.64, alpha: 1),
                 ink: CGColor(red: 0.01, green: 0.17, blue: 0.14, alpha: 1)
+            )
+
+        case (.letterR, .light):
+            // 直接沿用 B 的底色：亮紫 → 亮粉。这条渐变是三个候选里最好看的一档，
+            // 也自带 AI 时代的色彩联想，不需要再靠图形去解释「这是 AI」。
+            return Palette(
+                bgStart: CGColor(red: 0.66, green: 0.56, blue: 1.00, alpha: 1),
+                bgEnd: CGColor(red: 0.99, green: 0.42, blue: 0.71, alpha: 1),
+                ink: CGColor(red: 0.11, green: 0.04, blue: 0.19, alpha: 1)
+            )
+        case (.letterR, .dark):
+            return Palette(
+                bgStart: CGColor(red: 0.22, green: 0.14, blue: 0.42, alpha: 1),
+                bgEnd: CGColor(red: 0.12, green: 0.04, blue: 0.20, alpha: 1),
+                ink: CGColor(red: 0.92, green: 0.86, blue: 1.00, alpha: 1)
+            )
+        case (.letterR, .tinted):
+            return Palette(
+                bgStart: CGColor(gray: 0.14, alpha: 1),
+                bgEnd: CGColor(gray: 0.06, alpha: 1),
+                ink: CGColor(gray: 1.00, alpha: 1)
             )
 
         case (.curve, .light):
@@ -135,6 +158,73 @@ func drawBackground(_ ctx: CGContext, size: CGFloat, palette: Palette) {
         end: CGPoint(x: size, y: 0),
         options: []
     )
+}
+
+/// 四芒星。AI 的通用符号，四个尖、四个内凹，两条对称轴。
+///
+/// 内凹控制点半径取 0.28R：低于 0.22 凹得不够、像十字；
+/// 高于 0.34 会鼓成花瓣，失去"尖"的锋利感。
+func drawSparkle(_ ctx: CGContext, center: CGPoint, radius: CGFloat, color: CGColor) {
+    let k: CGFloat = 0.28
+    func pt(_ dx: CGFloat, _ dy: CGFloat) -> CGPoint {
+        CGPoint(x: center.x + dx * radius, y: center.y + dy * radius)
+    }
+    let top = pt(0, 1)
+
+    ctx.saveGState()
+    ctx.setFillColor(color)
+    ctx.beginPath()
+    ctx.move(to: top)
+    ctx.addQuadCurve(to: pt(1, 0), control: pt(k, k))
+    ctx.addQuadCurve(to: pt(0, -1), control: pt(k, -k))
+    ctx.addQuadCurve(to: pt(-1, 0), control: pt(-k, -k))
+    ctx.addQuadCurve(to: top, control: pt(-k, k))
+    ctx.closePath()
+    ctx.fillPath()
+    ctx.restoreGState()
+}
+
+/// D 字母 R：一笔写成的倾斜 R，右上一个四芒星。
+///
+/// 骨架直接借 A 那条连续描边——起笔、转向、回折、甩出，四个关键点。
+/// 「运动」不靠加箭头，靠两件事叠加：
+///   1. 整字右倾 7°。斜体本身就是速度，且不改变字形识别
+///   2. 一笔写完，起笔和收笔各留一个圆头，像笔还没落下
+///
+/// 星刻意不跟着倾斜。正的星压住倾斜的 R，一动一静，
+/// 比整张图一起歪显得稳。白色是唯一的高亮层级，用来把 AI 这层意思单独拎出来。
+func drawLetterR(_ ctx: CGContext, size: CGFloat, palette: Palette, sparkle: CGColor) {
+    let stroke = 92 * size / 1024
+    func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: x * size, y: y * size)
+    }
+
+    ctx.saveGState()
+    // 右倾：图标坐标原点在左下，顺时针对应负角
+    let center = size / 2
+    ctx.translateBy(x: center, y: center)
+    ctx.rotate(by: -7 * .pi / 180)
+    ctx.translateBy(x: -center, y: -center)
+
+    ctx.setStrokeColor(palette.ink)
+    ctx.setLineWidth(stroke)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+
+    ctx.move(to: p(0.270, 0.280))
+    ctx.addLine(to: p(0.270, 0.720))
+    // 碗：从顶向右半圈回到中部。控制点 0.622 → 右端落在 0.534，
+    // 碗宽 0.264，扣掉笔画内孔 0.172，60pt 下约 10px，不会糊成一坨。
+    ctx.addCurve(
+        to: p(0.270, 0.500),
+        control1: p(0.622, 0.720),
+        control2: p(0.622, 0.500)
+    )
+    ctx.addLine(to: p(0.566, 0.280))
+    ctx.strokePath()
+    ctx.restoreGState()
+
+    drawSparkle(ctx, center: p(0.722, 0.690), radius: 0.098 * size, color: sparkle)
 }
 
 /// A 波峰：一条上升的双峰折线。
@@ -211,6 +301,16 @@ func drawDots(_ ctx: CGContext, size: CGFloat, palette: Palette) {
     ctx.restoreGState()
 }
 
+/// 星的颜色。亮底用纯白，是全图唯一的高亮层级；
+/// 着色版退成中灰——那版只能保留明度，颜色交给系统乘。
+func accentSparkle(_ appearance: Appearance) -> CGColor {
+    switch appearance {
+    case .light:  return CGColor(red: 1.00, green: 1.00, blue: 1.00, alpha: 1)
+    case .dark:   return CGColor(red: 1.00, green: 1.00, blue: 1.00, alpha: 1)
+    case .tinted: return CGColor(gray: 0.78, alpha: 1)
+    }
+}
+
 func drawIcon(into ctx: CGContext, size: CGFloat, style: Style, appearance: Appearance, isWatch: Bool = false) {
     let palette = Palette.of(style, appearance)
     drawBackground(ctx, size: size, palette: palette)
@@ -225,6 +325,7 @@ func drawIcon(into ctx: CGContext, size: CGFloat, style: Style, appearance: Appe
         ctx.translateBy(x: -center, y: -center)
     }
     switch style {
+    case .letterR: drawLetterR(ctx, size: size, palette: palette, sparkle: accentSparkle(appearance))
     case .wave: drawWave(ctx, size: size, palette: palette)
     case .curve: drawCurve(ctx, size: size, palette: palette)
     case .dots: drawDots(ctx, size: size, palette: palette)
@@ -298,12 +399,12 @@ func drawText(_ text: String, in ctx: CGContext, at point: CGPoint, size: CGFloa
 /// 对比图：三列 × 两行，手机上用方圆形、手表上用圆形，
 /// 再加一行 60pt 实尺，一次看全「1024 好看但 60 坍不坍」。
 func buildCompare(_ outDir: URL, legacyPhone: URL?) throws {
-    let thumb: CGFloat = 320
-    let gap: CGFloat = 44
+    let thumb: CGFloat = 288
+    let gap: CGFloat = 38
     let margin: CGFloat = 56
-    let cols = 4
+    let cols = 5
     let width = margin * 2 + CGFloat(cols) * thumb + CGFloat(cols - 1) * gap
-    let height: CGFloat = 1040
+    let height: CGFloat = 1030
 
     guard let ctx = CGContext(
         data: nil,
@@ -321,6 +422,9 @@ func buildCompare(_ outDir: URL, legacyPhone: URL?) throws {
     ctx.interpolationQuality = .high
 
     let columnStyles: [(Style, CGImage?, CGImage?)] = [
+        (.letterR,
+         try? render(size: 1024, style: .letterR, appearance: .light),
+         try? render(size: 1024, style: .letterR, appearance: .light, isWatch: true)),
         (.wave,
          try? render(size: 1024, style: .wave, appearance: .light),
          try? render(size: 1024, style: .wave, appearance: .light, isWatch: true)),
@@ -450,7 +554,7 @@ let projectRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()   // 工程根
 
 // 每个候选 × 三档外观 × 两端
-for style in [Style.wave, .curve, .dots] {
+for style in [Style.letterR, .wave, .curve, .dots] {
     for appearance in [Appearance.light, .dark, .tinted] {
         let suffix = appearance == .light ? "" : "-\(appearance.rawValue)"
         let phone = try render(size: 1024, style: style, appearance: appearance)

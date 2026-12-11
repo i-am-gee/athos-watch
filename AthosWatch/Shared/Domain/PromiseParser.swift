@@ -117,8 +117,12 @@ struct PromiseParser {
         var strippedPrefix = true
         while strippedPrefix {
             strippedPrefix = false
+            // 口语连接词和语气词也要剥：「对了，记得把报价单发给老王」的动作是
+            // 「把报价单发给老王」，留着「对了，」任务名就成了半句话。
             for prefix in ["提醒我一下", "提醒我一次", "提醒一下", "提醒我", "提醒",
-                           "记得", "别忘了", "别忘记", "然后", "另外", "还有", "要"] {
+                           "记得", "别忘了", "别忘记",
+                           "然后", "另外", "还有", "同时", "接着", "之后",
+                           "对了，", "对了", "哦，", "哦", "嗯，", "嗯", "那个，", "那个", "要"] {
                 if result.hasPrefix(prefix) {
                     result.removeFirst(prefix.count)
                     strippedPrefix = true

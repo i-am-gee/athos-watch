@@ -243,7 +243,15 @@ final class PhoneLink: NSObject, ObservableObject {
 
             transcribed.insert(descriptor.id)
             AudioLibrary.shared.markTranscribed(descriptor.id, chunks: chunks, engine: outcome.engine)
-            LinkLog.write("手机：转写完成 \(descriptor.id) → \(chunks.count) 句 [\(outcome.engine)]")
+            LinkLog.write("手机：转写完成 \(descriptor.id) → \(chunks.count) 段 [\(outcome.engine)]  片长 \(String(format: "%.1f", descriptor.duration))s")
+            // 长音频识别有被系统截断的风险：只识别了开头就返回「完成」。
+            // 用「最后一句的结束时间 / 片长」当覆盖率，低于 0.8 就记一条，
+            // 否则用户只会看到「前两分钟有任务、后面全没有」，查不出原因。
+            if let lastEnd = chunks.map({ $0.start + $0.duration }).max(),
+               descriptor.duration > 60,
+               lastEnd < descriptor.duration * 0.8 {
+                LinkLog.write("手机：注意 转写覆盖只到 \(String(format: "%.1f", lastEnd))s / \(String(format: "%.1f", descriptor.duration))s，可能被截断")
+            }
             for chunk in chunks {
                 LinkLog.write(String(format: "    %5.2fs  %@", chunk.start, chunk.text))
             }

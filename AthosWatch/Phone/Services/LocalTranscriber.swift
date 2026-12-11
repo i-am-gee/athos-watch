@@ -132,7 +132,7 @@ enum LocalTranscriber {
             }
         }
 
-        let sentences = mergeUnfinished(group(result.bestTranscription.segments))
+        let sentences = groupTopics(mergeUnfinished(group(result.bestTranscription.segments)))
         guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
         return Outcome(sentences: sentences, engine: engine)
     }
@@ -185,6 +185,29 @@ enum LocalTranscriber {
 
         flush()
         return result
+    }
+
+    /// 把句子聚成「一个话题一段」。
+    ///
+    /// 逐句上送会让每句都成为一条独立的待办依据，上下文全丢：一句「参加市政府的」
+    /// 离开「演讲」什么也不是。人换话题的标志是**长停顿**，不是句号——
+    /// 所以按停顿聚段，段内所有句子作为整体交给待办抽取。
+    /// 阈值 1.5 秒：小于它是句内换气，大于它才是换了话题。
+    private static func groupTopics(_ sentences: [Sentence]) -> [Sentence] {
+        var topics: [Sentence] = []
+        for sentence in sentences {
+            if let previous = topics.last,
+               sentence.start - (previous.start + previous.duration) < 1.5 {
+                topics[topics.count - 1] = Sentence(
+                    text: previous.text + (needsSpace(previous.text, sentence.text) ? " " : "") + sentence.text,
+                    start: previous.start,
+                    duration: sentence.start + sentence.duration - previous.start
+                )
+            } else {
+                topics.append(sentence)
+            }
+        }
+        return topics
     }
 
     /// 二次合并：上一句没有句末标点，说明话没说完，接上下一句。

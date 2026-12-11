@@ -24,10 +24,14 @@ public struct SonicGateConfig: Sendable {
     public var absoluteGateDBFS: Float = -60
 
     /// 单段最长时长，超过则切段。
-    /// 定这个值的真正理由是「强杀损失上界」：MP4 的 moov 只在文件关闭时才落盘，
-    /// App 被系统杀掉 / 没电，正在写的那一段必定残废。5 分钟的段意味着最多丢 5 分钟，
-    /// 120 秒把上界压到 2 分钟，同时不至于让文件数暴涨（容器开销约 1.2 KB/段）。
-    public var maxSegmentSeconds: Double = 120
+    ///
+    /// 这里**只是传输单元，不是语义单元**。切得碎会毁掉上下文：一句一条时
+    /// 「参加市政府的 / 演讲」会被当成两件事。按 10 分钟切，一次谈话通常
+    /// 只产出一两片，语义切分交给手机按静默去做。
+    ///
+    /// 代价是强杀损失上界变成 10 分钟（MP4 的 moov 只在关闭时落盘），
+    /// 这是明知而取的交换：理解了整段，才有「整理待办」可言。
+    public var maxSegmentSeconds: Double = 600
 
     /// 开录前回吐的预录时长，保证「第一个字」不被切掉
     public var preRollSeconds: Double = 1.5

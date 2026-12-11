@@ -31,8 +31,12 @@ final class RecordingController: ObservableObject {
     /// `-sensitivity 8` / `-closeDwell 1.5`，见 tools/preview.sh。
     @Published var sensitivityOffsetDB: Float = 12 { didSet { pushConfig() } }
 
-    /// 收场驻留时长，句子间的停顿短于该值不会切段
-    @Published var closeDwellSeconds: Double = 2.0 { didSet { pushConfig() } }
+    /// 收场驻留时长。语义是「多久没有声音算这场说完了」，不是「句子间隔」。
+    ///
+    /// 从 2 秒提到 45 秒：2 秒会把每次呼吸、每个思考停顿都切成新片，
+    /// 一片一句话，手机拿到的都是断章，谈不上「整体理解」。
+    /// 45 秒以内回到说话仍算同一场。
+    @Published var closeDwellSeconds: Double = 45 { didSet { pushConfig() } }
 
     private let capture = AudioCaptureEngine()
     private var config = SonicGateConfig()

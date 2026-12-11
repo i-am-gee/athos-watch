@@ -38,8 +38,23 @@ struct CommitmentMerger {
     /// 被整段吞掉——实测就是这样丢的。中文逗号本身不表示换事，真正换事的
     /// 是「然后 / 另外 / 还有」这类连接词，所以切点取连接词。
     static func clauses(of text: String) -> [String] {
+        // 先按句末标点切：一段话题里常有三五句，每句都可能是一件独立的事。
+        // 再按连接词切：「A，然后 B」里的 A、B 是两个承诺，不是一句。
+        var sentences: [String] = []
+        var current = ""
+        for character in text {
+            current.append(character)
+            if "。！？!?".contains(character) {
+                sentences.append(current)
+                current = ""
+            }
+        }
+        if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sentences.append(current)
+        }
+
         let connectors = ["，然后", "，另外", "，还有", "，接着", "，之后", "，再", "，同时", "；", ";"]
-        var pieces = [text]
+        var pieces = sentences.isEmpty ? [text] : sentences
         for connector in connectors {
             pieces = pieces.flatMap { $0.components(separatedBy: connector) }
         }

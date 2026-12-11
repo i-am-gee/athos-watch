@@ -28,8 +28,10 @@ struct RootView: View {
     /// 不能用「库总时长 + 当前段」当唯一口径：门控没开门时这两项都是 0，
     /// 点完录音数字纹丝不动，用户判断必然是「这个按钮没反应」。
     private var displaySeconds: Double {
+        // 停止后必须归零。之前待机时显示「库里的总时长」，用户看到的是上一次的
+        // 数字停在原地，判断就是「计时器没重置」。库总量在「录音」页头部本来就有。
         if controller.isRunning { return controller.sessionSeconds }
-        return library.totalDuration + (isRecording ? controller.segmentSeconds : 0)
+        return 0
     }
 
     var body: some View {

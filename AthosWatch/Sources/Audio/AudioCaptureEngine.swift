@@ -164,6 +164,12 @@ final class AudioCaptureEngine {
         let total = Int(converted.frameLength)
 
         var offset = 0
+        // 这一整块里有没有涉及录音。写盘必须在循环结束后做且只做一次——
+        // 之前写在 switch 里，每个 20ms 判断帧都把整块（约 33ms）写一遍，
+        // 音频被重复约 1.4 倍：41 秒的会话产出 59.2 秒文件，播放像卡带，
+        // ASR 只能听出「嘟嘟嘟嘟」。
+        var recordedInThisBuffer = false
+
         while offset < total {
             let count = min(framesPerStep, total - offset)
             let frame = Array(UnsafeBufferPointer(start: channel + offset, count: count))
@@ -173,21 +179,18 @@ final class AudioCaptureEngine {
             case .opened:
                 Self.trace("gate opened")
                 flushPreRollThenOpenSegment(format: converted.format)
-                enqueueWrite(converted)
+                recordedInThisBuffer = true
             case .closed:
                 Self.trace("gate closed")
+                recordedInThisBuffer = true
                 closeSegment()
             case .rotated:
                 Self.trace("gate rotated")
+                recordedInThisBuffer = true
                 closeSegment()
                 openSegment(format: converted.format)
-                enqueueWrite(converted)
             case .level:
-                // 录音态下每一帧都必须落盘。漏掉这一条会让分段只剩开门那一帧，
-                // 表面上「有文件」，实际内容只有 20ms。
-                if gate.state == .recording {
-                    enqueueWrite(converted)
-                }
+                break
             }
 
             frameCounter += 1
@@ -207,6 +210,11 @@ final class AudioCaptureEngine {
                                   reading.zeroCrossingRate, reading.state.rawValue))
             }
             offset += count
+        }
+
+        // 整块只写一次：录过就写，没录过就只进预录缓冲。
+        if recordedInThisBuffer || gate.state == .recording {
+            enqueueWrite(converted)
         }
 
         // 未开门时维护预录环形缓冲

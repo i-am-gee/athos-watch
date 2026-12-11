@@ -1,6 +1,9 @@
 import AVFoundation
 import Combine
 import Foundation
+#if os(watchOS)
+import WatchKit
+#endif
 
 @MainActor
 final class RecordingController: ObservableObject {
@@ -39,6 +42,9 @@ final class RecordingController: ObservableObject {
     @Published var closeDwellSeconds: Double = 45 { didSet { pushConfig() } }
 
     private let capture = AudioCaptureEngine()
+    #if os(watchOS)
+    private let runtime = RecordingRuntime()
+    #endif
     private var config = SonicGateConfig()
     private var ledger = PowerLedger()
     private var ticker: Timer?
@@ -204,6 +210,10 @@ final class RecordingController: ObservableObject {
         droppedBuffers = 0
         sessionSeconds = 0
         isRunning = true
+        #if os(watchOS)
+        // 先申请后台保活再开表盘计时，否则手腕一放音频就断。
+        runtime.start()
+        #endif
         startTicker()
     }
 
@@ -218,6 +228,9 @@ final class RecordingController: ObservableObject {
         isRunning = false
         gateState = .idle
         dutyCycle = 0
+        #if os(watchOS)
+        runtime.stop()
+        #endif
     }
 
     // MARK: - 权限
@@ -334,3 +347,102 @@ final class RecordingController: ObservableObject {
         }
     }
 }
+
+#if os(watchOS)
+/// 后台录音保活。
+///
+/// 手腕一放下 watchOS 就把前台 App 挂起，音频随之停——这正是之前「命令拉起
+/// 的 App 六秒后就没动静」的原因。要连续录到 10 分钟，必须显式申请一个
+/// extended runtime session（self-care 类型），它允许 App 在退到后台后继续
+/// 运行并保持音频采集。到期或失效都写进链路日志，不靠猜。
+@MainActor
+final class RecordingRuntime: NSObject, WKExtendedRuntimeSessionDelegate {
+
+    private var session: WKExtendedRuntimeSession?
+    private var pendingStart = false
+    private var activationObserver: NSObjectProtocol?
+
+    func start() {
+        guard session == nil else { return }
+
+        // 系统有一条硬规矩：会话必须在 App **处于 active 状态**、且尚未
+        // resignActive 的时候启动。否则报
+        //   "The app must be active and before applicationWillResignActive
+        //    to start or schedule a WKExtendedRuntimeSession."
+        // 实测：用 devicectl 无界面拉起时这条必中（App 起来了但屏幕没亮、
+        // 状态不是 active）；用户亲手点球时是 active，能直接成功。
+        // 所以这里不放弃，改成排队——下次 active 一定会来。
+        guard WKExtension.shared().applicationState == .active else {
+            if !pendingStart {
+                LinkLog.write("后台会话：App 不在 active，排队等激活后再启动")
+                pendingStart = true
+            }
+            observeActivation()
+            return
+        }
+        begin()
+    }
+
+    func stop() {
+        pendingStart = false
+        removeActivationObserver()
+        guard let session else { return }
+        session.invalidate()
+        self.session = nil
+        LinkLog.write("后台会话：主动结束")
+    }
+
+    private func begin() {
+        guard session == nil else { return }
+        let made = WKExtendedRuntimeSession()
+        made.delegate = self
+        session = made
+        made.start()
+        LinkLog.write("后台会话：请求启动")
+    }
+
+    /// active 通知在 App 每次进前台都会来。挂上它，排队中的请求就能补上。
+    private func observeActivation() {
+        guard activationObserver == nil else { return }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: WKExtension.applicationDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.pendingStart else { return }
+                self.pendingStart = false
+                self.removeActivationObserver()
+                LinkLog.write("后台会话：App 已 active，补启动")
+                self.begin()
+            }
+        }
+    }
+
+    private func removeActivationObserver() {
+        if let activationObserver {
+            NotificationCenter.default.removeObserver(activationObserver)
+            self.activationObserver = nil
+        }
+    }
+
+    nonisolated func extendedRuntimeSessionDidStart(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        // 到期时间要落日志：physical-therapy 会话上限 1 小时，
+        // 「第 61 分钟为什么断了」只能靠这个数回答。
+        let expires = extendedRuntimeSession.expirationDate?.description ?? "nil"
+        LinkLog.write("后台会话：已运行 到期=\(expires)")
+    }
+
+    nonisolated func extendedRuntimeSessionWillExpire(_ extendedRuntimeSession: WKExtendedRuntimeSession) {
+        LinkLog.write("后台会话：即将到期")
+    }
+
+    nonisolated func extendedRuntimeSession(
+        _ extendedRuntimeSession: WKExtendedRuntimeSession,
+        didInvalidateWith reason: WKExtendedRuntimeSessionInvalidationReason,
+        error: Error?
+    ) {
+        LinkLog.write("后台会话：失效 reason=\(reason.rawValue) err=\(error?.localizedDescription ?? "-")")
+    }
+}
+#endif

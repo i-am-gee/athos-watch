@@ -82,8 +82,21 @@ targets:
         WKCompanionAppBundleIdentifier: com.kakaqiang.athos.phone
         NSMicrophoneUsageDescription: "Athos 需要麦克风判断环境中是否有人说话。仅在音量持续超过噪声底时写入音频片段，静音时段不产生文件。"
         NSRemindersFullAccessUsageDescription: "Athos 把你说到的待办事项写进提醒事项，方便你在 iPhone 上勾选完成。"
+        # 背景音频：watchOS 这个键就是 UIBackgroundModes/audio（Apple「Playing
+        # Background Audio」明确写它落在 extension 的 Info.plist 里）。
         UIBackgroundModes:
           - audio
+        # 后台录音保活的**准入键**。少了它，WKExtendedRuntimeSession.start() 必被
+        # 系统当场拒掉：InvalidationReasonError(-1) + "This application does not
+        # have an appropriate Info plist key or entitlement to start a session."
+        #
+        # 选 physical-therapy 而不是 self-care，理由是 Apple 那张会话行为表：
+        #   self-care        前台会话，10 分钟
+        #   physical-therapy 后台会话，1 小时，用户离开 App 也继续
+        # 我们要的是「手腕放下、锁屏、切到别的 App 都继续录」，只有后台会话成立；
+        # 且 10 分钟上限正好卡在切片长度上，第 11 分钟必然断流。
+        WKBackgroundModes:
+          - physical-therapy
         UIRequiredDeviceCapabilities:
           - watch
     settings:

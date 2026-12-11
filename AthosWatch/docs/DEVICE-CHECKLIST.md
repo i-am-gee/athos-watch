@@ -164,7 +164,44 @@ iPhone：设置 → 通用 → VPN 与设备管理 → 你的 Apple ID → 信�
 
 ### ⑦ 后台录音（第二个模拟器验不了的项）
 
-- [ ] 点开始录音 → **放下手腕**，让表息屏 → 等 5 分钟（中间可以零星说几句话）→ 抬手停止
+**代码侧已就位**：`RecordingRuntime` 申请 `WKExtendedRuntimeSession`，
+`project.yml` 里加了 `WKBackgroundModes: [physical-therapy]`。
+
+#### 7.1 两个必须知道的硬约束（2026-12-12 实测 + 官方文档）
+
+1. **少了 plist 键，`start()` 当场被拒**。原文报：
+   `This application does not have an appropriate Info plist key or entitlement to start a session.`
+   补上 `WKBackgroundModes` 后，错误**变成**下一句，说明键已被接受 —— 这是判断
+   「键配对没配对」最省事的判据，比翻文档快。
+2. **会话必须在 App `active` 且尚未 `resignActive` 时启动**。否则报：
+   `The app must be active and before applicationWillResignActive to start or schedule a WKExtendedRuntimeSession.`
+   用 `devicectl` 无界面拉起时这条必中（App 起来了，但屏幕没亮、状态不是 active）。
+   代码里已改成「排队等下一次 `applicationDidBecomeActive` 补启动」，所以这一条
+   不再是缺陷，只是**远程验证做不了**：要验后台录音，必须有人真的在手表上点一下。
+
+#### 7.2 选哪种会话（官方行为表，直接抄自 `Using extended runtime sessions`）
+
+| 类型 | 运行位置 | 可预约 | 时长上限 |
+|---|---|---|---|
+| self care | **前台**（屏幕可灭） | 否 | **10 分钟** |
+| mindfulness | 前台 | 否 | 1 小时 |
+| physical therapy | **后台**（用户离开 App 也继续） | 否 | **1 小时** |
+| smart alarm | 后台 | 是 | 30 分钟 |
+
+选 `physical-therapy` 的理由：只有它同时满足「手腕放下继续录」和「超过 10 分钟」。
+`self-care` 虽然更贴合「前台 + 息屏」的直觉，但 10 分钟上限正好卡在切片长度上，
+第 11 分钟必然断流。
+
+**代价（必须说清）**：后台会话意味着 App 不再是最前台 App，抬手看到的是**表盘**，
+不是我们的点。所以「表盘上留一个 logo 点」在后台会话下**做不到** —— 表盘上能画东西
+的唯一合法途径是 complication（要另开 Widget Extension target）。App 内的极简点
+只在 App 自己前台/息屏时可见。
+
+#### 7.3 验收步骤
+
+- [ ] 手表上打开 Athos → 点中央圆球开始 → **放下手腕**让表息屏
+- [ ] 中间零星说几句话，撑满 5 分钟（要验 10 分钟切片就撑 11 分钟）
+- [ ] 抬手停止
 
 ```bash
 make export     # 导出录音 + athos-heartbeat.log
@@ -174,9 +211,11 @@ make export     # 导出录音 + athos-heartbeat.log
 - `athos-heartbeat.log` 里约有 **9–10 行** `frames=...`（每 30 秒一行）
 - 最后一行 `frames` 接近 `5 × 60 × 16000 = 4,800,000`
 - 首尾时间戳跨满 5 分钟
+- `link.log` 有 `后台会话：已运行 到期=…`，且**没有** `后台会话：失效`
 
-**不通过**：行数明显偏少或中途断掉 → **断在第几行就说明第几分钟被挂起了**，记下这个时刻，
-后续要叠 `WKExtendedRuntimeSession` 或 workout session 保活。这是本次验证最有价值的产出之一。
+**不通过**：行数明显偏少或中途断掉 → **断在第几行就说明第几分钟被挂起了**，
+记下这个时刻；同时看 `link.log` 有没有 `后台会话：失效 reason=…`，
+reason 会把「系统到期」和「资源超限被杀」区分开。
 
 ### ⑧ 中断与恢复
 

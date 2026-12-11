@@ -5,13 +5,20 @@ import Foundation
 public struct SonicGateConfig: Sendable {
 
     /// 高于噪声底多少 dB 判定为有人声（开场阈值）
-    public var openAboveFloorDB: Float = 12
+    public var openAboveFloorDB: Float = 8
 
     /// 低于噪声底多少 dB 判定为静音（收场阈值，必须小于开场值，形成迟滞）
     public var closeBelowFloorDB: Float = 6
 
-    /// 开场需要连续满足该时长的语音帧，防止关门声、咳嗽、桌面敲击误触发
-    public var openDwellSeconds: Double = 0.30
+    /// 开场需要累计满足该时长的语音帧，防止关门声、咳嗽、桌面敲击误触发
+    public var openDwellSeconds: Double = 0.20
+
+    /// 不达标帧的衰减率（每秒扣掉多少秒的累计量）。
+    ///
+    /// 这个值决定「多轻的说话还能开门」。1.0 = 一帧不达标就清零，
+    /// 等于要求连续达标——实测只有喊才做得到；0.5 又刚好和「三帧里一帧达标」
+    /// 的轻声抵消，永远攒不起来。取 0.3：轻声能攒上去，噪声突发攒不起来。
+    public var aboveDecayRate: Float = 0.3
 
     /// 收场需要连续静音该时长，防止句子间的自然停顿把录音切碎
     public var closeDwellSeconds: Double = 2.0
@@ -21,7 +28,7 @@ public struct SonicGateConfig: Sendable {
     /// 从 -55 调到 -60 是实测结论：真机手表的说话段 RMS 只有 -49 左右、
     /// 峰值 -32，而 -55 的绝对门限让它必须在「很响」时才开门。门限按 RMS 比，
     /// 而人对音量的感受接近峰值，两者差约 10 dB——这就是「要喊才触发」的来源。
-    public var absoluteGateDBFS: Float = -60
+    public var absoluteGateDBFS: Float = -68
 
     /// 单段最长时长，超过则切段。
     ///
@@ -48,7 +55,7 @@ public struct SonicGateConfig: Sendable {
 
     /// 语音的过零率区间。宽带瞬态（关门、餐具碰撞）过零率显著偏高，
     /// 借此在不做 FFT 的前提下滤掉大部分非语音冲击。
-    public var speechZeroCrossingRange: ClosedRange<Double> = 0.01...0.35
+    public var speechZeroCrossingRange: ClosedRange<Double> = 0.008...0.5
 
     public init() {}
 }
@@ -131,7 +138,15 @@ public final class SonicGate {
         switch state {
         case .idle:
             let looksLikeSpeech = level >= openAt && config.speechZeroCrossingRange.contains(zcr)
-            aboveSeconds = looksLikeSpeech ? aboveSeconds + dt : 0
+            if looksLikeSpeech {
+                aboveSeconds += dt
+            } else {
+                // 不能清零。语音在音节之间有大量 20–40ms 的低谷，20ms 帧的电平
+                // 起伏很大，硬清零等于要求「连续 0.3 秒每一帧都超标」——
+                // 实测只有刻意喊才能凑够，这就是「要讲很响才录到」的真因。
+                // 改成半速衰减：短暂低谷只扣一半，攒得起来又不至于被噪声顶开门。
+                aboveSeconds = max(0, aboveSeconds - dt * Double(config.aboveDecayRate))
+            }
             if aboveSeconds >= config.openDwellSeconds {
                 state = .recording
                 segmentSeconds = 0

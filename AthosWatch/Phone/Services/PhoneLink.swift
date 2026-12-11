@@ -255,7 +255,7 @@ final class PhoneLink: NSObject, ObservableObject {
             for chunk in chunks {
                 LinkLog.write(String(format: "    %5.2fs  %@", chunk.start, chunk.text))
             }
-            appendLog("转写 \(chunks.count) 句 · \(outcome.engine)")
+            appendLog("转写 \(chunks.count) 段 · \(outcome.engine)")
         } catch {
             LinkLog.write("手机：转写失败 \(descriptor.id) → \(error.localizedDescription)")
             appendLog("转写失败：\(error.localizedDescription)")

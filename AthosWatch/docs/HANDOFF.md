@@ -1,0 +1,408 @@
+# Athos 交接文档
+
+> 写给接手继续开发的 agent / 开发者。目标：读完这一份就能改代码，不重复踩已经踩过的坑。
+>
+> 当前基线：**v2.2.0（提交 `8560160`）**。
+> 本文只写**已经用命令或设备验证过**的事实；凡是推不出来的一律标注「未验证」。
+> `README.md` 里那份「当前状态」表停在 v1.x，**多行已作废**，见文末「文档地图」。
+
+---
+
+## 1. 产品是什么
+
+一句话：**戴在手腕上的记录员，把「我说过要做什么」整理成待办，不靠你事后回忆。**
+
+它不是录音笔，也不是会议纪要工具。产品的核心问题是「我答应了什么」，
+录音只是原料。所以判断发生在拿到原话的那一端，而不是拿到文字的那一端。
+
+两端分工（这是架构，不是实现细节）：
+
+| 端 | 职责 | 刻意不做 |
+|---|---|---|
+| Apple Watch | 采集（只在有人说话时写盘）、切片、传输；**承诺判断在这里做** | 不做语音识别 —— watchOS 没有 Speech 框架，是系统边界 |
+| iPhone | 语音转文字、按段落整理；展示手表算出的结论、等你确认、写进「提醒事项」、周复盘 | 不做承诺判断 —— 判断的真相在手表，手机只是镜像 |
+
+「判断在手表」的理由：原话、时间顺序、跨片上下文都在手表本地，改期（「周五」→「改周一」）
+要靠 utterance 的先后顺序，回传手机再判断会把顺序拍平成同一时刻。
+
+---
+
+## 2. 两条不可绕过的系统约束
+
+先记住这两条，能省掉一整天的错误方向。
+
+1. **watchOS 没有 `Speech` 框架。** 手表自己转文字在任何版本都不成立，不是权限问题。
+2. **手表不能写「提醒事项」。** `EKEventStore.saveReminder` 等 API 在 watchOS SDK 里
+   全部标了 `__WATCHOS_PROHIBITED`。所以落提醒必须由 iPhone 做。
+
+推论：转写和落库都在手机，判断必须在手表，二者之间靠 WCSession 走一个来回。
+
+---
+
+## 3. 数据流（一条链，按时间顺序）
+
+```
+手腕说话
+  └─ SonicGate 判「有人声 / 静默」            Sources/Audio/SonicGate.swift
+       └─ AudioCaptureEngine 写 AAC 切片       Sources/Audio/AudioCaptureEngine.swift
+            └─ SegmentWriter 落 .m4a + sidecar Sources/Audio/SegmentWriter.swift
+                 └─ WatchLink 发文件（WCSession）Sources/Link/WatchLink.swift
+                      └─ PhoneLink 收、落盘 Received/  Phone/Services/PhoneLink.swift
+                           └─ LocalTranscriber 转文字 + 聚段  Phone/Services/LocalTranscriber.swift
+                                └─ 文本回传手表（字典通道）
+                                     └─ WatchLedger → CommitmentLedger 判承诺  Sources/Link/WatchLedger.swift
+                                          └─ 快照回传手机 → 首页展示 → 你确认 → 写提醒事项
+                                               └─ 手机回「落地回执」→ 手表删原件
+```
+
+三个关键约定：
+
+- **落地即删。** 手机收下并回执之后，手表才删 `.m4a`。回执是唯一的送达证据，
+  `transferFile` 返回成功只代表「交出去了」，不代表对方落盘。
+- **回执要说实话。** 手机侧 `handleIncoming` 返回 `Bool`，只有真的落盘才回 `ok:true`。
+  曾经无条件回 `ok:true`，手表立刻删原件，音频就这么消失了。
+- **手机存储目录叫 `Received`，不叫 `Inbox`。** `Documents/Inbox` 是 iOS 的 WCSession
+  系统投递区，往同名目录写会报「没有权限保存到 Inbox」。改名是踩出来的。
+
+---
+
+## 4. 代码地图
+
+```
+Sources/          watchOS App（含判断中枢）
+  App/RootView.swift                主屏：大圆球 + 状态 + 已录时长 + 两个入口
+  App/AthosWatchApp.swift           入口
+  Audio/SonicGate.swift             纯状态机的静音门控（可编译到 macOS 跑测试）
+  Audio/AudioCaptureEngine.swift    采集、预录、写盘、切片的编排
+  Audio/SegmentWriter.swift         单个 m4a 的编码与收尾（含 .writing 占位）
+  Audio/MP4Compactor.swift          摘掉 AVAudioFile 预留的 ~23KB free 原子
+  Audio/SegmentStore.swift          列表页的数据源
+  Audio/PowerLedger.swift           功耗与占空比估算
+  Audio/ClockText.swift             时长格式化（有 13 组边界断言）
+  Audio/Transcriber.swift           手表侧调用手机转写的封装（仅探针用）
+  Session/RecordingController.swift 状态中枢 + 启动参数 + 后台会话保活
+  Link/WatchLink.swift              WCSession：发文件、收发字典、回执、重发
+  Link/WatchLedger.swift            把回传的段落灌进承诺账本，快照推回手机
+  UI/SonicOrbView.swift             那个圆球（呼吸、进度弧、电平）
+  UI/PromisesView.swift             手表上的承诺列表
+  UI/SegmentsView.swift             手表上的录音列表 + 就地播放
+
+Phone/            iPhone App
+  Services/PhoneLink.swift          收文件、转写、回执、诊断日志
+  Services/LocalTranscriber.swift   SFSpeechRecognizer 封装 + 分句
+  Services/ReminderWriter.swift     写 Apple 提醒事项（需用户确认后才写）
+  Data/AudioLibrary.swift           录音库 + 转写结果 + 播放
+  Data/PromiseStore.swift           承诺镜像与指令回传
+  UI/AudioLibraryView.swift         录音页（同步状态 / 月历 / 回放 / 写成提醒）
+  UI/PromiseHomeView.swift          首页三段式
+  UI/ReviewView.swift               周复盘
+  UI/LinkStatusCard.swift           连接状态四态
+
+Shared/           两端共用（也编译进 macOS 命令行测试）
+  Domain/PromiseParser.swift        中文句子 → 承诺（动词表、时间、对象）
+  Domain/ChineseDueParser.swift     中文时间说法 → Date
+  Domain/CommitmentMerger.swift     改期 / 确认 / 忽略 的合并规则 + 子句拆分
+  Domain/CommitmentLedger.swift     账本：按子句逐条判定
+  Domain/ParagraphGrouper.swift     句子 → 段落（停顿、句数、字数三约束）
+  Domain/WeeklyReview.swift         周复盘指标
+  Domain/Utterance.swift            一句话 + 它来自哪个文件哪个偏移
+  Transport/LinkProtocol.swift      Dictionary/File 载荷的编解码（毫秒时间戳）
+  Transport/LinkLog.swift           两端共用的链路日志
+
+Tests/main.swift                    门控 + 切片边界 + 时长格式，编译成 macOS 命令行
+Tests/promises/main.swift           承诺引擎 + 段落聚段，47 项断言
+```
+
+---
+
+## 5. 关键决策与理由（含被推翻的旧决策）
+
+这一节最重要。**每一条都是先有一个看起来对的方案，被实测或系统规则否掉之后才变成现在这样。**
+改动前请先读对应条目，不要凭直觉回退。
+
+### 5.1 切片：10 分钟一片，按墙上时间，静默不收片
+
+- 传输单元是 10 分钟（`maxSegmentSeconds = 600`），语义切分交给手机的段落。
+- 边界判据是 `chunkSeconds`（每帧都涨）**而不是** `segmentSeconds`（只累加写盘时间）：
+  一场会一半时间在听别人说，按说话时长算，一片要 20 分钟才收尾。
+- **静默只「暂停写盘」，不收片。** `SonicGate` 的 `.closed` 事件 = 这一轮话说完了，
+  引擎收到它不关文件。收片只有两个触发点：满一片、用户手动停止。
+  - 旧行为：静默 45 秒收片 → 收片即落盘即发送即转写 → 用户看到「怎么马上就传过去了」，
+    待办只能从半句话里抽。**这是被用户明确否掉的设计。**
+- 用户手动停止是最常见的收片时机，所以 `AudioCaptureEngine.stop()` **同步返回**
+  最后一片的元数据（`finishOpenChunk()`）。旧实现只 close 不登记，每停一次就丢一片。
+
+### 5.2 门控：不达标帧半速衰减，不是清零
+
+`SonicGate` 判定「有人声」需要累计 `openDwellSeconds`。旧实现遇到不达标帧 `aboveSeconds = 0`，
+等于要求「连续 0.2 秒每一帧都超标」。语音音节间有 20–40ms 低谷，帧长就是 20ms，
+于是**只有刻意喊才触发**。现为 `aboveSeconds = max(0, aboveSeconds - dt * 0.3)`。
+
+当前默认：`openAboveFloorDB = 8`、`absoluteGateDBFS = -68`、`aboveDecayRate = 0.3`、
+`openDwellSeconds = 0.2`、`speechZeroCrossingRange = 0.008...0.5`。
+合成信号四组参数扫描的结果：安静底噪 0 次误开，轻声（峰 -54）与更轻声（峰 -58）都能开门。
+
+### 5.3 收场阈值必须由开场阈值往回让
+
+`currentCloseAt = currentOpenAt - (openAboveFloorDB - closeBelowFloorDB)`。
+**不能**再套一层绝对下限。旧实现写 `max(floor+6, absGate-8)`，绝对门限一下调，
+收场值就被拽到环境噪声以下，门开了再也关不上（真机出现过 59 秒一整段）。
+
+### 5.4 段落：停顿 ≥ 2 秒 + 最多 3 句 + 最多 140 字
+
+`Shared/Domain/ParagraphGrouper.swift`。三约束缺一不可：
+
+- 1.5 秒太松，真机录音里连换气都不算 1.5 秒，整场会聚成一坨，等于没分段。
+- 只靠停顿也不行：连续性发言没有停顿，一段能写到几百字，抽取只看得到开头。
+- 段落长度直接决定「待办从多大的上下文里抽」。一段 = 一个 utterance 送进账本。
+
+### 5.5 后台录音：`WKExtendedRuntimeSession` + `physical-therapy`
+
+- **准入键必须写进 Info.plist**：`WKBackgroundModes = [physical-therapy]`。
+  缺它 `start()` 被系统当场拒：`reason=-1` +「does not have an appropriate Info plist key
+  or entitlement」。补上之后报错**会变成**下一句，这就是「键有没有配对」最快的判据。
+- 选 `physical-therapy` 不选 `self-care`，依据 Apple 行为表：
+
+  | 类型 | 运行位置 | 时长上限 |
+  |---|---|---|
+  | self care | 前台（屏幕可灭） | 10 分钟 |
+  | mindfulness | 前台 | 1 小时 |
+  | physical therapy | **后台**（离开 App 也继续） | **1 小时** |
+  | smart alarm | 后台 | 30 分钟 |
+
+- 会话必须在 App **active 且未 resignActive** 时启动。代码里已改成「不在 active 就挂
+  `applicationDidBecomeActive` 排队补启」，所以 `devicectl` 无界面拉起也能自愈。
+- **代价（必须向用户交代）**：后台会话下 App 不再是最前台 App，抬手看到的是表盘，
+  不是 App 界面。要在真表盘上画任何东西，唯一合法途径是做 complication（要另开
+  Widget Extension target）。
+
+### 5.6 界面：一直是大圆球，不做「小点」模式
+
+曾经实现过「运行中压成一个小点、低亮度只留 6pt 点」，**用户明确否掉**：
+「界面不要更改，可以一直保持大图标，不需要更改为点」。
+现在待机与运行是同一套布局，只有底色和状态文字随状态变。
+
+进度弧分母是 600 秒（切片长度），不是 120 —— 用 120 会在两分钟就绕满一圈，看着像要停。
+
+### 5.7 发送侧：有 `.writing` 占位就一律不发
+
+`SegmentWriter` 开文件时创建 `<name>.m4a.writing`，`close()` 写完 sidecar 后删除。
+`WatchLink.readInfo()` 见到占位即返回 nil。
+
+原因：切片长时间开着而不被修改（会议里大段静默时根本不写盘），旧规则「mtime 闲置
+5 分钟以上当残留补发」会误判——把没有 `moov` 的活文件发出去，手机打开即失败，
+收到落地回执后手表还会删原件，音频永久丢失。`AudioCaptureEngine.start()` 会清扫
+上次被强杀留下的残留占位。
+
+---
+
+## 6. 当前验证状态
+
+### 已验证（有命令输出或设备截图为证）
+
+| 项 | 证据 |
+|---|---|
+| 切片边界：静默不收片，满 600 秒才切 | `make gate` →「700 秒里只切一次」「切点在 600.02 秒」「静默产生 23 次收场事件」 |
+| 门控灵敏度 | 合成四组参数扫描 + `make gate` 全过 |
+| 段落聚段 | `make promises` 9 项聚段用例（共 47 项全过） |
+| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 47 项 |
+| 两端编译 | `make device`、`make phone` 均 `BUILD SUCCEEDED` |
+| 手表画面 | 模拟器截屏三态（待机 / 运行 / 低压）已确认布局无溢出 |
+| 手表→手机→手表 全链路（模拟器） | `-synthetic -syntheticSeconds 40 -chunk 12` → 3 次 rotate，产物 12.0s / 12.0s / 4.0s，手机落盘后回执，手表删除 |
+| 后台会话准入键 | 真机日志：报错由「缺 plist 键」变为「App 必须 active」，证明键已生效 |
+
+> 模拟器上 watchOS 与 iPhone 两台模拟器**是配对的**，`WCSession` 真的能跑通，
+> 所以「收文件 → 落盘 → 回执 → 删除」这条链可以在模拟器验证，不必等真机。
+
+### 未验证（必须标着，不要假设它好）
+
+| 项 | 缺什么 | 怎么验 |
+|---|---|---|
+| 真机后台录音 | 需要人工在手表上点开始、再放下手腕 | 见 §8-A |
+| 10 分钟长片是否被 `SFSpeechRecognizer` 截断 | 没有 10 分钟真实中文音频跑过 | 见 §8-B（检测已埋） |
+| 真机门控实际手感 | 参数按合成信号定，真机未跑 | 见 §8-A 顺带观察 |
+| v2.2.0 全链路真实中文回归 | 真机装的还是 v2.2.0 之前的构建 | 见 §8-B |
+
+---
+
+## 7. 已知缺陷与风险
+
+按「会不会悄悄丢数据」排序。
+
+1. **长音频被识别引擎截断（风险最高，未证实）。**
+   `SFSpeechRecognizer` 对单次请求的音频时长有上限，不同系统版本/引擎（on-device vs server）
+   不同。若 10 分钟片只识别出前一两分钟，用户看到的是「前面有任务、后面全空」，
+   不查日志根本看不出原因。检测已埋：片长 > 60s 且最后一段结束时间 < 片长的 80%，
+   会写 `手机：注意 转写覆盖只到 …`。
+   **处置**：先测（§8-B），确认真截断再加「切分 + 偏移合并」。
+
+2. **段落规则未用真实 10 分钟转写结果校准。** 现在的 2.0 秒 / 3 句 / 140 字是按单句
+   构造用例定的。真实中文长转写里的停顿分布不一样，可能出现「一段太长」或「切太碎」。
+   校准方法：拿一段真实录音的转写结果跑 `ParagraphGrouper`，看段数与每段字数分布。
+
+3. **切片刻度是墙钟，静默也占时长。** 一片 10 分钟里若有 8 分钟静默，文件里就有
+   接近 8 分钟的静默（`closeDwellSeconds = 45`，即每轮说话结束后最多再录 45 秒静默）。
+   好处是时间轴与真实世界对齐（段落停顿判断要用），代价是文件偏大、转写白跑。
+   若后续要做「只用说话段」，需在手机端按转写时间戳裁剪。
+
+4. **`.writing` 占位若进程被强杀且用户再不启动 App，那片永不补发。**
+   清扫只在 `AudioCaptureEngine.start()` 执行。可接受（下次一开就补），但要知道。
+
+5. **旧账本里有 4 条从噪声里抽出来的假承诺**，需要用户在手机上手动按掉，不要写进提醒事项。
+
+6. **手表 UI 的进度弧现在 10 分钟才走完一圈**，比原来「两分钟一圈」慢五倍。
+   这是切片变长的直接后果，不是 bug；若用户抱怨，改成显示整片剩余时间即可。
+
+---
+
+## 8. 下一步（建议顺序，含验收标准）
+
+### A. 真机验证后台录音（半天，需要人配合）
+
+1. `./redeploy.sh <手表 UDID>` 装最新构建
+2. 手表上打开 Athos → 点圆球开始 → **放下手腕**让表息屏，撑满 5 分钟（中途零星说话）
+3. 抬手停止 → `make export` → 看 `athos-heartbeat.log`
+
+验收：心跳约每 30 秒一行、共 9–10 行；最后一行 `frames` 接近 `5×60×16000 = 4,800,000`；
+`link.log` 有 `后台会话：已运行 到期=…` 且**没有** `后台会话：失效`。
+若中途断，断在第几行就是第几分钟被挂起——那是唯一有价值的产出。
+
+### B. 10 分钟长片转写（半天）
+
+拿真实中文录音拼一段 ≥9 分钟的 m4a，放进手机模拟器的 `Documents/Received/`，
+`simctl launch <phone> com.kakaqiang.athos.phone -retranscribe`，读 `link.log`：
+
+- 有 `转写完成 … 段  片长 540.0s` 且**没有** `注意 转写覆盖只到` → 引擎能吃 10 分钟，收工。
+- 出现覆盖警告 → 实现分片转写：按 55 秒切、1 秒重叠、按时间戳合并去重，
+  并保持 `Sentence.start` 是**整片**的绝对偏移（回传手表要靠它排序）。
+
+### C. 段落校准（半天，依赖 B）
+
+用 B 里的真实转写结果跑 `ParagraphGrouper`，输出段数 / 每段字数 / 每段句数分布，
+再调 `pauseForNewTopic` / `maxSentences` / `maxCharacters`。
+判据：一场 40 分钟会议产出 15–40 段，单段 30–120 字。低于 10 段说明太松，高于 60 段说明太碎。
+
+### D. 表盘上的状态点（1 天，需要新 target）
+
+只有 `complication` 能做到。要新建 Widget Extension target（`com.apple.widgetkit-extension`），
+用 `.accessoryCircular` 显示「后台录音中」。注意免费 Personal Team 加第三个 target
+很可能又要走一次 Xcode GUI 注册设备。
+
+### E. 其他待做（未排序）
+
+- 说话人分离（现在整段按「我」处理，`Utterance.speaker` 已留字段）
+- 手机端段落编辑 / 批量确认待办
+- iCloud 同步、Live Activity
+
+---
+
+## 9. 命令与日志速查
+
+```bash
+# 编译
+make device          # 手表（generic watchOS，不签名）
+make phone           # 手机（模拟器，构建 + 安装 + 启动 + 截图）
+make sim             # 手表模拟器预览 + 截图
+make gate            # 门控 + 切片边界 + 时长格式（macOS 命令行，秒级）
+make promises        # 承诺引擎 + 段落聚段（47 项）
+make export          # 从设备导出录音 + athos-heartbeat.log
+
+# 真机部署（免费签名 7 天过期，每周一次）
+./redeploy.sh 00008301-8880B0CE22D3C02E
+
+# 模拟器造一段切片，验证「满一片自动收尾」
+xcrun simctl launch <watch-udid> com.kakaqiang.athos.phone.watchkitapp \
+  -synthetic -syntheticSeconds 40 -chunk 12
+```
+
+启动参数（都是 DEBUG 或诊断用，正式使用不需要）：
+
+| 参数 | 作用 |
+|---|---|
+| `-synthetic` | 喂合成信号，不碰麦克风（模拟器无麦克风） |
+| `-syntheticSeconds N` | 合成信号时长 |
+| `-autostart` | 启动即开始监听 |
+| `-trace` | 真机也输出逐帧电平原话到 `athos-trace.log` |
+| `-chunk N` | 切片长度临时改成 N 秒（下限 5，上限 600） |
+| `-absGate X` / `-sensitivity X` / `-closeDwell X` | 现调门控阈值，免重新构建 |
+| `-locale en-US` | 手机端识别语种（用于长音频实验） |
+| `-retranscribe` | 手机端重放 `Received/` 全部文件 |
+| `-dimmed` | 已废弃（界面不再有低亮度点模式），保留无害 |
+
+日志位置（都在 App 的 `Documents/`）：
+
+| 文件 | 端 | 内容 |
+|---|---|---|
+| `link.log` | 两端 | 链路事件：收发、回执、删除、后台会话、账本摘要 |
+| `athos-heartbeat.log` | 手表 | 每 30 秒一行 `frames= state= engine= lvl= floor= open=` |
+| `athos-trace.log` | 手表 | 仅 `-trace`/`-synthetic` 下写，逐帧电平 |
+| `transcribe-probe.log` | 手表 | 转写探针 |
+
+真机拉日志：
+
+```bash
+xcrun devicectl device copy from \
+  --device <watch-udid> --domain-type appDataContainer \
+  --domain-identifier com.kakaqiang.athos.phone.watchkitapp \
+  --source Documents/link.log --destination /tmp/link.log
+```
+
+> 首次可能撞 `RemotePairingError 1001`（手表休眠）。**隔几秒重试就好**，这不是故障。
+
+---
+
+## 10. 坑清单（每一条都花过时间）
+
+1. **手表休眠 = 隧道失败。** 报错文案一律写「网络参数协商超时」，看起来像网络故障，
+   实际是屏幕熄灭进低功耗。判断隧道通不通只看 `devicectl device info ddiServices`：
+   5 秒返回、`isUsable: true`、`isCryptexDDI: true` 就是通。
+2. **`~/Library/Developer/Xcode/watchOS DeviceSupport` 不存在不是故障。** Xcode 26 起
+   DDI 改走 cryptex 挂载，这个目录本来就不再创建。曾把它当验收指标，白绕两小时。
+3. **免费 Personal Team 的设备注册只对 Xcode GUI 开放。**
+   `xcodebuild -allowProvisioningUpdates` 必报 `No Accounts`，与账号是否登录无关。
+4. **`devicectl device process launch` 传 App 参数要加 `--`。**
+   否则 `-trace` 会被解析成 `-t race`，报「Missing value for '-t <seconds>'」。
+5. **`devicectl capture screenshot` 的路径参数是 `--destination`**，写成位置参数会报
+   误导性的 `Unknown option '--device'`。
+6. **无界面拉起的 App 永远不是 active**，所以任何依赖 active 状态的系统能力
+   （如启动 extended runtime session）都无法远程验证，必须有人真机点一下。
+7. **`WCSessionFile` 的临时文件只在 `didReceive` 回调期间有效。** 派发到主线程再拷贝
+   是竞态，源文件已被系统删除（`source=false` + `NSCocoaErrorDomain#4`）。必须回调内同步拷贝。
+8. **`transferFile` 返回 ≠ 落盘。** 必须靠落地回执；`sent` 标记持久化在 UserDefaults，
+   失败不撤销就永久卡死（曾出现「手表共 3 段，永不重发」——缺 `didFinish fileTransfer` 回调）。
+9. **MP4 的 `moov` 只在文件关闭时落盘。** 正在写入的 m4a 发出去就是打不开的残 file。
+10. **整块缓冲只能写一次。** 逐帧判断时若在 `switch` 里写盘，同一块会被写多遍，
+    实测音频膨胀 1.44 倍（41 秒会话产出 59.2 秒文件），播放卡顿、ASR 只能听出「嘟嘟嘟」。
+11. **`CharacterSet.contains` 只认 `Unicode.Scalar`。** 判断「最后一个字是不是句号」时
+    用 `Set<Character>` 更省事。
+12. **`SFSpeechRecognizer` 实例要复用。** 每段新建会报「Failed to initialize recognizer」，
+    看起来像权限问题，其实是实例竞争。
+
+---
+
+## 11. 术语
+
+| 词 | 含义 |
+|---|---|
+| 门控 / gate | 判断「此刻有没有人声」的状态机，决定要不要写盘 |
+| 切片 / chunk | 一个 m4a 文件，固定 10 分钟墙上时间 |
+| 收场 / closed | 这一轮话说完了，停止写盘（**不是**收片） |
+| 收片 | 关闭文件 → 触发传输 → 手机转写 |
+| 段落 / chunk(transcript) | 转写结果里的一段话，是待办的上下文单元 |
+| utterance | 一段话 + 它在哪个文件、哪个偏移、什么时候说的 |
+| 承诺 / commitment | 从 utterance 里判出来的「我答应了什么」 |
+| 落地回执 | 手机确认音频已落盘的回复，手表凭它删原件 |
+
+---
+
+## 12. 文档地图
+
+| 文件 | 现在是否可信 |
+|---|---|
+| `docs/HANDOFF.md`（本文） | **权威**。产品意图 + 架构 + 现状 + 下一步 |
+| `README.md` | 工程细节（签名、部署、图标、目录）仍可用；**「当前状态」表停在 v1.x，多行作废**（例：「判断在手表」现在成立，但「转写未在真机跑」「按 5 分钟切片」等口径已变） |
+| `docs/FEATURES.html` | 功能清单仍可参考；「每 5 分钟切片」「手表界面为圆球 + 小点」等描述已被 v2.2.0 取代 |
+| `docs/DEVICE-CHECKLIST.md` | 真机验收清单，⑦ 节已按 v2.2.0 更新，可直接用 |
+| `docs/WATCH-PAIRING.md` | 手表配对与隧道排查，9.5 节是实测成功路径 |
+| `docs/recording-to-todo.md` | 早期可行性分析（哪些路走不通），结论仍成立 |
+| `docs/ICON-V2.md` | 图标，与功能无关 |

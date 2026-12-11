@@ -364,8 +364,8 @@ final class WatchLink: NSObject, ObservableObject {
         // 同一条字典通道里跑两种消息：先试转写，再试指令。
         // 分成两条 key 也行，但那样一改协议就要动两端的 key 表，反而更容易错。
         if let transcript = LinkPayload.unpack(data, as: TranscriptEnvelope.self) {
-            LinkLog.write("收到转写 \(transcript.segmentID)  \(transcript.chunks.count) 句  engine=\(transcript.engine)")
-            lastNote = "手机回了 \(transcript.chunks.count) 句"
+            LinkLog.write("收到转写 \(transcript.segmentID)  \(transcript.chunks.count) 段  engine=\(transcript.engine)")
+            lastNote = "手机回了 \(transcript.chunks.count) 段"
             onTranscript?(transcript)
             return
         }

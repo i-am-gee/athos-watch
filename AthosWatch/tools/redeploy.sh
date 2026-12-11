@@ -40,11 +40,14 @@ if [[ -z "$DEVICE" ]]; then
         echo "✗ 找不到 xcrun，命令行工具没装好。" >&2
         exit 1
     fi
+    # 只抠 UDID 本体。之前用 sed 从整行里截，会把" (UDID)   unavailable   iPhone 15 Pro Max"
+    # 后半截一起带进 -destination，xcodebuild 报 unreadable input。
+    # 真机 UDID 是 8-16 位的十六进制串，模拟器是标准 UUID，靠这个形状区分。
     DEVICE=$(xcrun devicectl list devices 2>/dev/null \
         | grep -i "iphone" \
         | grep -vi "simulat" \
+        | grep -oE '[0-9A-F]{8}-[0-9A-F]{16}' \
         | head -1 \
-        | sed -E 's/.*[[:space:]]([0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}).*/\1/' \
         || true)
 fi
 
@@ -80,6 +83,7 @@ BUILD_CMD=(xcodebuild
     -derivedDataPath "$DERIVED"
     -skipMacroValidation
     -skipPackagePluginValidation
+    -allowProvisioningUpdates
     ENABLE_USER_SCRIPT_SANDBOXING=NO
     build)
 

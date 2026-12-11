@@ -31,6 +31,8 @@ enum Style: String, CaseIterable {
     case wave    // A 波峰：折线，节奏感
     case curve   // B 上扬弧：加速感
     case dots    // C 跃点：递进感
+    case glass   // E1 玻璃 R：蓝紫底 + 立体白 R，碗里嵌录音波形
+    case glassStar // E2 玻璃 R + 星
     case legacy  // 旧版对照，仅拼图用
 
     var title: String {
@@ -39,6 +41,8 @@ enum Style: String, CaseIterable {
         case .wave: return "A 波峰"
         case .curve: return "B 上扬弧"
         case .dots: return "C 跃点"
+        case .glass: return "E1 玻璃 R"
+        case .glassStar: return "E2 玻璃 R + 星"
         case .legacy: return "旧版对照"
         }
     }
@@ -131,6 +135,14 @@ struct Palette {
                 bgStart: CGColor(gray: 0.14, alpha: 1),
                 bgEnd: CGColor(gray: 0.06, alpha: 1),
                 ink: CGColor(gray: 1.00, alpha: 1)
+            )
+
+        case (.glass, _), (.glassStar, _):
+            // 这两个样式自带一套配色，走 GlassColors，不经过 Palette
+            return Palette(
+                bgStart: CGColor(red: 0.18, green: 0.42, blue: 0.96, alpha: 1),
+                bgEnd: CGColor(red: 0.48, green: 0.22, blue: 0.94, alpha: 1),
+                ink: CGColor(gray: 1.0, alpha: 1)
             )
 
         case (.legacy, _):
@@ -312,6 +324,13 @@ func accentSparkle(_ appearance: Appearance) -> CGColor {
 }
 
 func drawIcon(into ctx: CGContext, size: CGFloat, style: Style, appearance: Appearance, isWatch: Bool = false) {
+    // 玻璃 R 自带整套背景与分层，不走 Palette 那条通路
+    if style == .glass || style == .glassStar {
+        drawGlassR(ctx, size: size, appearance: appearance,
+                   isWatch: isWatch, withStar: style == .glassStar)
+        return
+    }
+
     let palette = Palette.of(style, appearance)
     drawBackground(ctx, size: size, palette: palette)
 
@@ -329,7 +348,7 @@ func drawIcon(into ctx: CGContext, size: CGFloat, style: Style, appearance: Appe
     case .wave: drawWave(ctx, size: size, palette: palette)
     case .curve: drawCurve(ctx, size: size, palette: palette)
     case .dots: drawDots(ctx, size: size, palette: palette)
-    case .legacy: break
+    case .glass, .glassStar, .legacy: break   // 玻璃 R 在上面已分流返回
     }
     ctx.restoreGState()
 }
@@ -399,12 +418,12 @@ func drawText(_ text: String, in ctx: CGContext, at point: CGPoint, size: CGFloa
 /// 对比图：三列 × 两行，手机上用方圆形、手表上用圆形，
 /// 再加一行 60pt 实尺，一次看全「1024 好看但 60 坍不坍」。
 func buildCompare(_ outDir: URL, legacyPhone: URL?) throws {
-    let thumb: CGFloat = 288
-    let gap: CGFloat = 38
+    let thumb: CGFloat = 250
+    let gap: CGFloat = 34
     let margin: CGFloat = 56
-    let cols = 5
+    let cols = 6
     let width = margin * 2 + CGFloat(cols) * thumb + CGFloat(cols - 1) * gap
-    let height: CGFloat = 1030
+    let height: CGFloat = 900
 
     guard let ctx = CGContext(
         data: nil,
@@ -422,15 +441,18 @@ func buildCompare(_ outDir: URL, legacyPhone: URL?) throws {
     ctx.interpolationQuality = .high
 
     let columnStyles: [(Style, CGImage?, CGImage?)] = [
+        (.glass,
+         try? render(size: 1024, style: .glass, appearance: .light),
+         try? render(size: 1024, style: .glass, appearance: .light, isWatch: true)),
+        (.glassStar,
+         try? render(size: 1024, style: .glassStar, appearance: .light),
+         try? render(size: 1024, style: .glassStar, appearance: .light, isWatch: true)),
         (.letterR,
          try? render(size: 1024, style: .letterR, appearance: .light),
          try? render(size: 1024, style: .letterR, appearance: .light, isWatch: true)),
         (.wave,
          try? render(size: 1024, style: .wave, appearance: .light),
          try? render(size: 1024, style: .wave, appearance: .light, isWatch: true)),
-        (.curve,
-         try? render(size: 1024, style: .curve, appearance: .light),
-         try? render(size: 1024, style: .curve, appearance: .light, isWatch: true)),
         (.dots,
          try? render(size: 1024, style: .dots, appearance: .light),
          try? render(size: 1024, style: .dots, appearance: .light, isWatch: true)),
@@ -487,6 +509,208 @@ func buildCompare(_ outDir: URL, legacyPhone: URL?) throws {
 
     guard let image = ctx.makeImage() else { return }
     try writePNG(image, to: outDir.appendingPathComponent("compare.png"))
+}
+
+// MARK: - E 玻璃 R
+
+/// 玻璃 R 的一套颜色。与 Palette 分开，因为这里要的不只是「底色 + 图形色」，
+/// 还有投影、双侧渐变、红点描边——分层的东西多于两个槽位。
+struct GlassColors {
+    let bgStart: CGColor
+    let bgEnd: CGColor
+    let glow: CGColor
+    let rTop: CGColor
+    let rBottom: CGColor
+    let shadow: CGColor
+    let bar: CGColor
+    let dot: CGColor
+    let dotRing: CGColor
+
+    static func of(_ appearance: Appearance) -> GlassColors {
+        switch appearance {
+        case .light:
+            return GlassColors(
+                bgStart: CGColor(red: 0.18, green: 0.43, blue: 0.97, alpha: 1),
+                bgEnd: CGColor(red: 0.47, green: 0.21, blue: 0.95, alpha: 1),
+                glow: CGColor(red: 1, green: 1, blue: 1, alpha: 0.20),
+                rTop: CGColor(red: 1.00, green: 1.00, blue: 1.00, alpha: 1),
+                rBottom: CGColor(red: 0.84, green: 0.83, blue: 0.98, alpha: 1),
+                shadow: CGColor(red: 0.09, green: 0.03, blue: 0.28, alpha: 0.46),
+                bar: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+                dot: CGColor(red: 1.00, green: 0.22, blue: 0.18, alpha: 1),
+                dotRing: CGColor(red: 1, green: 1, blue: 1, alpha: 0.95)
+            )
+        case .dark:
+            return GlassColors(
+                bgStart: CGColor(red: 0.10, green: 0.17, blue: 0.54, alpha: 1),
+                bgEnd: CGColor(red: 0.22, green: 0.07, blue: 0.50, alpha: 1),
+                glow: CGColor(red: 1, green: 1, blue: 1, alpha: 0.12),
+                rTop: CGColor(red: 0.95, green: 0.96, blue: 1.00, alpha: 1),
+                rBottom: CGColor(red: 0.70, green: 0.74, blue: 0.95, alpha: 1),
+                shadow: CGColor(red: 0.02, green: 0.01, blue: 0.10, alpha: 0.55),
+                bar: CGColor(red: 1, green: 1, blue: 1, alpha: 1),
+                dot: CGColor(red: 1.00, green: 0.30, blue: 0.26, alpha: 1),
+                dotRing: CGColor(red: 1, green: 1, blue: 1, alpha: 0.90)
+            )
+        case .tinted:
+            return GlassColors(
+                bgStart: CGColor(gray: 0.17, alpha: 1),
+                bgEnd: CGColor(gray: 0.05, alpha: 1),
+                glow: CGColor(gray: 1, alpha: 0.10),
+                rTop: CGColor(gray: 1.00, alpha: 1),
+                rBottom: CGColor(gray: 0.80, alpha: 1),
+                shadow: CGColor(gray: 0.00, alpha: 0.50),
+                bar: CGColor(gray: 1, alpha: 1),
+                dot: CGColor(gray: 0.56, alpha: 1),
+                dotRing: CGColor(gray: 0.96, alpha: 1)
+            )
+        }
+    }
+}
+
+/// R 的骨架路径，未旋转坐标。单独抽出来是因为要复用三次：
+/// 投影一次、渐变填充一次、顶部高光再 clip 一次。
+func glassRPath(size: CGFloat, stroke: CGFloat) -> (CGPath, CGFloat, CGFloat, CGFloat, CGFloat) {
+    func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: x * size, y: y * size)
+    }
+    let path = CGMutablePath()
+    path.move(to: p(0.352, 0.190))
+    path.addLine(to: p(0.352, 0.810))
+    path.addCurve(to: p(0.352, 0.490),
+                  control1: p(0.779, 0.810),
+                  control2: p(0.779, 0.490))
+    path.addLine(to: p(0.682, 0.190))
+    return (path, 0.352, 0.779, 0.682, 0.490)
+}
+
+/// 碗内孔里的录音波形：左右各两根竖条 + 中心一颗红点。
+///
+/// 只放四根条不对——参考图里靠「条 + 点」的组合才读得成录音，
+/// 纯竖条会被看成音量条或柱状图。红点给的是「正在录」的状态。
+func drawBowlWaveform(_ ctx: CGContext, size: CGFloat, colors: GlassColors) {
+    func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+        CGPoint(x: x * size, y: y * size)
+    }
+    // 内孔中心：竖 x=0.352、碗右端 0.672，取中 0.512；碗纵向中点 0.650
+    let cx: CGFloat = 0.512
+    let cy: CGFloat = 0.638
+
+    // 左右对称的四根条，越靠外越矮。跨度 0.149，内孔宽 0.264，两侧各余 0.057
+    let bars: [(CGFloat, CGFloat)] = [
+        (-0.070, 0.060), (-0.034, 0.104), (0.034, 0.104), (0.070, 0.060)
+    ]
+    ctx.saveGState()
+    ctx.setStrokeColor(colors.bar)
+    ctx.setLineWidth(0.017 * size)
+    ctx.setLineCap(.round)
+    for (dx, h) in bars {
+        ctx.move(to: p(cx + dx, cy - h / 2))
+        ctx.addLine(to: p(cx + dx, cy + h / 2))
+        ctx.strokePath()
+    }
+    ctx.restoreGState()
+
+    // 红点 + 白描边，参考图就是这个处理：
+    // 红点在紫蓝底上会陷进去，一圈白边把它从波形里托出来。
+    let r: CGFloat = 0.030
+    ctx.saveGState()
+    ctx.setFillColor(colors.dotRing)
+    ctx.fillEllipse(in: CGRect(x: (cx - r) * size, y: (cy - r) * size,
+                               width: 2 * r * size, height: 2 * r * size))
+    let inner: CGFloat = 0.030 - 0.007
+    ctx.setFillColor(colors.dot)
+    ctx.fillEllipse(in: CGRect(x: (cx - inner) * size, y: (cy - inner) * size,
+                               width: 2 * inner * size, height: 2 * inner * size))
+    ctx.restoreGState()
+}
+
+func drawGlassR(_ ctx: CGContext, size: CGFloat, appearance: Appearance, isWatch: Bool, withStar: Bool) {
+    let colors = GlassColors.of(appearance)
+    let scale = size / 1024
+    let stroke: CGFloat = 76 * scale
+
+    // ---- 背景：蓝 → 紫对角渐变，左上再叠一团柔光 ----
+    let bg = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [colors.bgStart, colors.bgEnd] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+    ctx.drawLinearGradient(bg, start: CGPoint(x: 0, y: size), end: CGPoint(x: size, y: 0), options: [])
+
+    let glow = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [colors.glow, colors.glow.copy(alpha: 0)!] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+    ctx.drawRadialGradient(glow,
+                           startCenter: CGPoint(x: size * 0.16, y: size * 0.94), startRadius: 0,
+                           endCenter: CGPoint(x: size * 0.16, y: size * 0.94), endRadius: size * 0.62,
+                           options: [])
+
+    // ---- R ----
+    let center = size / 2
+    ctx.saveGState()
+    ctx.translateBy(x: center, y: center)
+    // 圆形蒙版下内容会显小，放大 1.06 贴边；背景不参与缩放，否则四角露底
+    if isWatch { ctx.scaleBy(x: 1.06, y: 1.06) }
+    ctx.rotate(by: -7 * .pi / 180)
+    ctx.translateBy(x: -center, y: -center)
+
+    let (path, _, _, _, _) = glassRPath(size: size, stroke: stroke)
+
+    // 第一遍：带投影的暗色实体。投影给了「浮起来」的全部信息，
+    // 没有它，白字贴在渐变上会像平涂。
+    ctx.saveGState()
+    ctx.setShadow(offset: CGSize(width: 0, height: -20 * scale),
+                  blur: 62 * scale, color: colors.shadow)
+    ctx.addPath(path)
+    ctx.setLineWidth(stroke)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.setStrokeColor(colors.rBottom)
+    ctx.strokePath()
+    ctx.restoreGState()
+
+    // 第二遍：描边路径转成填充区，用竖向渐变上色（顶白、底浅紫）
+    ctx.saveGState()
+    ctx.addPath(path)
+    ctx.setLineWidth(stroke)
+    ctx.setLineCap(.round)
+    ctx.setLineJoin(.round)
+    ctx.replacePathWithStrokedPath()
+    ctx.clip()
+
+    let body = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [colors.rTop, colors.rBottom] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+    ctx.drawLinearGradient(body, start: CGPoint(x: 0, y: size), end: CGPoint(x: 0, y: size * 0.28), options: [])
+
+    // 第三遍：下半段压暗，做出倒角的体积感。
+    // 之前是往上半段叠白，白字上叠白等于没叠——立体感要靠"底部更沉"。
+    ctx.saveGState()
+    ctx.clip(to: CGRect(x: 0, y: 0, width: size, height: size * 0.50))
+    let shade = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [colors.shadow.copy(alpha: 0.30)!, colors.shadow.copy(alpha: 0)!] as CFArray,
+        locations: [0.0, 1.0]
+    )!
+    ctx.drawLinearGradient(shade, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size * 0.50), options: [])
+    ctx.restoreGState()
+
+    ctx.restoreGState()
+
+    // 波形跟着 R 一起倾斜，否则碗是歪的、字是正的，会打架
+    drawBowlWaveform(ctx, size: size, colors: colors)
+    ctx.restoreGState()
+
+    // 星不跟着倾斜，正的星压住倾斜的 R
+    if withStar {
+        drawSparkle(ctx, center: CGPoint(x: 0.836 * size, y: 0.756 * size),
+                    radius: 0.056 * size, color: CGColor(gray: 1.0, alpha: 1))
+    }
 }
 
 // MARK: - 落地到工程
@@ -554,7 +778,7 @@ let projectRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()   // 工程根
 
 // 每个候选 × 三档外观 × 两端
-for style in [Style.letterR, .wave, .curve, .dots] {
+for style in [Style.glass, .glassStar, .letterR, .wave, .dots] {
     for appearance in [Appearance.light, .dark, .tinted] {
         let suffix = appearance == .light ? "" : "-\(appearance.rawValue)"
         let phone = try render(size: 1024, style: style, appearance: appearance)

@@ -48,6 +48,16 @@ final class AudioCaptureEngine {
     // 模拟器验不了这件事（没有麦克风，tap 只产出零缓冲）。
     private var framesSinceHeartbeat = 0
     private var processedFrames = 0
+
+    /// 本次会话已处理的样本数换算成秒（`stop()` 时清零）。
+    ///
+    /// 主屏计时必须读它，不能读 `recordedSeconds`：后者只统计「已经写进片段」的部分，
+    /// 门控没开门时恒为 0——用户会以为点了录音没反应。这个数只要引擎在跑就一直在涨，
+    /// 正好用来区分「在录但没听到人声」和「压根没启动」。
+    var sessionSeconds: Double {
+        guard let rate = Self.targetFormat?.sampleRate, rate > 0 else { return 0 }
+        return Double(processedFrames) / rate
+    }
     private var lastReading: GateReading?
 
     /// 回调在主线程
@@ -372,9 +382,14 @@ final class AudioCaptureEngine {
     // MARK: - 合成信号（仅模拟器验证用）
 
     /// 诊断输出：写到 Documents/athos-trace.log，便于模拟器自动化验证后回读。
-    /// 仅当带 -synthetic 启动时生效，真机日常运行不产生任何日志文件。
+    ///
+    /// 默认只在 `-synthetic`（合成信号）下生效，真机日常运行不产生任何日志文件。
+    /// 但真机调试门控时必须能看见逐秒电平——`-trace` 就是给这种情况用的开关：
+    /// 心跳每 30 秒只采一个电平读数，正巧落在说话间隙就会把「麦克风没输入」
+    /// 和「有输入但没过门控」两种情况混为一谈。
     static func trace(_ message: String) {
-        guard ProcessInfo.processInfo.arguments.contains("-synthetic") else { return }
+        let args = ProcessInfo.processInfo.arguments
+        guard args.contains("-synthetic") || args.contains("-trace") else { return }
         let stamp = ISO8601DateFormatter().string(from: Date())
         let line = "\(stamp) \(message)\n"
         guard let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }

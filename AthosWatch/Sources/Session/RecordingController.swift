@@ -15,6 +15,12 @@ final class RecordingController: ObservableObject {
     @Published private(set) var recordedSeconds: Double = 0
     /// 当前这一段的已录时长，用于主屏那圈进度弧
     @Published private(set) var segmentSeconds: Double = 0
+    /// 本次监听已经跑了多久（引擎处理过的音频长度，不是墙上时钟）。
+    /// 门控没开门时它是唯一会动的数，主屏那个大时钟在录音期间就显示它。
+    @Published private(set) var sessionSeconds: Double = 0
+    /// 上一轮停下来的结果，用来告诉用户「这轮是录到了，还是一个片段都没产生」
+    @Published private(set) var lastSessionSeconds: Double = 0
+    @Published private(set) var lastSessionProducedSegments = true
     @Published private(set) var segmentCount: Int = 0
     @Published private(set) var droppedBuffers: Int = 0
     @Published private(set) var estimatedPctPerHour: Double = 0
@@ -186,6 +192,7 @@ final class RecordingController: ObservableObject {
         recordedSeconds = 0
         segmentCount = 0
         droppedBuffers = 0
+        sessionSeconds = 0
         isRunning = true
         startTicker()
     }
@@ -194,6 +201,10 @@ final class RecordingController: ObservableObject {
         guard isRunning else { return }
         capture.stop()
         stopTicker()
+        // 停之前先把这轮的账结掉：引擎在 stop() 里会把样本数清零，
+        // 读晚了就只剩 0，界面也就没法回答「刚才到底录到没有」。
+        lastSessionSeconds = sessionSeconds
+        lastSessionProducedSegments = segmentCount > 0
         isRunning = false
         gateState = .idle
         dutyCycle = 0
@@ -244,6 +255,9 @@ final class RecordingController: ObservableObject {
         openThresholdDBFS = reading.openThresholdDBFS
         dutyCycle = reading.dutyCycle
         droppedBuffers = capture.droppedBuffers
+        // 这次监听跑了多久，直接问引擎要样本数：只要音频在流，它就在涨。
+        // 用它而不是自己记时间，是因为「数字在动」本身要证明麦克风真的有输入。
+        sessionSeconds = capture.sessionSeconds
         // 已录时长要含「当前这段还没关闭」的部分，否则录音中会一直显示 0
         recordedSeconds = ledger.recordedSeconds
             + (reading.state == .recording ? reading.segmentSeconds : 0)

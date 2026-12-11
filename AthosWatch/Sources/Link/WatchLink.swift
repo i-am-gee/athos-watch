@@ -56,8 +56,18 @@ final class WatchLink: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(Array(sent), forKey: sentKey) }
     }
 
+    /// 交出去的时刻。只记「已发送」是不够的：`markSent` 在 `transferFile`
+    /// 返回时就打勾，而文件真的落到手机磁盘上是后面的事，手机落了盘还要回执。
+    /// 缺时间戳就无法判断「这个勾还新鲜吗」——实测正是 3 段音频因此永久卡死。
+    private let sentAtKey = "athos.link.sentAt"
+    private var sentAt: [String: Date] {
+        didSet { UserDefaults.standard.set(sentAt.mapValues { $0.timeIntervalSince1970 }, forKey: sentAtKey) }
+    }
+
     private override init() {
         sent = Set(UserDefaults.standard.stringArray(forKey: sentKey) ?? [])
+        let stamps = UserDefaults.standard.dictionary(forKey: sentAtKey) as? [String: Double] ?? [:]
+        sentAt = stamps.mapValues { Date(timeIntervalSince1970: $0) }
         super.init()
     }
 
@@ -87,6 +97,10 @@ final class WatchLink: NSObject, ObservableObject {
             recount()
             return 0
         }
+
+        // 先把「交出去很久却没回执」的段撤回，再列目录——
+        // 顺序反了的话，这一轮就会把它们当成已发送直接跳过。
+        reviveStaleSends(olderThan: 600)
 
         let files = ((try? FileManager.default.contentsOfDirectory(
             at: SegmentInfo.directory,
@@ -153,10 +167,18 @@ final class WatchLink: NSObject, ObservableObject {
             markSent(name)
             return
         }
-        session.sendMessage(dict, replyHandler: { _ in
+        session.sendMessage(dict, replyHandler: { reply in
             Task { @MainActor in
-                LinkLog.write("同步：即时通道送达 \(name)")
-                self.markSent(name)
+                // 回执内容必须看。手机写盘失败时会回 ok=false——以前这里用 `_` 忽略，
+                // 一律当成功，于是那段音频被标成已发送、准备删除，两边都不留。
+                if (reply["ok"] as? Bool) == true {
+                    LinkLog.write("同步：即时通道送达 \(name)")
+                    self.markSent(name)
+                } else {
+                    // 不标已发送，也不转排队通道：排队通道会立刻标记送达并掩盖失败。
+                    // 留在这个集合外，下次 syncPending 会再试一次。
+                    LinkLog.write("同步：即时通道被手机拒收 \(name) → 保留待重发")
+                }
             }
         }, errorHandler: { error in
             Task { @MainActor in
@@ -171,6 +193,30 @@ final class WatchLink: NSObject, ObservableObject {
     private func markSent(_ name: String) {
         guard !sent.contains(name) else { return }
         sent.insert(name)
+        sentAt[name] = Date()
+        recount()
+    }
+
+    /// 交出去超过 `seconds` 还没等到落地回执的，撤回「已发送」，下一轮重新发。
+    ///
+    /// 回执是唯一的送达证据：`transferFile` 只能证明手机收到了临时文件，
+    /// 证明不了它写进了自己的目录。手机侧写盘失败时不会发回执，手表这边
+    /// 如果不设超时，这段音频就永远停在「已发送」，既不重发也不删除。
+    private func reviveStaleSends(olderThan seconds: TimeInterval) {
+        let now = Date()
+        var revived: [String] = []
+        // 老版本留下的勾没有时间戳，无法证明新鲜度——一律撤回重发一次。
+        // 这次卡死的三段时间就是这种「有勾无时间」的历史残留。
+        for name in Array(sent) where sentAt[name] == nil {
+            sent.remove(name)
+            revived.append(name)
+        }
+        for (name, at) in sentAt where now.timeIntervalSince(at) > seconds {
+            if sent.remove(name) != nil { revived.append(name) }
+            sentAt.removeValue(forKey: name)
+        }
+        guard !revived.isEmpty else { return }
+        LinkLog.write("同步：\(revived.count) 段超过 \(Int(seconds / 60)) 分钟无回执，撤回已发送 → \(revived.joined(separator: ","))")
         recount()
     }
 
@@ -189,7 +235,10 @@ final class WatchLink: NSObject, ObservableObject {
             // 已经删过了。回执重复到达很常见——`sendMessage` 成功之后，
             // 兜底的 `transferUserInfo` 可能还是送到了。不当成错误处理，
             // 只把 sent 里的残渣清掉，免得 pending 计数永远减不下去。
-            if sent.remove(identifier) != nil { recount() }
+            if sent.remove(identifier) != nil {
+                sentAt.removeValue(forKey: identifier)
+                recount()
+            }
             return false
         }
 
@@ -202,6 +251,7 @@ final class WatchLink: NSObject, ObservableObject {
         try? FileManager.default.removeItem(at: sidecar)
 
         sent.remove(identifier)
+        sentAt.removeValue(forKey: identifier)
         purgedCount += 1
         purgeRevision += 1
         lastNote = "已搬到手机，本地删除"
@@ -368,6 +418,32 @@ extension WatchLink: WCSessionDelegate {
         }
     }
 
+    /// 文件通道的发送结果。
+    ///
+    /// 这里原来完全没有实现——只处理了字典通道的 `didFinish userInfoTransfer`。
+    /// 于是走 `transferFile` 的段一旦失败，`sent` 里的勾没人撤，音频就再也不重发。
+    /// 实测三段时间就是这么卡住的：手机侧报「文件不存在」，手表侧显示「已记录 3 个」。
+    nonisolated func session(
+        _ session: WCSession,
+        didFinish fileTransfer: WCSessionFileTransfer,
+        error: Error?
+    ) {
+        let raw = fileTransfer.file.metadata?[LinkKey.payload] as? Data
+        let descriptor = raw.flatMap { LinkPayload.unpack($0, as: SegmentDescriptor.self) }
+        let identifier = descriptor?.id ?? fileTransfer.file.fileURL.lastPathComponent
+        Task { @MainActor in
+            if let error {
+                self.sent.remove(identifier)
+                self.sentAt.removeValue(forKey: identifier)
+                LinkLog.write("同步：文件通道失败 \(identifier) → \(error.localizedDescription)，已撤回标记")
+                self.recount()
+            } else {
+                // 只代表手机收到了临时文件，不代表它落了盘——落盘与否等回执。
+                LinkLog.write("同步：文件通道交付 \(identifier)，等落地回执")
+            }
+        }
+    }
+
     /// 发送结果。失败必须从「已发送」里摘掉，否则这段录音会被永久跳过——
     /// 排队时打勾、失败时不撤销，是这类同步最常见的一处静默丢数据。
     nonisolated func session(
@@ -380,7 +456,10 @@ extension WatchLink: WCSessionDelegate {
         let identifier = descriptor?.id
         Task { @MainActor in
             if let error {
-                if let identifier { self.sent.remove(identifier) }
+                if let identifier {
+                    self.sent.remove(identifier)
+                    self.sentAt.removeValue(forKey: identifier)
+                }
                 LinkLog.write("发送失败 \(identifier ?? "?")：\(error.localizedDescription)")
                 self.recount()
             } else {

@@ -10,15 +10,26 @@ struct RootView: View {
 
     /// 三个字就能说完的状态，不需要更多
     private var statusText: String {
-        if !controller.isRunning { return "待机" }
-        return isRecording ? "记录中" : "在听"
+        if !controller.isRunning {
+            // 停了但一个片段都没产生：这是唯一真正的故障信号，必须说出来。
+            // 否则用户对着「待机」和一个不动的数字，只会以为按钮坏了。
+            if controller.lastSessionSeconds >= 3, !controller.lastSessionProducedSegments {
+                return "没听到人声"
+            }
+            return "待机"
+        }
+        if isRecording { return "记录中" }
+        // 引擎已跑满 4 秒还没开门 = 麦克风有输入但不够响，或根本没输入
+        return controller.sessionSeconds >= 4 ? "没听到人声" : "在听"
     }
 
-    /// 已入库的总时长 + 正在录但还没落盘的那一段。
-    /// 不能只显示 `library.totalDuration`：录着的时候它两分钟才动一次，
-    /// 会被当成卡死；也不能只显示本次会话，那会和列表头的数字对不上。
+    /// 录音期间显示**本次监听**跑了多久，待机时显示库里已有的总时长。
+    ///
+    /// 不能用「库总时长 + 当前段」当唯一口径：门控没开门时这两项都是 0，
+    /// 点完录音数字纹丝不动，用户判断必然是「这个按钮没反应」。
     private var displaySeconds: Double {
-        library.totalDuration + (isRecording ? controller.segmentSeconds : 0)
+        if controller.isRunning { return controller.sessionSeconds }
+        return library.totalDuration + (isRecording ? controller.segmentSeconds : 0)
     }
 
     var body: some View {

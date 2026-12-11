@@ -80,8 +80,21 @@ final class PhoneLink: NSObject, ObservableObject {
 
     var inbox: URL {
         let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Inbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            // 不能叫 "Inbox"：iOS 把 `Documents/Inbox` 当 WCSession 投递区自己管，
+            // 里面会生成 `com.apple.watchconnectivity/<UUID>/FileMetadata/contents.index`。
+            // 我们往同一个目录写自己的文件，就出现了「没权限写入 Inbox」这种
+            // 看起来完全说不通的错误。
+            .appendingPathComponent("Received", isDirectory: true)
+        // 这里原来是 try?：建目录失败会被吞掉，后面才以「文件不存在 / 没权限」
+        // 的形式在别处报错，查起来完全指错方向。宁可多写一行日志。
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            do {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            } catch {
+                let ns = error as NSError
+                LinkLog.write("手机：Inbox 建目录失败 → \(ns.domain)#\(ns.code) \(ns.localizedDescription)")
+            }
+        }
         return directory
     }
 
@@ -125,7 +138,7 @@ final class PhoneLink: NSObject, ObservableObject {
         do {
             try FileManager.default.copyItem(at: file.fileURL, to: destination)
         } catch {
-            LinkLog.write("手机：拷贝失败 \(descriptor.id) → \(error.localizedDescription)")
+            diagnose("拷贝失败", descriptor.id, error, source: file.fileURL, destination: destination)
             return
         }
         accept(descriptor: descriptor, at: destination)
@@ -133,24 +146,46 @@ final class PhoneLink: NSObject, ObservableObject {
 
     /// 小段走的是字典通道，音频是 Data 而不是文件 URL。
     /// 落盘之后再走同一条处理路径——两条通道不应该有第二套逻辑。
-    private func handleIncoming(_ userInfo: [String: Any]) {
+    @discardableResult
+    private func handleIncoming(_ userInfo: [String: Any]) -> Bool {
         touch()
         guard let audio = userInfo[LinkKey.audio] as? Data,
               let raw = userInfo[LinkKey.payload] as? Data,
               let descriptor = LinkPayload.unpack(raw, as: SegmentDescriptor.self) else {
             LinkLog.write("手机：收到字典消息，但里面没有音频")
-            return
+            return false
         }
         let destination = inbox.appendingPathComponent(descriptor.id)
         try? FileManager.default.removeItem(at: destination)
         do {
             try audio.write(to: destination, options: .atomic)
         } catch {
-            LinkLog.write("手机：写入失败 \(descriptor.id) → \(error.localizedDescription)")
-            return
+            diagnose("写入失败", descriptor.id, error, source: nil, destination: destination)
+            return false
         }
         LinkLog.write("手机：字典通道收到 \(descriptor.id)  \(audio.count / 1024)KB")
         accept(descriptor: descriptor, at: destination)
+        return true
+    }
+
+    /// 落盘失败的现场取证。
+    ///
+    /// 只写 `localizedDescription` 是不够的——「The file doesn't exist」和
+    /// 「You don't have permission」两句都可能指向**目标**目录而不是源文件，
+    /// 真机上就靠这行把「源没了 / 目录建不起来 / 数据保护锁着」三种情况分开。
+    private func diagnose(_ stage: String, _ identifier: String, _ error: Error,
+                          source: URL?, destination: URL) {
+        let ns = error as NSError
+        let fm = FileManager.default
+        let sourceExists = source.map { fm.fileExists(atPath: $0.path) } ?? false
+        let sourceSize = (try? fm.attributesOfItem(atPath: source?.path ?? "")[.size] as? Int) ?? nil
+        let inboxExists = fm.fileExists(atPath: inbox.path)
+        let destinationParentExists = fm.fileExists(atPath: destination.deletingLastPathComponent().path)
+        LinkLog.write("""
+        手机：\(stage) \(identifier) → \(ns.domain)#\(ns.code) \(ns.localizedDescription)
+        手机：现场 source=\(sourceExists) size=\(sourceSize ?? -1) inbox=\(inboxExists) \
+        dstParent=\(destinationParentExists) srcPath=\(source?.path ?? "-") dstPath=\(destination.path)
+        """)
     }
 
     /// 文件已经在 Inbox 里了，接下来是排进转写队列
@@ -462,8 +497,11 @@ extension PhoneLink: WCSessionDelegate {
     ) {
         let copied = message
         Task { @MainActor in
-            self.handleIncoming(copied)
-            replyHandler(["ok": true])
+            // 回执必须如实反映「有没有落盘」。之前无条件回 ok:true，
+            // 手表那边收到回执就标成已发送并准备删除——手机写盘失败时
+            // 那段音频会既不在手表、也不在手机上，静默丢失。
+            let accepted = self.handleIncoming(copied)
+            replyHandler(["ok": accepted])
         }
     }
 

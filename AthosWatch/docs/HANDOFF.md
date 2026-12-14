@@ -208,11 +208,29 @@ Tests/promises/main.swift           承诺引擎 + 段落聚段，47 项断言
 | 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 47 项 |
 | 两端编译 | `make device`、`make phone` 均 `BUILD SUCCEEDED` |
 | 手表画面 | 模拟器截屏三态（待机 / 运行 / 低压）已确认布局无溢出 |
-| 手表→手机→手表 全链路（模拟器） | `-synthetic -syntheticSeconds 40 -chunk 12` → 3 次 rotate，产物 12.0s / 12.0s / 4.0s，手机落盘后回执，手表删除 |
+| 手表→手机→手表 全链路（模拟器，**仅字典通道 ≤56KB**） | `-synthetic -syntheticSeconds 40 -chunk 12` → 3 次 rotate，产物 12.0s / 12.0s / 4.0s，手机落盘后回执，手表删除；2026-12-14 又用 42KB 真实语音复验，1 秒内完成交付→收下→回执→删除 |
 | 后台会话准入键 | 真机日志：报错由「缺 plist 键」变为「App 必须 active」，证明键已生效 |
 
-> 模拟器上 watchOS 与 iPhone 两台模拟器**是配对的**，`WCSession` 真的能跑通，
-> 所以「收文件 → 落盘 → 回执 → 删除」这条链可以在模拟器验证，不必等真机。
+> 模拟器上 watchOS 与 iPhone 两台模拟器**是配对的**，但「能跑通」只对**字典通道**成立。
+> 见下方 6.1——文件通道与语音识别在模拟器里都不可用，别拿模拟器去验 10 分钟长片。
+
+### 6.1 模拟器能验什么、不能验什么（2026-12-14 实测）
+
+在 iPhone 18 Pro Max + Apple Watch Series 12 (46mm) 两台模拟器上做的对照实验：
+
+| 现象 | 实测结果 | 结论 |
+|---|---|---|
+| 42KB 小片（走字典通道，`smallPayloadLimit = 56_000`） | 交付 → 收下 → 回执 → 手表删原件，**1 秒内完成** | 字典通道可用 |
+| 163KB 片（走文件通道） | 「文件通道交付」后 **7 分钟无回执**，手机 `Received/` 里没有该文件 | 文件通道在模拟器**不投递** |
+| 1970KB 片（648.5s，10 分钟量级） | 同上，且 180 秒后会被 `reviveStaleSends` 撤回重发，循环往复 | 同上 |
+| `SFSpeechRecognizer` | 每段都报 `Failed to initialize recognizer`；**重启模拟器无效**；`corespeechd` 在跑；强制服务端（`-serverASR`）也无效 | 模拟器**无法验证转写** |
+
+历史日志佐证：这台模拟器上所有成功的「收下」都在 12–43KB 之间，**没有任何一条文件通道投递成功的记录**。
+文件通道在真机上是好的（v1.x 时期 94.1s / 约 280KB 的段真实落地过）。
+
+因此：
+- 切片边界、门控、写盘、UI、字典通道回执与删除 → **模拟器可验**
+- 10 分钟长片的传输、转写、段落、截断 → **必须上真 iPhone**（手表端不受影响）
 
 ### 未验证（必须标着，不要假设它好）
 
@@ -269,12 +287,27 @@ Tests/promises/main.swift           承诺引擎 + 段落聚段，47 项断言
 
 ### B. 10 分钟长片转写（半天）
 
-拿真实中文录音拼一段 ≥9 分钟的 m4a，放进手机模拟器的 `Documents/Received/`，
-`simctl launch <phone> com.kakaqiang.athos.phone -retranscribe`，读 `link.log`：
+**必须在真 iPhone 上做**：模拟器的 `SFSpeechRecognizer` 初始化必失败（6.1 已验证，
+`-serverASR` 也救不了）。
+
+路径一（推荐，真机直连）：手机装 Debug 包，手表录满 10 分钟自动收片 → 手机收到 →
+读 `link.log`。缺点是要等 10 分钟真实录制。
+
+路径二（快，离线）：把 ≥9 分钟的 m4a 直接放进真 iPhone 的 `Documents/Received/`，
+用 `-retranscribe` 触发重放：
+
+```bash
+xcrun devicectl device process launch --device <iphone-udid> \
+  com.kakaqiang.athos.phone -- -retranscribe
+```
+
+读日志：
 
 - 有 `转写完成 … 段  片长 540.0s` 且**没有** `注意 转写覆盖只到` → 引擎能吃 10 分钟，收工。
 - 出现覆盖警告 → 实现分片转写：按 55 秒切、1 秒重叠、按时间戳合并去重，
   并保持 `Sentence.start` 是**整片**的绝对偏移（回传手表要靠它排序）。
+
+> 文件名必须是 `seg-yyyyMMdd-HHmmss-SSS.m4a`，`SegmentStamp` 从文件名解起始时间。
 
 ### C. 段落校准（半天，依赖 B）
 
@@ -326,6 +359,7 @@ xcrun simctl launch <watch-udid> com.kakaqiang.athos.phone.watchkitapp \
 | `-chunk N` | 切片长度临时改成 N 秒（下限 5，上限 600） |
 | `-absGate X` / `-sensitivity X` / `-closeDwell X` | 现调门控阈值，免重新构建 |
 | `-locale en-US` | 手机端识别语种（用于长音频实验） |
+| `-serverASR` | 手机端强制走服务端识别（模拟器端侧资产缺失时用来区分「引擎坏」与「资产缺」） |
 | `-retranscribe` | 手机端重放 `Received/` 全部文件 |
 | `-dimmed` | 已废弃（界面不再有低亮度点模式），保留无害 |
 

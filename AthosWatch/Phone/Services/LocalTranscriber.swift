@@ -124,7 +124,14 @@ enum LocalTranscriber {
 
         // 设备上能跑就在设备上跑：录音不出手机。跑不了才退到系统服务，
         // 并在结果里如实标出来——engine 字段就是给排查用的。
-        let onDevice = recognizer.supportsOnDeviceRecognition
+        //
+        // `-serverASR`：强制走系统服务，仅调试。存在的理由：模拟器里
+        // `supportsOnDeviceRecognition` 报 true，但端侧模型资产并不在，
+        // 于每一段都报「Failed to initialize recognizer」——看起来像识别服务
+        // 挂了，其实是我们坚持要端侧。强制服务端就能把「引擎坏」和「资产缺」
+        // 分开，这是判断该修哪边最快的办法。
+        let forcedServer = ProcessInfo.processInfo.arguments.contains("-serverASR")
+        let onDevice = !forcedServer && recognizer.supportsOnDeviceRecognition
         request.requiresOnDeviceRecognition = onDevice
         let engine = onDevice ? "on-device" : "server"
 

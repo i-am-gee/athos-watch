@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// 手表主屏（按参考稿重做）：纯黑底 + 线形标记。
+///
+/// 待机：「Tap to start recording」+「• Audio stays on your Watch」；
+/// 录音中：标记带紫蓝发光 +「Recording...」+「• 00:00:05」+「Swipe up for sync」。
+/// 轻点任意空白处开始 / 停止；录音中上滑触发一次待发段同步。
+/// 压腕（Always-On）仍只留一个点——那一屏依旧什么字都不写。
 struct RootView: View {
 
     @StateObject private var controller = RecordingController()
@@ -19,119 +25,49 @@ struct RootView: View {
         #endif
     }
 
-    private var isDimmed: Bool { luminanceReduced || forcedDimmed }
-
-    private var isRecording: Bool { controller.gateState == .recording }
-
-    /// 三个字就能说完的状态，不需要更多
-    private var statusText: String {
-        if !controller.isRunning {
-            // 停了但一个片段都没产生：这是唯一真正的故障信号，必须说出来。
-            // 否则用户对着「待机」和一个不动的数字，只会以为按钮坏了。
-            if controller.lastSessionSeconds >= 3, !controller.lastSessionProducedSegments {
-                return "没听到人声"
-            }
-            return "待机"
-        }
-        if isRecording { return "记录中" }
-        // 引擎已跑满 4 秒还没开门 = 麦克风有输入但不够响，或根本没输入
-        return controller.sessionSeconds >= 4 ? "没听到人声" : "在听"
+    /// 模拟器里没法真开麦克风做录音态截图，`-recordingUI` 只强制界面显示成录音中（不动控制器）。
+    private var forcedRecordingUI: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("-recordingUI")
+        #else
+        false
+        #endif
     }
 
-    /// 录音期间显示**本次监听**跑了多久，待机时归零。
-    ///
-    /// 不能用「库总时长 + 当前段」当唯一口径：门控没开门时这两项都是 0，
-    /// 点完录音数字纹丝不动，用户判断必然是「这个按钮没反应」。
-    private var displaySeconds: Double {
-        // 停止后必须归零。之前待机时显示「库里的总时长」，用户看到的是上一次的
-        // 数字停在原地，判断就是「计时器没重置」。库总量在「录音」页头部本来就有。
-        if controller.isRunning { return controller.sessionSeconds }
-        return 0
+    private var isDimmed: Bool { luminanceReduced || forcedDimmed }
+
+    /// 真实门控状态与「仅界面」开关合起来：只给界面判断用，不影响控制器。
+    private var showingRecording: Bool { controller.isRunning || forcedRecordingUI }
+
+    private var shownSeconds: Double { forcedRecordingUI ? 5 : controller.sessionSeconds }
+
+    private var isRecording: Bool { controller.gateState == .recording || forcedRecordingUI }
+
+    /// 标记的紫蓝（与手机端 `Theme.bar` 同色系，手表端不引 Theme）。
+    private let markColor = Color(red: 0.56, green: 0.64, blue: 0.98)
+
+    /// 停了但一个片段都没产生：唯一真正的故障信号，必须说出来。
+    private var noVoiceAfterStop: Bool {
+        !controller.isRunning && controller.lastSessionSeconds >= 3 && !controller.lastSessionProducedSegments
     }
 
     var body: some View {
-        // 必须用 GeometryReader 拿到真实尺寸再显式下发。直接把 ZStack 放在根上时，
-        // 它拿到的是「未指定」高度提议，于是缩成内容高度、被根视图居中——Spacer
-        // 一个点都分不到，底部入口就永远贴在时长下面（上一版「录音」被挤进可视区
-        // 之外也是这个原因，当时靠调小字号绕过去了，其实没修到根）。
         GeometryReader { geo in
             ZStack {
-                // 全屏底色跟着状态走，抬腕一眼就知道在不在录
-                background
+                Color.black.ignoresSafeArea()
 
                 if isDimmed {
                     // 息屏/压腕：只剩一个点。这一屏的意义是「别让人发现」，
                     // 不写字、不放按钮装饰，只表达「它还在」。
                     dimmedContent
+                        .frame(width: geo.size.width, height: geo.size.height)
                 } else {
-                    // 前台：完整界面。圆球由真实电平驱动，把声音高低画出来——
-                    // 用户看着的时候这是主反馈，不能退成只剩一个点。
                     VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-
-                        SonicOrbView(
-                            isRunning: controller.isRunning,
-                            isRecording: isRecording,
-                            levelDBFS: controller.levelDBFS,
-                            // 分母是切片长度，不是 120：切到 10 分钟一片后，
-                            // 照旧用 120 会让进度弧前两分钟就绕满一圈，看着像要停了。
-                            segmentProgress: min(1, controller.segmentSeconds / 600)
-                        )
-                        .frame(width: 154, height: 154)
-                        .contentShape(Circle())
-                        .onTapGesture { controller.toggle() }
-                        .accessibilityLabel(controller.isRunning ? "停止记录" : "开始监听")
-                        .accessibilityAddTraits(.isButton)
-
-                        Text(statusText)
-                            .font(.system(size: 12, weight: .medium))
-                            .tracking(3)
-                            .foregroundStyle(controller.isRunning ? .white.opacity(0.85) : .white.opacity(0.4))
+                        topBar
                             .padding(.top, 2)
-
-                        Text(ClockText.short(displaySeconds))
-                            .font(.system(size: 17, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(durationColor)
-                            .padding(.top, 1)
-                            .accessibilityLabel("已录 \(ClockText.short(displaySeconds))")
-
                         Spacer(minLength: 0)
-
-                        // 两个入口并排。左「承诺」是产品的主问题（我答应了什么），
-                        // 右「录音」是原始素材——日常只点左边，出问题才翻右边。
-                        HStack(spacing: 16) {
-                            NavigationLink {
-                                PromisesView()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "checkmark.seal")
-                                        .font(.system(size: 11))
-                                    Text("承诺")
-                                        .font(.system(size: 11))
-                                }
-                            }
-                            .buttonStyle(.plain)
-
-                            NavigationLink {
-                                SegmentsView()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "waveform")
-                                        .font(.system(size: 11))
-                                    Text("录音")
-                                        .font(.system(size: 11))
-                                }
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .foregroundStyle(.white.opacity(0.4))
-                        .tint(.white.opacity(0.4))
-                        .padding(.bottom, 1)
-
-                        // 版本号放最底下居中：右上角是系统状态栏的时钟，
-                        // 叠在那里会被「3:00」压住（实测模拟器截图如此）。
-                        versionBadge
+                        centralContent
+                        Spacer(minLength: 0)
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                 }
@@ -158,66 +94,143 @@ struct RootView: View {
         }
     }
 
-    // MARK: - 版本号
+    // MARK: - 顶栏：两个入口 + 版本号 + 时钟
 
-    /// 与手机端读同一个 `AppVersion.current`（Shared/Domain/AppVersion.swift），
-    /// 所以双端界面上必然是同一个数。8pt、低透明度：能查版本，不抢圆球的注意力。
-    /// 只在前景界面出现；息屏那一屏仍然只留一个点。
-    private var versionBadge: some View {
-        Text(AppVersion.display)
-            .font(.system(size: 8, weight: .medium, design: .monospaced))
-            .foregroundStyle(.white.opacity(0.30))
-            .padding(.bottom, 2)
-            .allowsHitTesting(false)
-            .accessibilityLabel("Athos 版本 \(AppVersion.current)")
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            NavigationLink {
+                PromisesView()
+            } label: {
+                Image(systemName: "checkmark.seal")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("承诺")
+
+            NavigationLink {
+                SegmentsView()
+            } label: {
+                Image(systemName: "waveform")
+                    .font(.system(size: 11, weight: .semibold))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("录音")
+
+            // 双端版本号同一个常量，7pt 低透明度：能查版本，不抢标记的注意力。
+            Text(AppVersion.display)
+                .font(.system(size: 7, weight: .medium, design: .monospaced))
+                .foregroundStyle(.white.opacity(0.28))
+                .allowsHitTesting(false)
+                .accessibilityLabel("Athos 版本 \(AppVersion.current)")
+
+            Spacer(minLength: 0)
+            // 右上角的时间由 watchOS 状态栏画（实测与自绘时钟重叠，故不再自绘）
+        }
+        .foregroundStyle(.white.opacity(0.46))
+        .tint(.white.opacity(0.46))
+        .padding(.horizontal, 14)
+    }
+
+    // MARK: - 中央：标记 + 文案
+
+    private var centralContent: some View {
+        VStack(spacing: 0) {
+            AthosMark()
+                .stroke(markColor, style: StrokeStyle(lineWidth: 9, lineCap: .round, lineJoin: .round))
+                .frame(width: 112, height: 58)
+                .shadow(color: showingRecording ? markColor.opacity(0.85) : .clear, radius: 13)
+                .shadow(color: showingRecording ? markColor.opacity(0.40) : .clear, radius: 26)
+                .opacity(showingRecording ? 1 : 0.94)
+                .padding(.bottom, 22)
+
+            if showingRecording {
+                Text("Recording...")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(markColor)
+                        .frame(width: 4, height: 4)
+                    Text(ClockText.short(shownSeconds))
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.72))
+                }
+                .padding(.top, 8)
+                .accessibilityLabel("已录 \(ClockText.short(shownSeconds))")
+
+                hintLine(
+                    // 引擎跑满几秒还一个字没听到：门控没开门，说清而不是只转圈
+                    controller.isRunning && !isRecording && controller.sessionSeconds >= 4
+                        ? "没听到人声 · 靠近一点说"
+                        : "Swipe up for sync",
+                    warning: controller.isRunning && !isRecording && controller.sessionSeconds >= 4
+                )
+                .padding(.top, 10)
+            } else {
+                Text("Tap to start recording")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+
+                hintLine(
+                    noVoiceAfterStop ? "没听到人声 · 检查麦克风" : "Audio stays on your Watch",
+                    warning: noVoiceAfterStop
+                )
+                .padding(.top, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !forcedRecordingUI else { return }
+            controller.toggle()
+        }
+        .highPriorityGesture(
+            DragGesture(minimumDistance: 24).onEnded { value in
+                // 上滑 = 让还没传走的段立刻重试一次
+                if value.translation.height < -24 {
+                    WatchLink.shared.syncPending()
+                }
+            }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(controller.isRunning ? "停止记录" : "开始录音")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    private func hintLine(_ text: String, warning: Bool) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(warning ? Color.red.opacity(0.9) : markColor)
+                .frame(width: 4, height: 4)
+            Text(text)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(warning ? Color.red.opacity(0.9) : .white.opacity(0.46))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
     }
 
     // MARK: - 息屏/压腕：只剩一个点
 
     private var dimmedContent: some View {
         ZStack {
-            if controller.isRunning {
+            if controller.isRunning || forcedRecordingUI {
                 RunningDot(color: runningColor, size: 6, animated: false)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// 点色即状态：绿=正在录，青=在听还没开门。和圆球那套颜色一致，换形状不换语义。
+    /// 点色即状态：绿=正在录，青=在听还没开门。和旧圆球那套语义一致。
     private var runningColor: Color {
         isRecording
             ? Color(red: 0.30, green: 0.92, blue: 0.55)
             : Color(red: 0.35, green: 0.82, blue: 0.95).opacity(0.8)
-    }
-
-    private var durationColor: Color {
-        if !controller.isRunning { return .white.opacity(0.32) }
-        return isRecording
-            ? Color(red: 0.30, green: 0.92, blue: 0.55)
-            : Color(red: 0.35, green: 0.82, blue: 0.95).opacity(0.75)
-    }
-
-    private var background: some View {
-        Group {
-            if isDimmed {
-                // 低亮度下画大面积色块既刺眼又费电，纯黑，只留那个点。
-                Color.black
-            } else {
-                // 待机深灰、监听得偏青、记录中偏绿——颜色比文字先到眼睛
-                LinearGradient(
-                    colors: {
-                        if !controller.isRunning {
-                            return [Color(white: 0.10), Color.black]
-                        }
-                        return isRecording
-                            ? [Color(red: 0.02, green: 0.14, blue: 0.09), Color.black]
-                            : [Color(red: 0.02, green: 0.09, blue: 0.13), Color.black]
-                    }(),
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-        }
     }
 
     private var alertBinding: Binding<Bool> {
@@ -237,7 +250,7 @@ struct RootView: View {
 
 /// 息屏时代表「还在录」的那个点。
 ///
-/// 拆成独立 View，是为了让呼吸动画只影响自己——主屏每 20ms 都在更新电平，
+/// 拆成独立 View，是为了让呼吸动画只影响自己——主屏频繁刷新时，
 /// 点若放在同一个 VStack 里会跟着整屏重绘，动画会被不停打断。
 private struct RunningDot: View {
 

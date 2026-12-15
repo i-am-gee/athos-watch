@@ -113,6 +113,8 @@ final class PromiseStore: ObservableObject {
     func confirm(_ commitment: Commitment) {
         ledger.confirm(commitment.id)
         relay(.confirm, commitment)
+        // 设置里可以关掉「确认后写入提醒事项」：关掉后只改状态，不碰系统提醒事项。
+        guard AppSettings.shared.writeReminders else { return }
         Task { await syncToReminders(commitment) }
     }
 
@@ -255,6 +257,9 @@ final class PromiseStore: ObservableObject {
         // 周二：三件当场没说时间的活，其中两件后来改期
         feed("我把合同整理一下", at: slot(1, 9, 0), speaker: me)
         feed("我给王总回个电话", at: slot(1, 9, 2), speaker: me)
+        // 生活 / 学习各一条，让当日事件的分类标签不止「工作」一种
+        feed("我周六把体检预约一下", at: slot(1, 14, 20), speaker: me)
+        feed("我明天把英语课笔记整理一下", at: slot(1, 15, 10), speaker: me)
         feed("合同整理改到周四吧", at: slot(1, 16, 40), speaker: me)
         feed("我给运营发个版本", at: slot(2, 10, 20), speaker: me)
         feed("给运营发版本改到周五", at: slot(2, 11, 0), speaker: me)
@@ -283,6 +288,8 @@ final class PromiseStore: ObservableObject {
         recording(dayOffset: 0, hour: 11, minute: 25, title: "你有空帮我看一下吗？")
         recording(dayOffset: 1, hour: 9, minute: 0, title: "合同整理，给王总回个电话")
         recording(dayOffset: 1, hour: 16, minute: 35, title: "合同整理改到周四")
+        recording(dayOffset: 1, hour: 14, minute: 15, title: "把体检预约一下")
+        recording(dayOffset: 1, hour: 15, minute: 5, title: "英语课笔记整理一下")
         recording(dayOffset: 2, hour: 10, minute: 15, title: "给运营发个版本")
         recording(dayOffset: 2, hour: 11, minute: 0, title: "发版本改到周五")
         recording(dayOffset: -7, hour: 9, minute: 0, title: "把周报发给张总")

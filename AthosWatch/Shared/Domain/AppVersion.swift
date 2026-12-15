@@ -15,7 +15,7 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    public static let current = "2.2.5"
+    public static let current = "2.2.6"
 
     /// 界面展示用：`v2.2.4`
     public static var display: String { "v\(current)" }

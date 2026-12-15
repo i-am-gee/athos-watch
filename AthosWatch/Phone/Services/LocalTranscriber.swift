@@ -117,9 +117,12 @@ enum LocalTranscriber {
         ))
 
         var failures: [String] = []
+        // 设置 → 转写方式。系统转写跳过端侧长音频引擎，直接走 SFSpeechRecognizer 的系统服务；
+        // 速度/网络策略由系统决定。默认本机，录音不出这台手机。
+        let mode = AppSettings.shared.transcriptionMode
 
-        // 2. iOS 26+：SpeechAnalyzer 长音频端侧转写
-        if #available(iOS 26.0, *) {
+        // 2. iOS 26+：SpeechAnalyzer 长音频端侧转写（仅「本机转写」）
+        if mode == .local, #available(iOS 26.0, *) {
             do {
                 let raw = try await analyzerSentences(url: normalizedURL, locale: locale)
                 let sentences = grouping(raw)
@@ -133,9 +136,9 @@ enum LocalTranscriber {
             }
         }
 
-        // 3. 兜底：SFSpeechRecognizer 分窗
+        // 3. 兜底/系统转写：SFSpeechRecognizer 分窗
         do {
-            let result = try await windowed(url: normalizedURL, locale: locale)
+            let result = try await windowed(url: normalizedURL, locale: locale, forceSystem: mode == .system)
             let sentences = grouping(result.sentences)
             guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
             return Outcome(sentences: sentences, engine: result.engine)
@@ -247,12 +250,12 @@ enum LocalTranscriber {
         let engine: String
     }
 
-    private static func windowed(url: URL, locale: Locale) async throws -> WindowedOutcome {
+    private static func windowed(url: URL, locale: Locale, forceSystem: Bool = false) async throws -> WindowedOutcome {
         guard let engineRecognizer = Self.recognizer(locale), engineRecognizer.isAvailable else {
             throw TranscribeError.unavailable
         }
-        // `-serverASR`：强制走系统服务，仅调试。
-        let forcedServer = ProcessInfo.processInfo.arguments.contains("-serverASR")
+        // 设置里选了「系统转写」，或调试开关 `-serverASR`：强制走系统服务，不用端侧模型。
+        let forcedServer = forceSystem || ProcessInfo.processInfo.arguments.contains("-serverASR")
         let onDevice = !forcedServer && engineRecognizer.supportsOnDeviceRecognition
         let engine = onDevice ? "on-device" : "server"
 

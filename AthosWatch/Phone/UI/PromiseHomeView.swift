@@ -1,23 +1,44 @@
 import AVFoundation
 import SwiftUI
 
-/// 首页：我答应了什么——按天看的时间线（v2.2.5，按参考稿重做）。
+/// 首页：我答应了什么——按天的「时光」时间线（v2.2.6，按参考稿重做）。
 ///
-/// 以前是一张按紧急度排的清单；现在是一天一页：
-/// 顶部大号日期 + 一周小日历 + 当天每小时的录音活动柱，
-/// 下面依次是当天的录音和当天记下的承诺卡片。默认停在今天。
+/// 顶部「时光」+ 大号日期 + 星期 / 年月 + 一周数字条 + 24 小时录音活动柱；
+/// 下面是「当日事件」：左侧时间列（开始时刻、结束时刻、分类标签），
+/// 右侧带图标的承诺卡片。点卡片展开原话时间线与确认 / 完成操作。
 ///
-/// 跨天还没结束的承诺收在「还没结束」里，点一下跳回它被说下的那天，
-/// 这样默认只看今天也不会把前几天待确认 / 进行中的事藏起来。
+/// 默认只显示选中那一天，所以跨天还没结束的承诺收在今天的页面底部
+/// 「还没结束」里，点一条跳回它被说下的那天并展开。
 struct PromiseHomeView: View {
 
     @EnvironmentObject private var store: PromiseStore
     @ObservedObject private var link = PhoneLink.shared
     @ObservedObject private var library = AudioLibrary.shared
+    @ObservedObject private var settings = AppSettings.shared
 
     @State private var selected: Date = Calendar.current.startOfDay(for: Date())
-    @State private var detail: AudioLibrary.Item?
+    @State private var filter: EventFilter = .all
+    @State private var showSettings = false
     @State private var hint: String?
+
+    private enum EventFilter: String, CaseIterable {
+        case all = "全部"
+        case pending = "待确认"
+        case active = "进行中"
+        case closed = "已结束"
+
+        func matches(_ commitment: Commitment) -> Bool {
+            switch self {
+            case .all: return true
+            case .pending: return commitment.status == .needsConfirmation
+            case .active: return commitment.status == .active
+            case .closed:
+                return commitment.status == .done
+                    || commitment.status == .dropped
+                    || commitment.status == .superseded
+            }
+        }
+    }
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -29,61 +50,118 @@ struct PromiseHomeView: View {
 
     var body: some View {
         ScrollViewReader { proxy in
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                // 连接状态只是一行小字；演示模式不接蓝牙，不显示。
-                if !store.isDemoMode {
-                    LinkPill(link: link)
-                        .padding(.top, 2)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    topBar
+                    header
+                    weekStrip
+                    activityChart
+                    eventsSection
+                    if isToday {
+                        leftoverSection
+                    }
+                    versionFooter
                 }
-                header
-                weekStrip
-                activityChart
-                recordingsSection
-                eventsSection
-                if isToday {
-                    leftoverSection
+                .padding(.horizontal, 18)
+                .padding(.top, 6)
+                .padding(.bottom, 96)
+            }
+            .scrollIndicators(.hidden)
+            .background {
+                LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            }
+            .onAppear {
+                if !store.isDemoMode { library.reload() }
+                #if DEBUG
+                // 验收用：模拟器没有点击接口，加 -selectPreviousDay 直接看前一天。
+                if ProcessInfo.processInfo.arguments.contains("-selectPreviousDay"),
+                   let yesterday = calendar.date(byAdding: .day, value: -1, to: selected) {
+                    selected = calendar.startOfDay(for: yesterday)
                 }
-                versionFooter
+                // 验收用：开场滚到当日事件。
+                if ProcessInfo.processInfo.arguments.contains("-scrollToEvents") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        withAnimation(nil) { proxy.scrollTo("events", anchor: .top) }
+                    }
+                }
+                // 验收用：开场直接弹出设置页，用来截设置界面。
+                if ProcessInfo.processInfo.arguments.contains("-openSettings") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        showSettings = true
+                    }
+                }
+                #endif
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 8)
-            .padding(.bottom, 96)
-        }
-        .scrollIndicators(.hidden)
-        .background {
-            LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-        }
-        .onAppear {
-            if !store.isDemoMode { library.reload() }
-            #if DEBUG
-            // 验收用：模拟器没有点击接口，加 -selectPreviousDay 直接看前一天。
-            if ProcessInfo.processInfo.arguments.contains("-selectPreviousDay"),
-               let yesterday = calendar.date(byAdding: .day, value: -1, to: selected) {
-                selected = calendar.startOfDay(for: yesterday)
+            .sheet(isPresented: $showSettings) {
+                SettingsView()
             }
-            // 验收用：模拟器没有滚动接口，加 -scrollToEvents 直接滚到承诺卡片再截图。
-            if ProcessInfo.processInfo.arguments.contains("-scrollToEvents") {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 700_000_000)
-                    withAnimation(nil) { proxy.scrollTo("events", anchor: .top) }
+            .alert("演示数据没有音频文件", isPresented: Binding(
+                get: { hint != nil },
+                set: { if !$0 { hint = nil } }
+            )) {
+                Button("知道了", role: .cancel) { hint = nil }
+            } message: {
+                Text(hint ?? "")
+            }
+        }
+    }
+
+    // MARK: - 顶栏
+
+    private var topBar: some View {
+        HStack(alignment: .center) {
+            Text("时光")
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(Theme.ink)
+
+            Spacer()
+
+            HStack(spacing: 0) {
+                Button {
+                    showSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 34, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("设置")
+
+                Rectangle()
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1, height: 14)
+
+                Menu {
+                    Button {
+                        select(calendar.startOfDay(for: Date()))
+                    } label: {
+                        Label("回到今天", systemImage: "calendar")
+                    }
+                    Button {
+                        syncNow()
+                    } label: {
+                        Label("检查同步", systemImage: "arrow.clockwise")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 34, height: 32)
+                        .contentShape(Rectangle())
                 }
             }
-            #endif
+            .foregroundStyle(Theme.ink.opacity(0.82))
+            .background(Theme.card.opacity(0.82), in: Capsule())
         }
-        }
-        .sheet(item: $detail) { item in
-            AudioDetailSheet(item: item, library: library)
-                .presentationDetents([.medium, .large])
-        }
-        .alert("演示数据没有音频文件", isPresented: Binding(
-            get: { hint != nil },
-            set: { if !$0 { hint = nil } }
-        )) {
-            Button("知道了", role: .cancel) { hint = nil }
-        } message: {
-            Text(hint ?? "")
+    }
+
+    private func syncNow() {
+        library.reload()
+        if !store.isDemoMode {
+            PhoneLink.shared.activate()
         }
     }
 
@@ -97,16 +175,16 @@ struct PromiseHomeView: View {
     }
 
     private var header: some View {
-        HStack(alignment: .center, spacing: 14) {
+        HStack(alignment: .center, spacing: 12) {
             Text(String(calendar.component(.day, from: selected)))
-                .font(.system(size: 68, weight: .medium, design: .serif))
+                .font(.system(size: 68, weight: .regular, design: .serif))
                 .foregroundStyle(Theme.ink)
                 .monospacedDigit()
                 .fixedSize()
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(weekdayText(selected))
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                 Text(monthText(selected))
                     .font(.system(size: 13, weight: .medium))
@@ -120,11 +198,11 @@ struct PromiseHomeView: View {
             Spacer(minLength: 4)
 
             if isToday {
-                Text("今天")
+                Label("今天", systemImage: "calendar")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Theme.accent)
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 5)
                     .background(Theme.accent.opacity(0.12), in: Capsule())
             } else {
                 Button {
@@ -144,8 +222,8 @@ struct PromiseHomeView: View {
     }
 
     private var daySummary: String {
-        let recordings = recordings(on: selected).count
-        let promises = Timeline.commitments(on: selected, from: store.ledger.commitments, calendar: calendar).count
+        let recordings = visibleRecordingCount(on: selected)
+        let promises = allDayCommitments.count
         var parts: [String] = []
         if recordings > 0 { parts.append("\(recordings) 段录音") }
         if promises > 0 { parts.append("\(promises) 条承诺") }
@@ -163,11 +241,11 @@ struct PromiseHomeView: View {
         return "\(parts.year ?? 0)年\(parts.month ?? 0)月"
     }
 
-    // MARK: - 一周小日历
+    // MARK: - 一周数字条
 
     private var weekStrip: some View {
         let days = Timeline.weekDays(containing: selected, calendar: calendar)
-        return HStack(spacing: 2) {
+        return HStack(spacing: 0) {
             weekArrow(systemName: "chevron.left", offset: -7, label: "上一周")
             ForEach(days, id: \.self) { day in
                 dayChip(day)
@@ -182,9 +260,9 @@ struct PromiseHomeView: View {
             select(calendar.startOfDay(for: moved))
         } label: {
             Image(systemName: systemName)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 22, height: 44)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .frame(width: 20, height: 40)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -199,12 +277,9 @@ struct PromiseHomeView: View {
             select(calendar.startOfDay(for: day))
         } label: {
             VStack(spacing: 3) {
-                Text(weekdayInitial(day))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(isSelected ? Theme.accent : .secondary)
                 Text(String(calendar.component(.day, from: day)))
-                    .font(.system(size: 15, weight: isSelected ? .semibold : .regular, design: .rounded))
-                    .foregroundStyle(isSelected ? Color.white : (isFuture ? Color.secondary : Theme.ink))
+                    .font(.system(size: 15, weight: isSelected ? .bold : .medium, design: .rounded))
+                    .foregroundStyle(isSelected ? Color.white : (isFuture ? Color.secondary.opacity(0.7) : Theme.ink.opacity(0.82)))
                     .monospacedDigit()
                     .frame(width: 32, height: 32)
                     .background {
@@ -223,12 +298,6 @@ struct PromiseHomeView: View {
         .accessibilityLabel("\(shortDayText(day))\(hasContent ? "，有记录" : "")\(isSelected ? "，已选中" : "")")
     }
 
-    private func weekdayInitial(_ day: Date) -> String {
-        let names = ["日", "一", "二", "三", "四", "五", "六"]
-        let weekday = calendar.component(.weekday, from: day)
-        return names[((weekday - 1) % 7 + 7) % 7]
-    }
-
     private func shortDayText(_ day: Date) -> String {
         let parts = calendar.dateComponents([.month, .day], from: day)
         return "\(parts.month ?? 0)月\(parts.day ?? 0)日"
@@ -241,30 +310,58 @@ struct PromiseHomeView: View {
     }
 
     private func dayHasContent(_ day: Date) -> Bool {
-        if !recordings(on: day).isEmpty { return true }
-        return !Timeline.commitments(on: day, from: store.ledger.commitments, calendar: calendar).isEmpty
+        if visibleRecordingCount(on: day) > 0 { return true }
+        return !Timeline.commitments(on: day, from: store.ledger.commitments, calendar: calendar)
+            .filter { inMemoryRange($0.createdAt) }
+            .isEmpty
+    }
+
+    // MARK: - 记忆范围
+
+    private func inMemoryRange(_ date: Date) -> Bool {
+        Timeline.withinMemoryRange(
+            date,
+            startHour: settings.memoryRange.startHour,
+            endHour: settings.memoryRange.endHour,
+            calendar: calendar
+        )
+    }
+
+    private func visibleRecordingCount(on day: Date) -> Int {
+        if store.isDemoMode {
+            return store.demoRecordings.filter {
+                calendar.isDate($0.startedAt, inSameDayAs: day) && inMemoryRange($0.startedAt)
+            }.count
+        }
+        return library.items.filter {
+            calendar.isDate($0.startedAt, inSameDayAs: day) && inMemoryRange($0.startedAt)
+        }.count
     }
 
     // MARK: - 每小时录音活动
 
     private var activitySpans: [Timeline.Span] {
         if store.isDemoMode {
-            return store.demoRecordings.map { Timeline.Span(start: $0.startedAt, seconds: $0.duration) }
+            return store.demoRecordings
+                .filter { inMemoryRange($0.startedAt) }
+                .map { Timeline.Span(start: $0.startedAt, seconds: $0.duration) }
         }
-        return library.items.map { Timeline.Span(start: $0.startedAt, seconds: $0.duration) }
+        return library.items
+            .filter { inMemoryRange($0.startedAt) }
+            .map { Timeline.Span(start: $0.startedAt, seconds: $0.duration) }
     }
 
     private var activityChart: some View {
         let buckets = Timeline.hourlySeconds(spans: activitySpans, on: selected, calendar: calendar)
         let total = buckets.reduce(0, +)
         let peak = buckets.max() ?? 0
-        let count = recordings(on: selected).count
+        let count = visibleRecordingCount(on: selected)
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
-                Text("录音活动")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.ink.opacity(0.72))
+                Text(settings.memoryRange == .allDay ? "录音活动" : "录音活动 · \(settings.memoryRange.label)")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.ink.opacity(0.6))
                 Spacer()
                 Text(total > 0 ? "\(count) 段 · 共 \(durationText(total))" : "这一天没有录音")
                     .font(.system(size: 11))
@@ -276,22 +373,24 @@ struct PromiseHomeView: View {
                     activityBar(seconds: buckets[hour], peak: peak)
                 }
             }
-            .frame(height: 46, alignment: .bottom)
+            .frame(height: 42, alignment: .bottom)
 
             hourTicks
         }
+        .padding(.top, 2)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(shortDay)录音活动：\(total > 0 ? "\(count) 段，共 \(durationText(total))" : "没有录音")")
     }
 
     private func activityBar(seconds: Double, peak: Double) -> some View {
         let stub: CGFloat = 3
-        let maxHeight: CGFloat = 46
+        let maxHeight: CGFloat = 42
+        let isPeak = peak > 0 && seconds >= peak - 0.001
         let height: CGFloat = seconds > 0 && peak > 0
             ? stub + CGFloat(seconds / peak) * (maxHeight - stub)
             : stub
         return Capsule()
-            .fill(seconds > 0 ? Theme.bar : Theme.bar.opacity(0.22))
+            .fill(seconds > 0 ? (isPeak ? Theme.bar : Theme.bar.opacity(0.5)) : Theme.bar.opacity(0.18))
             .frame(width: 5, height: height)
             .frame(maxWidth: .infinity, alignment: .center)
     }
@@ -307,137 +406,6 @@ struct PromiseHomeView: View {
         }
     }
 
-    // MARK: - 一天的录音
-
-    private struct RecordingRow: Identifiable {
-        let id: String
-        let startedAt: Date
-        let duration: Double
-        let title: String
-        let status: String
-        /// 真机上的录音条目；演示数据没有音频文件，为 nil
-        let item: AudioLibrary.Item?
-    }
-
-    private func recordings(on day: Date) -> [RecordingRow] {
-        if store.isDemoMode {
-            return store.demoRecordings
-                .filter { calendar.isDate($0.startedAt, inSameDayAs: day) }
-                .sorted { $0.startedAt < $1.startedAt }
-                .map {
-                    RecordingRow(
-                        id: $0.id,
-                        startedAt: $0.startedAt,
-                        duration: $0.duration,
-                        title: $0.title,
-                        status: "已转写",
-                        item: nil
-                    )
-                }
-        }
-        return library.items(on: day).map { item in
-            let firstLine = item.text
-                .split(whereSeparator: { $0.isNewline })
-                .first
-                .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
-            let title: String
-            switch item.status {
-            case .transcribed: title = firstLine.isEmpty ? "已转写的录音" : firstLine
-            case .pending: title = "待转写的录音"
-            case .failed: title = "转写失败的录音"
-            }
-            return RecordingRow(
-                id: item.id,
-                startedAt: item.startedAt,
-                duration: item.duration,
-                title: title,
-                status: item.status.label,
-                item: item
-            )
-        }
-    }
-
-    private var recordingsSection: some View {
-        let rows = recordings(on: selected)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(isToday ? "今天的录音" : "\(shortDay)的录音")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                Spacer()
-                if !rows.isEmpty {
-                    Text("\(rows.count) 段")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if rows.isEmpty {
-                Text("这一天还没有收到手表录音。\n手表每录满 10 分钟会切一段传过来。")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-                    .lineSpacing(3)
-                    .padding(.top, 2)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
-                        recordingRow(row)
-                        if index < rows.count - 1 {
-                            Divider().opacity(0.45).padding(.leading, 46)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func recordingRow(_ row: RecordingRow) -> some View {
-        Button {
-            if let item = row.item {
-                detail = item
-            } else {
-                hint = "演示数据只有文字。真机上点开会播放这段录音，并显示转写全文。"
-            }
-        } label: {
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Theme.bar.opacity(0.14))
-                        .frame(width: 34, height: 34)
-                    Image(systemName: "waveform")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.bar)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(row.title)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                        .lineLimit(1)
-                    Text(recordingSubline(row))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.vertical, 9)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func recordingSubline(_ row: RecordingRow) -> String {
-        let range = Timeline.rangeLabel(
-            from: row.startedAt,
-            to: row.startedAt.addingTimeInterval(max(row.duration, 0)),
-            calendar: calendar
-        )
-        return "\(range) · \(durationText(row.duration)) · \(row.status)"
-    }
-
     private func durationText(_ seconds: Double) -> String {
         guard seconds > 0 else { return "时长未知" }
         if seconds < 60 { return "不到 1 分钟" }
@@ -448,43 +416,108 @@ struct PromiseHomeView: View {
         return rest == 0 ? "\(hours) 小时" : "\(hours) 小时 \(rest) 分钟"
     }
 
-    // MARK: - 当天记下的承诺
+    // MARK: - 当日事件
+
+    private var allDayCommitments: [Commitment] {
+        Timeline.commitments(on: selected, from: store.ledger.commitments, calendar: calendar)
+            .filter { inMemoryRange($0.createdAt) }
+    }
 
     private var eventsSection: some View {
-        let items = Timeline.commitments(on: selected, from: store.ledger.commitments, calendar: calendar)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(isToday ? "今天的承诺" : "\(shortDay)的承诺")
-                    .font(.system(size: 17, weight: .semibold))
+        let items = allDayCommitments.filter { filter.matches($0) }
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(Theme.accent)
+                    .frame(width: 3, height: 15)
+                Text("当日事件")
+                    .font(.system(size: 18, weight: .bold))
                     .foregroundStyle(Theme.ink)
-                Spacer()
-                if !items.isEmpty {
-                    Text("\(items.count) 条 · 按说话时间")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+
+                Menu {
+                    ForEach(EventFilter.allCases, id: \.self) { option in
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { filter = option }
+                        } label: {
+                            if filter == option {
+                                Label(option.rawValue, systemImage: "checkmark")
+                            } else {
+                                Text(option.rawValue)
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(filter.rawValue)
+                            .font(.system(size: 11, weight: .medium))
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    .foregroundStyle(Theme.ink.opacity(0.72))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.card.opacity(0.85), in: Capsule())
                 }
+
+                Button {
+                    syncNow()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text("检查同步")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(Theme.ink.opacity(0.72))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Theme.card.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
             }
 
             if items.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("这一天没有记到承诺")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(Theme.ink)
-                    Text("录音传过来、转写成文字并识别出承诺后，会按说话时间排在这里。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(16)
-                .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                emptyEventsCard
             } else {
-                ForEach(items) { commitment in
-                    PromiseCard(commitment: commitment)
+                VStack(spacing: 10) {
+                    ForEach(items) { commitment in
+                        PromiseEventRow(commitment: commitment)
+                    }
                 }
             }
         }
         .id("events")
+    }
+
+    private var emptyEventsCard: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(emptyEventsTitle)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+            Text(emptyEventsDetail)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
+    }
+
+    private var emptyEventsTitle: String {
+        if filter != .all, !allDayCommitments.isEmpty {
+            return "没有「\(filter.rawValue)」的事件"
+        }
+        return "这一天没有记到承诺"
+    }
+
+    private var emptyEventsDetail: String {
+        if settings.memoryRange != .allDay, allDayCommitments.isEmpty {
+            return "当前记忆范围是 \(settings.memoryRange.label)，只显示这段时间里记下的事；可在设置里改。"
+        }
+        return "录音传过来、转写成文字并识别出承诺后，会按说话时间排在这里。"
     }
 
     // MARK: - 还没结束（其他日子记下的）
@@ -495,9 +528,12 @@ struct PromiseHomeView: View {
         return Group {
             if !others.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .firstTextBaseline) {
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                            .fill(Theme.ink.opacity(0.25))
+                            .frame(width: 3, height: 13)
                         Text("还没结束")
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(Theme.ink)
                         Spacer()
                         Text("其他日子记下的 · 点一条回到那天")
@@ -509,6 +545,7 @@ struct PromiseHomeView: View {
                         ForEach(Array(others.enumerated()), id: \.element.id) { index, commitment in
                             Button {
                                 store.expandedIDs.insert(commitment.id)
+                                filter = .all
                                 select(calendar.startOfDay(for: commitment.createdAt))
                             } label: {
                                 leftoverRow(commitment)
@@ -519,7 +556,8 @@ struct PromiseHomeView: View {
                             }
                         }
                     }
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
                 }
             }
         }
@@ -542,7 +580,7 @@ struct PromiseHomeView: View {
             }
             Spacer(minLength: 4)
             Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.tertiary)
         }
         .padding(.horizontal, 14)
@@ -578,11 +616,12 @@ struct PromiseHomeView: View {
     }
 }
 
-// MARK: - 承诺卡片
+// MARK: - 单条事件：左时间列 + 右卡片
 
-/// 时间线里的一张承诺卡片：像参考稿的事件卡，顶部是说话时间小字，
-/// 中间是标题、原话摘录和截止信息，点一下展开原话时间线。
-struct PromiseCard: View {
+/// 时间线的一行：左边是开始时刻、结束时刻（不同分钟才有）与分类标签（工作/学习/生活），
+/// 右边是带图标的承诺卡片。点卡片展开原话时间线、截止信息与确认/完成操作。
+struct PromiseEventRow: View {
+
     let commitment: Commitment
 
     @EnvironmentObject private var store: PromiseStore
@@ -601,92 +640,158 @@ struct PromiseCard: View {
         commitment.status == .done || commitment.status == .dropped || commitment.status == .superseded
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            timeRow
-            VStack(alignment: .leading, spacing: 6) {
-                titleText
-                if let excerpt {
-                    Text(excerpt)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(isExpanded ? nil : 2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                metaRow
-            }
-            if isExpanded {
-                utteranceTimeline
-            }
-            actionRow
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .onTapGesture {
-            withAnimation(.snappy(duration: 0.22)) {
-                store.toggleExpanded(commitment.id)
-            }
-        }
-        .alert("这段原话没有音频文件", isPresented: $showAudioHint) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text("演示数据只有文本。真机上这段会播放手表当时录下的那句话，并高亮它前后的上下文。")
-        }
-    }
-
-    private var timeRange: String {
+    private var span: (start: Date, end: Date) {
         if let first = utterances.first {
             let last = utterances.last ?? first
-            return Timeline.rangeLabel(
-                from: first.recordedAt,
-                to: last.recordedAt.addingTimeInterval(max(last.duration, 0)),
-                calendar: calendar
-            )
+            return (first.recordedAt, last.recordedAt.addingTimeInterval(max(last.duration, 0)))
         }
-        return Timeline.rangeLabel(from: commitment.createdAt, to: commitment.createdAt, calendar: calendar)
+        return (commitment.createdAt, commitment.createdAt)
     }
 
-    private var timeRow: some View {
-        HStack(spacing: 6) {
-            Text(timeRange)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
+    private var category: EventCategory {
+        EventCategory.classify(commitment.action + " " + utterances.map(\.text).joined(separator: " "))
+    }
+
+    private var tint: Color { Theme.categoryColor(category) }
+
+    private func clock(_ date: Date) -> String {
+        let parts = calendar.dateComponents([.hour, .minute], from: date)
+        return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    private var startClock: String { clock(span.start) }
+    private var endClock: String { clock(span.end) }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            leftColumn
+            card
+        }
+    }
+
+    private var leftColumn: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(startClock)
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .foregroundStyle(Theme.ink)
                 .monospacedDigit()
+            if endClock != startClock {
+                Text("- \(endClock)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Text(category.label)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .padding(.top, 1)
+        }
+        .frame(width: 46, alignment: .leading)
+        .padding(.top, 11)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(startClock)，\(category.label)")
+    }
 
-            Spacer(minLength: 4)
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.snappy(duration: 0.22)) {
+                    store.toggleExpanded(commitment.id)
+                }
+            } label: {
+                summary
+            }
+            .buttonStyle(.plain)
 
-            if commitment.status == .done {
-                Badge(text: "已完成", color: .green)
-            } else if commitment.status == .dropped {
-                Badge(text: "已放弃", color: Theme.done)
-            } else if commitment.status == .superseded {
-                Badge(text: "已被取代", color: Theme.done)
-            }
-            if commitment.wasRescheduled {
-                Badge(text: "改期 \(commitment.rescheduleCount)", color: Theme.rescheduled)
-            }
-            if !commitment.promisor.isMe {
-                Badge(text: "对方提的", color: Theme.done)
-            }
-            if let state = store.reminderState[commitment.id] {
-                Badge(text: state, color: state.contains("已写入") ? .green : .red)
+            if isExpanded {
+                Divider().opacity(0.5)
+                metaRow
+                if !utterances.isEmpty {
+                    utteranceTimeline
+                }
+                actionRow
             }
         }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
     }
 
-    private var titleText: some View {
-        Text(store.title(for: commitment))
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(isClosed ? AnyShapeStyle(Color.secondary) : AnyShapeStyle(Theme.ink))
-            .strikethrough(commitment.status == .done)
-            .lineLimit(isExpanded ? nil : 2)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private var summary: some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(tint.opacity(0.14))
+                    .frame(width: 30, height: 30)
+                Image(systemName: category.symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(tint)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(store.title(for: commitment))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(isClosed ? Color.secondary : Theme.ink)
+                    .strikethrough(commitment.status == .done)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(isExpanded ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let excerpt {
+                    Text(excerpt)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(isExpanded ? 4 : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if !badges.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(badges.indices, id: \.self) { index in
+                            Badge(text: badges[index].text, color: badges[index].color)
+                        }
+                    }
+                    .padding(.top, 1)
+                }
+            }
+
+            Spacer(minLength: 2)
+
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .padding(.top, 5)
+        }
+        .contentShape(Rectangle())
     }
 
-    /// 卡片正文摘录：挑第一句和标题不同的原话。标题本身就是原话（短句、对方提的）时不重复。
+    private var badges: [(text: String, color: Color)] {
+        var list: [(String, Color)] = []
+        switch commitment.status {
+        case .needsConfirmation: list.append(("待确认", Theme.pending))
+        case .done: list.append(("已完成", .green))
+        case .dropped: list.append(("已放弃", Theme.done))
+        case .superseded: list.append(("已被取代", Theme.done))
+        case .active: break
+        }
+        if commitment.wasRescheduled {
+            list.append(("改期 \(commitment.rescheduleCount)", Theme.rescheduled))
+        }
+        if !commitment.promisor.isMe {
+            list.append(("对方提的", Theme.done))
+        }
+        if let state = store.reminderState[commitment.id] {
+            list.append((state, state.contains("已写入") ? .green : .red))
+        }
+        return list
+    }
+
     private var excerpt: String? {
         let title = store.title(for: commitment)
         return utterances.first { $0.text != title && !$0.text.isEmpty }?.text
@@ -709,8 +814,7 @@ struct PromiseCard: View {
             }
 
             if let promisee = commitment.promisee {
-                Text("·")
-                    .foregroundStyle(.tertiary)
+                Text("·").foregroundStyle(.tertiary)
                 Text("给 \(promisee)")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)

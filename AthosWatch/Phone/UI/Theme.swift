@@ -33,6 +33,16 @@ enum Theme {
             ? UIColor(red: 0.48, green: 0.60, blue: 1.00, alpha: 1)
             : UIColor(red: 0.36, green: 0.50, blue: 0.93, alpha: 1)
     })
+
+    /// 事件分类标签（工作 / 学习 / 生活 / 其他）的强调色
+    static func categoryColor(_ category: EventCategory) -> Color {
+        switch category {
+        case .work: return Color(red: 0.22, green: 0.46, blue: 0.92)
+        case .study: return Color(red: 0.55, green: 0.37, blue: 0.88)
+        case .life: return Color(red: 0.16, green: 0.62, blue: 0.47)
+        case .other: return Color(red: 0.42, green: 0.45, blue: 0.50)
+        }
+    }
 }
 
 /// 截止时间怎么念。人话优先，绝对时间兜底。

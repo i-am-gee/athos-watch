@@ -286,6 +286,14 @@ final class PhoneLink: NSObject, ObservableObject {
             }
         }
 
+        // 设置里关掉「自动转写新录音」后，新到的段只落盘、不留进转写队列；
+        // 手动「重新转写」（force = true）与之后重新打开开关时的补转都不受这条限制。
+        guard AppSettings.shared.autoTranscribe || force else {
+            LinkLog.write("手机：自动转写已关闭，\(descriptor.id) 留作待转写")
+            appendLog("收到 \(descriptor.id)（待转写）")
+            return
+        }
+
         // 串行排队：SFSpeechRecognizer 并发跑多段会互相抢资源，
         // 而且顺序错了还会让「先答应后改期」的判断颠倒。
         let previous = pipeline
@@ -412,6 +420,17 @@ final class PhoneLink: NSObject, ObservableObject {
             at: url,
             force: true
         )
+    }
+
+    /// 「自动转写新录音」重新打开后，把之前留在「待转写」的段补转一遍。
+    func transcribePending() {
+        let pending = AudioLibrary.shared.items.filter { $0.status == .pending }
+        guard !pending.isEmpty else { return }
+        LinkLog.write("手机：补转待转写 \(pending.count) 段")
+        appendLog("补转待转写 \(pending.count) 段")
+        for item in pending {
+            retranscribe(item.id)
+        }
     }
 
     /// 把 Inbox 里已经收下的段重新转写一遍。

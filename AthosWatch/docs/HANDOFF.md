@@ -2,7 +2,7 @@
 
 > 写给接手继续开发的 agent / 开发者。目标：读完这一份就能改代码，不重复踩已经踩过的坑。
 >
-> 当前基线：**v2.2.5**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.2.5`；见 §9.5 版本号规矩）。
+> 当前基线：**v2.2.6**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.2.6`；见 §9.5 版本号规矩）。
 > 本文只写**已经用命令或设备验证过**的事实；凡是推不出来的一律标注「未验证」。
 > `README.md` 里那份「当前状态」表停在 v1.x，**多行已作废**，见文末「文档地图」。
 
@@ -70,7 +70,7 @@
 
 ```
 Sources/          watchOS App（含判断中枢）
-  App/RootView.swift                主屏：大圆球 + 状态 + 已录时长 + 两个入口
+  App/RootView.swift                主屏：纯黑底 + AthosMark（待机 Tap to start recording / 录音中发光 + Recording...）
   App/AthosWatchApp.swift           入口
   Audio/SonicGate.swift             纯状态机的静音门控（可编译到 macOS 跑测试）
   Audio/AudioCaptureEngine.swift    采集、预录、写盘、切片的编排
@@ -94,10 +94,12 @@ Phone/            iPhone App
   Data/AudioLibrary.swift           录音库 + 转写结果 + 播放
   Data/PromiseStore.swift           承诺镜像与指令回传
   UI/AudioLibraryView.swift         录音页（同步状态 / 月历 / 回放 / 写成提醒）
-  UI/PromiseHomeView.swift          首页：按天时间线（大日期 + 周条 + 活动柱 + 录音 + 承诺卡片，见 §5.10）
+  UI/PromiseHomeView.swift          首页：「时光」时间线（见 §5.11）
+  UI/Theme.swift                    颜色（ink / sky / bar 动态色、分类色）与 DueText
+  UI/SettingsView.swift             设置页 + 长期记忆页（v2.2.6）
+  Data/AppSettings.swift            设置存储（转写方式 / 自动转写 / 记忆范围 / 确认后写提醒）
   UI/ReviewView.swift               周复盘
   UI/LinkStatusCard.swift           连接状态四态
-  UI/Theme.swift                    颜色（含时间线的 ink / sky / bar 动态色）与 DueText
 
 Shared/           两端共用（也编译进 macOS 命令行测试）
   Domain/PromiseParser.swift        中文句子 → 承诺（动词表、时间、对象）
@@ -106,14 +108,16 @@ Shared/           两端共用（也编译进 macOS 命令行测试）
   Domain/CommitmentLedger.swift     账本：按子句逐条判定
   Domain/ParagraphGrouper.swift     句子 → 段落（停顿、句数、字数三约束）
   Domain/WeeklyReview.swift         周复盘指标
-  Domain/Timeline.swift            时间线纯计算：周条、24 小时活动桶、当天承诺、时间范围文案
+  Domain/Timeline.swift            时间线纯计算：周条、24 小时活动桶、当天承诺、时间范围文案、记忆范围
+  Domain/EventCategory.swift       当日事件分类（工作 / 学习 / 生活 / 其他），关键词规则
+  UI/AthosMark.swift               线形 Athos 标记（手表主屏、设置品牌卡共用）
   Domain/AppVersion.swift          双端版本号唯一来源
   Domain/Utterance.swift            一句话 + 它来自哪个文件哪个偏移
   Transport/LinkProtocol.swift      Dictionary/File 载荷的编解码（毫秒时间戳）
   Transport/LinkLog.swift           两端共用的链路日志
 
 Tests/main.swift                    门控 + 切片边界 + 时长格式，编译成 macOS 命令行
-Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + 版本号，65 项断言
+Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + 分类 / 记忆范围 + 版本号，76 项断言
 ```
 
 ---
@@ -272,6 +276,51 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
   `-selectPreviousDay` 直接看前一天。模拟器截过：今天（4 段录音 / 3 条承诺）、前一天（3 段 / 3 条）、
   空态（无手表配对）、深色模式（卡片与文字可读）。真机未重新装包（锁屏）。
 
+### 5.11 「时光」时间线 + 设置页 + 手表黑色 logo 界面（v2.2.6，参考稿 4 张图）
+
+- **首页形态（`PromiseHomeView.swift`）**：顶部「时光」字标 + 右侧胶囊（齿轮 → 设置 sheet；⋯ 菜单 → 回到今天 /
+  检查同步）→ 大号衬线日期 + 星期 / 年月 / 当天计数 + 「今天」胶囊 → 一周数字条（周一开头，可左右切周）→
+  24 小时录音活动柱（峰值深、其余浅、空小时 3pt 底座）→ 「当日事件」（左侧蓝色竖条标题 + 「全部 ▾」状态筛选菜单 +
+  「检查同步」按钮，点了 `library.reload()` 并激活 `PhoneLink`）。
+- **事件行 = 左时间列 + 右卡片**：左列开始时刻（如 `09:00`）、结束时刻（不同分钟才有，如 `- 16:40`）、分类标签
+  （工作蓝 / 学习紫 / 生活绿）；右卡片 = 图标方块 + 标题 + 原话摘录（第一句与标题不同的）+ 状态徽标
+  （待确认 / 已完成 / 已放弃 / 已被取代 / 改期 N / 对方提的 / 提醒同步结果）+ chevron。点卡片才展开：
+  Divider + 截止 / 给谁 / 原话数 + 原话时间线 + 操作按钮（确认承诺 + 不是承诺 / 标记完成）。
+  分类由 `EventCategory.classify` 按关键词粗分（工作 → 学习 → 生活，命中词最多者胜，否则「其他」）。
+- **首页不再有「今天的录音」列表**（录音页仍有完整列表）：录音只在活动柱与计数里出现；
+  `当日事件` 只显示 `createdAt` 落在选中那天的承诺。
+- **「还没结束」**（仅今天页）：跨天的待确认 / 进行中承诺，点一条会把 `filter` 复位为「全部」、跳到它被说下的那天并展开。
+- **记忆范围**：`AppSettings.memoryRange`（默认「全天」；可选 08:00-18:00 / 09:00-21:00）通过
+  `Timeline.withinMemoryRange` 过滤首页的事件、活动柱与计数。默认全天是为了不把晚上的话藏起来；
+  范围设窄时首页空态会写明当前范围。设置里选好后立刻生效（`@ObservedObject`）。
+- **设置页（`SettingsView.swift`，从首页齿轮打开，图3 布局）**：左上圆形 ✕、居中「设置」；品牌卡 = AthosMark 图标 +
+  `Athos v2.2.6` 胶囊 + 「本机处理」盾牌；「转写」= 自定义分段（本机转写 / 系统转写，绑定
+  `AppSettings.transcriptionMode`）+ 本地模型「Apple Speech」（点开说明弹窗）+ 自动转写开关；
+  「时光与记忆」= 记忆范围菜单 + 长期记忆（`NavigationLink` → `LongTermMemoryView`，按记下月份倒序全部承诺）+
+  确认后写入提醒事项开关。
+- **每个设置都真实生效（不是装饰）**：
+  - `transcriptionMode == .local`：先走 `SpeechAnalyzer`（iOS 26）；`.system` 跳过它，直接走
+    `LocalTranscriber.windowed(forceSystem: true)`（`requiresOnDeviceRecognition = false`）。
+  - `autoTranscribe == false`：`PhoneLink.accept` 落盘 + 回执后不入转写队列（日志「自动转写已关闭…留作待转写」）；
+    手动「重新转写」(`force: true`) 不受影响；重新打开开关时 `PhoneLink.transcribePending()` 把「待转写」逐段补转。
+  - `writeReminders == false`：`PromiseStore.confirm` 只改账本状态 + 回传手表，不调 `ReminderWriter`。
+  - 记忆范围见上。默认值：本机转写、自动转写开、全天、确认后写提醒开。
+- **手表主屏（`Sources/App/RootView.swift` 重写）**：纯黑底（去掉旧深灰/青/绿渐变）+ `AthosMark`（紫蓝 `#8FA3FA`
+  圆头描边，112×58、线宽 9）。待机：「Tap to start recording」白字 15pt +「• Audio stays on your Watch」；
+  录音中（`controller.isRunning`）：标记加两层紫蓝发光阴影 +「Recording...」+「• HH:MM:SS」+「Swipe up for sync」。
+  轻点中央开始 / 停止；**上滑**（DragGesture 向上 ≥24pt）调用 `WatchLink.shared.syncPending()`。
+  「没听到人声」两种情况仍说出来：录音中引擎 ≥4s 没开门时把上滑提示换成红字「没听到人声 · 靠近一点说」；
+  停止后本次 ≥3s 且零片段时待机副标题换成红字「没听到人声 · 检查麦克风」。
+  顶栏左侧保留两个入口（`checkmark.seal` → 承诺页、`waveform` → 录音页）与 7pt 版本号；**不再自绘时钟**
+  （与 watchOS 状态栏时钟重叠，实测截图证实）；息屏/压腕（`-dimmed`）仍是纯黑 + 单个 6px 点（只在录音时），无文字。
+  `SonicOrbView.swift` 文件仍在仓库里但不再被引用。
+- **验收钩子（仅 DEBUG）**：手机 `-seedDemo`、`-scrollToEvents`、`-selectPreviousDay`、`-openSettings`；
+  手表 `-recordingUI`（强制界面显示为录音中 00:05，只改显示不动控制器）、`-dimmed`。
+  演示数据新增「我周六把体检预约一下」（生活 / 待确认）与「我明天把英语课笔记整理一下」（学习 / 进行中）
+  以及对应两条 demo 录音，让当日事件有三种分类标签。
+- 模拟器截图验证：手机首页（浅色 / 深色）、事件区下滚（5 条事件 + 还没结束 + 版本脚注）、设置页（浅色 / 深色）；
+  手表待机 / 录音中 / 息屏单点。真机重装与截图见 §6。
+
 ---
 
 ## 6. 当前验证状态
@@ -282,10 +331,12 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 |---|---|
 | 切片边界：静默不收片，满 600 秒才切 | `make gate` →「700 秒里只切一次」「切点在 600.02 秒」「静默产生 23 次收场事件」 |
 | 门控灵敏度 | 合成四组参数扫描 + `make gate` 全过 |
-| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 65 项全过） |
-| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 65 项（含 11 项时间线断言、3 项版本号一致性断言） |
-| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.2.5`（`make promises` PASS）；模拟器：手机时间线首页底部 `Athos v2.2.5`（`-seedDemo` 截图）；手表组件未重截（v2.2.4 时截过主屏 / 承诺页 / 录音页三处，同一常量驱动）；`make device` 手表目标 `BUILD SUCCEEDED` |
-| 首页时间线布局 | 手机模拟器（iPhone 17e，`-seedDemo`）截图：今天 / 前一天 / 空态 / 深色模式四种；承诺卡片展开与操作未点过（无点击接口） |
+| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 76 项全过） |
+| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 76 项（含 11 项时间线、11 项分类/记忆范围、3 项版本号一致性断言） |
+| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.2.6`（`make promises` PASS）；手机模拟器：首页底部与设置页底部 `Athos v2.2.6`、设置品牌卡 `v2.2.6`；手表模拟器主屏顶栏 `v2.2.6`；`make device` 手表目标 `BUILD SUCCEEDED` |
+| 「时光」时间线布局 | 手机模拟器（iPhone 17e，`-seedDemo`）截图：浅色 / 深色首页（5 条事件：工作×3 + 生活×1 + 学习×1）、下滚到「当日事件 + 还没结束 + 版本脚注」；卡片展开与操作未点过（无点击接口） |
+| 设置页布局 | 模拟器 `-seedDemo -openSettings` 截图：品牌卡、分段（本机/系统）、本地模型、自动转写、记忆范围、长期记忆、确认后写提醒；开关的真实联动只经过了编译与代码路径，未在模拟器里点过 |
+| 手表黑色 logo 界面 | 模拟器截图：待机（Tap to start recording / Audio stays on your Watch）、`-recordingUI`（发光标记 + Recording... + 00:05 + Swipe up for sync）、`-dimmed -recordingUI`（纯黑单点）；上滑同步与轻点启停未在模拟器点击 |
 | 真机 10 分钟转写质量 | 2026-12-15 iPhone 15 Pro Max 真机：旧路径 600s 片只出 1 句乱码（覆盖 374.9s）；新路径 `AudioNormalizer + SpeechAnalyzer` 31 条结果 → 16 段，覆盖 386.8s（该片 387s 后无人声，whisper 核对一致） |
 | 手机传输进度卡片布局 | 模拟器 `-showAudio -fakeTransfer` / `-fakeQueued` 截图（数据为手写，不代表真实传输） |
 | 两端编译 | `make device`、`make phone` 均 `BUILD SUCCEEDED` |
@@ -471,8 +522,8 @@ xcrun devicectl device copy from \
 
 ## 9.5 版本号（双端一致）
 
-- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`（当前 `2.2.5`），
-  展示用 `AppVersion.display`（`v2.2.5`）。两个 target 都编 `Shared`，所以手机端与手
+- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`（当前 `2.2.6`），
+  展示用 `AppVersion.display`（`v2.2.6`）。两个 target 都编 `Shared`，所以手机端与手
   表端界面上的版本号必然相同，不可能一边新一边旧。
 - **系统层面**（设置 → 通用 → 关于本机、`Info.plist` 的 `CFBundleShortVersionString`）
   由 `project.yml` 的 `settings.base.MARKETING_VERSION` 经 `$(MARKETING_VERSION)` 注入两端；
@@ -485,8 +536,8 @@ xcrun devicectl device copy from \
   4. `make gen`（或 `make phone` / `make device` / `redeploy.sh`）重新生成两端 `Info.plist`；
   5. 双端都重装，确认界面上是同一个 `vX.Y.Z`。
 - **展示位置**（都带可访问性标签「Athos 版本 X.Y.Z」）：
-  - 手机：首页（时间线）底部居中 `Athos v2.2.5`；录音页日历/当日列表下方居中。
-  - 手表：主屏前景底部（「承诺 / 录音」入口下方）`v2.2.5`；承诺页蓝牙状态行末尾；
+  - 手机：首页（时间线）底部居中 `Athos v2.2.6`；设置页底部与品牌卡；录音页日历/当日列表下方居中。
+  - 手表：主屏顶栏（两个入口右侧，7pt，`v2.2.6`）；承诺页蓝牙状态行末尾；
     录音页顶部统计行右侧。息屏态（`-dimmed`）不显示版本号——那一屏只留一个点。
 
 ---

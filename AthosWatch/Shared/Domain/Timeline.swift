@@ -59,6 +59,17 @@ enum Timeline {
             .sorted { $0.createdAt < $1.createdAt }
     }
 
+    /// 记忆范围：只保留落在 [startHour, endHour) 内的事；0 点到 24 点表示全天。
+    /// 允许跨夜（如 22:00-06:00：hour ≥ 22 或 hour < 6）。
+    static func withinMemoryRange(_ date: Date, startHour: Int, endHour: Int, calendar: Calendar) -> Bool {
+        if startHour <= 0, endHour >= 24 { return true }
+        let hour = calendar.component(.hour, from: date)
+        if startHour <= endHour {
+            return hour >= startHour && hour < endHour
+        }
+        return hour >= startHour || hour < endHour
+    }
+
     /// 卡片顶部的时间小字：「05:20-06:45」。起止在同一分钟（比如只有一句话）时只写一个时刻。
     static func rangeLabel(from start: Date, to end: Date, calendar: Calendar) -> String {
         let a = clock(start, calendar: calendar)

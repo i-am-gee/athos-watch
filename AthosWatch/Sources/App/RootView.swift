@@ -6,6 +6,21 @@ struct RootView: View {
     /// 盘上已有录音的总时长，口径与 `SegmentsView` 头部那行完全一致
     @StateObject private var library = SegmentStore()
 
+    /// 手腕放下、屏幕转入低亮度（Always-On）后 SwiftUI 自动置真。
+    /// 这是唯一能「App 在后台还画得出东西」的状态：App 仍是最前台，只是屏幕压暗。
+    @Environment(\.isLuminanceReduced) private var luminanceReduced
+
+    /// `isLuminanceReduced` 在模拟器里没法手动触发，用 `-dimmed` 强制一次做截图验收。
+    private var forcedDimmed: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("-dimmed")
+        #else
+        false
+        #endif
+    }
+
+    private var isDimmed: Bool { luminanceReduced || forcedDimmed }
+
     private var isRecording: Bool { controller.gateState == .recording }
 
     /// 三个字就能说完的状态，不需要更多
@@ -44,70 +59,78 @@ struct RootView: View {
                 // 全屏底色跟着状态走，抬腕一眼就知道在不在录
                 background
 
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
+                if isDimmed {
+                    // 息屏/压腕：只剩一个点。这一屏的意义是「别让人发现」，
+                    // 不写字、不放按钮装饰，只表达「它还在」。
+                    dimmedContent
+                } else {
+                    // 前台：完整界面。圆球由真实电平驱动，把声音高低画出来——
+                    // 用户看着的时候这是主反馈，不能退成只剩一个点。
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
 
-                    SonicOrbView(
-                        isRunning: controller.isRunning,
-                        isRecording: isRecording,
-                        levelDBFS: controller.levelDBFS,
-                        // 分母是切片长度，不是 120：切到 10 分钟一片后，
-                        // 照旧用 120 会让进度弧前两分钟就绕满一圈，看着像要停了。
-                        segmentProgress: min(1, controller.segmentSeconds / 600)
-                    )
-                    .frame(width: 154, height: 154)
-                    .contentShape(Circle())
-                    .onTapGesture { controller.toggle() }
-                    .accessibilityLabel(controller.isRunning ? "停止记录" : "开始监听")
-                    .accessibilityAddTraits(.isButton)
+                        SonicOrbView(
+                            isRunning: controller.isRunning,
+                            isRecording: isRecording,
+                            levelDBFS: controller.levelDBFS,
+                            // 分母是切片长度，不是 120：切到 10 分钟一片后，
+                            // 照旧用 120 会让进度弧前两分钟就绕满一圈，看着像要停了。
+                            segmentProgress: min(1, controller.segmentSeconds / 600)
+                        )
+                        .frame(width: 154, height: 154)
+                        .contentShape(Circle())
+                        .onTapGesture { controller.toggle() }
+                        .accessibilityLabel(controller.isRunning ? "停止记录" : "开始监听")
+                        .accessibilityAddTraits(.isButton)
 
-                    Text(statusText)
-                        .font(.system(size: 12, weight: .medium))
-                        .tracking(3)
-                        .foregroundStyle(controller.isRunning ? .white.opacity(0.85) : .white.opacity(0.4))
-                        .padding(.top, 2)
+                        Text(statusText)
+                            .font(.system(size: 12, weight: .medium))
+                            .tracking(3)
+                            .foregroundStyle(controller.isRunning ? .white.opacity(0.85) : .white.opacity(0.4))
+                            .padding(.top, 2)
 
-                    Text(ClockText.short(displaySeconds))
-                        .font(.system(size: 17, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(durationColor)
-                        .padding(.top, 1)
-                        .accessibilityLabel("已录 \(ClockText.short(displaySeconds))")
+                        Text(ClockText.short(displaySeconds))
+                            .font(.system(size: 17, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(durationColor)
+                            .padding(.top, 1)
+                            .accessibilityLabel("已录 \(ClockText.short(displaySeconds))")
 
-                    Spacer(minLength: 0)
+                        Spacer(minLength: 0)
 
-                    // 两个入口并排。左「承诺」是产品的主问题（我答应了什么），
-                    // 右「录音」是原始素材——日常只点左边，出问题才翻右边。
-                    HStack(spacing: 16) {
-                        NavigationLink {
-                            PromisesView()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark.seal")
-                                    .font(.system(size: 11))
-                                Text("承诺")
-                                    .font(.system(size: 11))
+                        // 两个入口并排。左「承诺」是产品的主问题（我答应了什么），
+                        // 右「录音」是原始素材——日常只点左边，出问题才翻右边。
+                        HStack(spacing: 16) {
+                            NavigationLink {
+                                PromisesView()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "checkmark.seal")
+                                        .font(.system(size: 11))
+                                    Text("承诺")
+                                        .font(.system(size: 11))
+                                }
                             }
-                        }
-                        .buttonStyle(.plain)
+                            .buttonStyle(.plain)
 
-                        NavigationLink {
-                            SegmentsView()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "waveform")
-                                    .font(.system(size: 11))
-                                Text("录音")
-                                    .font(.system(size: 11))
+                            NavigationLink {
+                                SegmentsView()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 11))
+                                    Text("录音")
+                                        .font(.system(size: 11))
+                                }
                             }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        .foregroundStyle(.white.opacity(0.4))
+                        .tint(.white.opacity(0.4))
+                        .padding(.bottom, 3)
                     }
-                    .foregroundStyle(.white.opacity(0.4))
-                    .tint(.white.opacity(0.4))
-                    .padding(.bottom, 3)
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
             }
         }
         .ignoresSafeArea()
@@ -131,6 +154,24 @@ struct RootView: View {
         }
     }
 
+    // MARK: - 息屏/压腕：只剩一个点
+
+    private var dimmedContent: some View {
+        ZStack {
+            if controller.isRunning {
+                RunningDot(color: runningColor, size: 6, animated: false)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 点色即状态：绿=正在录，青=在听还没开门。和圆球那套颜色一致，换形状不换语义。
+    private var runningColor: Color {
+        isRecording
+            ? Color(red: 0.30, green: 0.92, blue: 0.55)
+            : Color(red: 0.35, green: 0.82, blue: 0.95).opacity(0.8)
+    }
+
     private var durationColor: Color {
         if !controller.isRunning { return .white.opacity(0.32) }
         return isRecording
@@ -139,19 +180,26 @@ struct RootView: View {
     }
 
     private var background: some View {
-        // 待机深灰、监听得偏青、记录中偏绿——颜色比文字先到眼睛
-        LinearGradient(
-            colors: {
-                if !controller.isRunning {
-                    return [Color(white: 0.10), Color.black]
-                }
-                return isRecording
-                    ? [Color(red: 0.02, green: 0.14, blue: 0.09), Color.black]
-                    : [Color(red: 0.02, green: 0.09, blue: 0.13), Color.black]
-            }(),
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        Group {
+            if isDimmed {
+                // 低亮度下画大面积色块既刺眼又费电，纯黑，只留那个点。
+                Color.black
+            } else {
+                // 待机深灰、监听得偏青、记录中偏绿——颜色比文字先到眼睛
+                LinearGradient(
+                    colors: {
+                        if !controller.isRunning {
+                            return [Color(white: 0.10), Color.black]
+                        }
+                        return isRecording
+                            ? [Color(red: 0.02, green: 0.14, blue: 0.09), Color.black]
+                            : [Color(red: 0.02, green: 0.09, blue: 0.13), Color.black]
+                    }(),
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+        }
     }
 
     private var alertBinding: Binding<Bool> {
@@ -166,5 +214,41 @@ struct RootView: View {
         let minutes = total / 60
         let remainder = total % 60
         return minutes > 0 ? "\(minutes)′\(remainder)″" : "\(remainder)″"
+    }
+}
+
+/// 息屏时代表「还在录」的那个点。
+///
+/// 拆成独立 View，是为了让呼吸动画只影响自己——主屏每 20ms 都在更新电平，
+/// 点若放在同一个 VStack 里会跟着整屏重绘，动画会被不停打断。
+private struct RunningDot: View {
+
+    let color: Color
+    let size: CGFloat
+    /// 低亮度下不动。常亮屏每秒只有一次刷新，动画毫无意义。
+    let animated: Bool
+
+    @State private var breathe = false
+
+    var body: some View {
+        ZStack {
+            // 一圈很淡的光晕：纯色小点在黑底上会显得像坏点，有晕才像「指示灯」
+            Circle()
+                .fill(color.opacity(0.16))
+                .frame(width: size * 3.0, height: size * 3.0)
+                .blur(radius: size * 0.9)
+                .opacity(breathe ? 1 : 0.4)
+
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+                .opacity(breathe ? 1 : 0.72)
+        }
+        .onAppear {
+            guard animated else { return }
+            withAnimation(.easeInOut(duration: 2.6).repeatForever(autoreverses: true)) {
+                breathe = true
+            }
+        }
     }
 }

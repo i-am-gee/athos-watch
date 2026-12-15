@@ -175,7 +175,7 @@ final class AudioLibrary: ObservableObject {
                 duration: duration,
                 bytes: bytes,
                 status: status,
-                text: record.map { $0.chunks.map(\.text).joined() } ?? "",
+                text: record.map { $0.chunks.map(\.text).joined(separator: "\n") } ?? "",
                 chunks: record?.chunks ?? [],
                 engine: record?.engine,
                 failure: failure
@@ -285,6 +285,19 @@ final class AudioLibrary: ObservableObject {
     private func saveFailures() {
         guard let data = try? LinkPayload.encoder.encode(failures) else { return }
         try? data.write(to: failuresURL, options: .atomic)
+    }
+
+    /// 界面上给识别引擎看的标签。
+    /// `speech-analyzer` = iOS 26 的端侧长音频模型（SpeechTranscriber），
+    /// `on-device` = 旧端侧模型（SFSpeechRecognizer），`server` = 系统服务。
+    static func engineLabel(_ engine: String?) -> String? {
+        guard let engine else { return nil }
+        switch engine {
+        case "speech-analyzer", "on-device": return "本机识别"
+        case "server": return "系统识别"
+        case "injected": return "注入（非识别）"
+        default: return engine
+        }
     }
 
     static let dayFormatter: DateFormatter = {

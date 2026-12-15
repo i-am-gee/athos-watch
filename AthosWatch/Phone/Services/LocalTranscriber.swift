@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Speech
 
@@ -7,10 +8,19 @@ import Speech
 /// （`ls .../WatchOS27.2.sdk/System/Library/Frameworks | grep Speech` 无输出），
 /// 所以「手表自己把声音变成字」在系统层面不成立。这不是取舍，是边界。
 ///
-/// 用 `SFSpeechRecognizer` 而不是 iOS 26 新的 `SpeechAnalyzer`：
-/// 前者在 iOS 27 头文件里仍是 `API_AVAILABLE(ios(10.0))`、未标弃用，
-/// 且 `requiresOnDeviceRecognition` 这条路径成熟、不需要先下载语言资产。
-/// 等这条链路稳定了再换 `SpeechAnalyzer` 换取更好的长音频与标点。
+/// 两条引擎，按可用性降级：
+///
+///   1. **SpeechAnalyzer + SpeechTranscriber**（iOS 26+，端侧）：为长音频设计，
+///      整段 10 分钟文件直接喂进去，结果逐段带 audioTimeRange，不截断。
+///      这是 2026-12-15 真机实测后被换上的主路径——旧引擎对 600 秒文件
+///      只认出了末尾 20 秒或中间 6 秒（日志：`转写覆盖只到 374.9s / 600.0s`），
+///      10 分钟录音的转写稿只剩一句话。
+///   2. **SFSpeechRecognizer**（iOS 17+ 兜底）：旧引擎对长文件有约 1 分钟的
+///      上限，所以这里自己按 ~50 秒切窗（切点落在静音处），逐窗识别后把时间戳
+///      偏移回去再拼起来。仍然优先端侧模型，跑不了才退到系统服务。
+///
+/// 两条路都先过 `AudioNormalizer`：真机录音的说话段比正常电平低 25–30 dB，
+/// 不放大时 on-device 识别出来的基本是乱码（详见 AudioNormalizer 的注释）。
 @MainActor
 enum LocalTranscriber {
 
@@ -37,16 +47,11 @@ enum LocalTranscriber {
     private static let grouper = ParagraphGrouper()
 
     /// 调试用语言开关：`-locale en-US`。
-    ///
-    /// 存在的理由很具体——要验证「10 分钟长片会不会被识别引擎截断」，
-    /// 手边只有英文语音包（中文语音没下载，`say` 只吐出 10 毫秒静音）。
-    /// 而 SFSpeech 的时长上限与语种无关，用英文能验同一件事。
     private static var debugLocale: Locale? {
         let args = ProcessInfo.processInfo.arguments
         guard let index = args.firstIndex(of: "-locale"), index + 1 < args.count else { return nil }
         return Locale(identifier: args[index + 1])
     }
-
 
     struct Outcome {
         let sentences: [Sentence]
@@ -87,19 +92,229 @@ enum LocalTranscriber {
         }
     }
 
-    // MARK: 转写
+    // MARK: 转写主流程
 
     static func transcribe(url: URL, locale: Locale? = nil) async throws -> Outcome {
         let locale = locale ?? debugLocale ?? Locale(identifier: "zh-CN")
         guard await requestAuthorization() else { throw TranscribeError.unauthorized }
 
-        // 一次失败就重试一次。系统识别器偶尔会在上一个 task 的资源
-        // 还没回收时直接报「Failed to initialize recognizer」，
-        // 隔不到一秒再来一次就好了——这种失败不该让用户看到「转写失败」。
+        // 1. 归一化：读出 16 kHz 单声道、按说话电平放大、写成临时 WAV
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("athos-asr", isDirectory: true)
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let normalizedURL = scratch.appendingPathComponent(UUID().uuidString + ".wav")
+        defer { try? FileManager.default.removeItem(at: normalizedURL) }
+
+        let report: AudioNormalizer.Report
+        do {
+            report = try AudioNormalizer.normalize(source: url, destination: normalizedURL)
+        } catch {
+            throw TranscribeError.failed("音频预处理失败：\(error.localizedDescription)")
+        }
+        LinkLog.write(String(
+            format: "手机：归一化 %@ 片长 %.1fs 语音RMS %.1fdB 增益 +%.1fdB 峰值 %.1f→%.1fdB 限幅 %d 帧",
+            url.lastPathComponent, report.duration, report.speechRMSDB, report.gainDB,
+            report.inputPeakDB, report.outputPeakDB, report.limitedFrames
+        ))
+
+        var failures: [String] = []
+
+        // 2. iOS 26+：SpeechAnalyzer 长音频端侧转写
+        if #available(iOS 26.0, *) {
+            do {
+                let raw = try await analyzerSentences(url: normalizedURL, locale: locale)
+                let sentences = grouping(raw)
+                if !sentences.isEmpty {
+                    return Outcome(sentences: sentences, engine: "speech-analyzer")
+                }
+                failures.append("SpeechAnalyzer 没有返回结果")
+            } catch {
+                failures.append("SpeechAnalyzer：\(error.localizedDescription)")
+                LinkLog.write("手机：SpeechAnalyzer 不可用/失败 → \(error.localizedDescription)，改走分窗识别")
+            }
+        }
+
+        // 3. 兜底：SFSpeechRecognizer 分窗
+        do {
+            let result = try await windowed(url: normalizedURL, locale: locale)
+            let sentences = grouping(result.sentences)
+            guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
+            return Outcome(sentences: sentences, engine: result.engine)
+        } catch {
+            let detail = (failures + [error.localizedDescription]).joined(separator: "；")
+            throw TranscribeError.failed(detail)
+        }
+    }
+
+    private static func grouping(_ sentences: [Sentence]) -> [Sentence] {
+        grouper.group(grouper.mergeUnfinished(sentences))
+    }
+
+    // MARK: SpeechAnalyzer（iOS 26+）
+
+    @available(iOS 26.0, *)
+    private static func analyzerSentences(url: URL, locale: Locale) async throws -> [Sentence] {
+        guard SpeechTranscriber.isAvailable else { throw TranscribeError.unavailable }
+        var supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
+        if supported == nil {
+            supported = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: "zh-CN"))
+        }
+        guard let supported else {
+            throw TranscribeError.failed("SpeechTranscriber 不支持语种 \(locale.identifier)")
+        }
+
+        let transcriber = SpeechTranscriber(
+            locale: supported,
+            transcriptionOptions: [],
+            reportingOptions: [],
+            attributeOptions: [.audioTimeRange]
+        )
+
+        // 语言模型资产：已安装就直接用；没装就下一次（首次可能要联网）。
+        // 下载失败会抛错，由上层降级到分窗识别。
+        let status = await AssetInventory.status(forModules: [transcriber])
+        if status != .installed {
+            if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                LinkLog.write("手机：SpeechAnalyzer 正在安装 \(supported.identifier) 端侧模型…")
+                try await request.downloadAndInstall()
+                LinkLog.write("手机：SpeechAnalyzer 端侧模型安装完成")
+            }
+        }
+
+        let analyzer = SpeechAnalyzer(modules: [transcriber])
+
+        // 先开始收结果再喂音频：结果流必须在分析完成前被消费
+        let collector = Task { () throws -> [SpeechTranscriber.Result] in
+            var collected: [SpeechTranscriber.Result] = []
+            for try await result in transcriber.results {
+                collected.append(result)
+            }
+            return collected
+        }
+
+        do {
+            let audioFile = try AVAudioFile(forReading: url)
+            let last = try await analyzer.analyzeSequence(from: audioFile)
+            if let last {
+                try await analyzer.finalizeAndFinish(through: last)
+            } else {
+                await analyzer.cancelAndFinishNow()
+            }
+            let results = try await collector.value
+            LinkLog.write("手机：SpeechAnalyzer 返回 \(results.count) 条结果  locale=\(supported.identifier) 片长 \(String(format: "%.1f", Double(audioFile.length) / audioFile.processingFormat.sampleRate))s")
+            return sentences(from: results)
+        } catch {
+            collector.cancel()
+            await analyzer.cancelAndFinishNow()
+            throw error
+        }
+    }
+
+    /// 把 SpeechTranscriber 的 result 展开成带时间的句子。
+    /// 一个 result 可能含多句：按句末标点切开，时间按字数比例分摊到该 result 的区间内。
+    @available(iOS 26.0, *)
+    private static func sentences(from results: [SpeechTranscriber.Result]) -> [Sentence] {
+        var output: [Sentence] = []
+        for result in results {
+            let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+
+            let startSeconds = result.range.start.seconds
+            let start = startSeconds.isFinite ? max(0, startSeconds) : 0
+            let durationSeconds = result.range.duration.seconds
+            let duration = durationSeconds.isFinite && durationSeconds > 0.2 ? durationSeconds : 0.2
+
+            let parts = ParagraphGrouper.splitSentences(text)
+            if parts.count <= 1 {
+                output.append(Sentence(text: text, start: start, duration: duration))
+                continue
+            }
+            let totalCharacters = max(1, text.count)
+            var consumed = 0
+            for part in parts {
+                let partStart = start + duration * Double(consumed) / Double(totalCharacters)
+                let partDuration = max(0.2, duration * Double(part.count) / Double(totalCharacters))
+                output.append(Sentence(text: part, start: partStart, duration: partDuration))
+                consumed += part.count
+            }
+        }
+        return output
+    }
+
+    // MARK: SFSpeechRecognizer 分窗兜底
+
+    private struct WindowedOutcome {
+        let sentences: [Sentence]
+        let engine: String
+    }
+
+    private static func windowed(url: URL, locale: Locale) async throws -> WindowedOutcome {
+        guard let engineRecognizer = Self.recognizer(locale), engineRecognizer.isAvailable else {
+            throw TranscribeError.unavailable
+        }
+        // `-serverASR`：强制走系统服务，仅调试。
+        let forcedServer = ProcessInfo.processInfo.arguments.contains("-serverASR")
+        let onDevice = !forcedServer && engineRecognizer.supportsOnDeviceRecognition
+        let engine = onDevice ? "on-device" : "server"
+
+        let file = try AVAudioFile(forReading: url)
+        let rate = file.processingFormat.sampleRate
+        let samples = try AudioNormalizer.readMono(file)
+        guard !samples.isEmpty else { throw TranscribeError.noSpeech }
+
+        let points = AudioNormalizer.cutPoints(samples: samples, sampleRate: rate)
+        let windows = max(0, points.count - 1)
+        LinkLog.write("手机：分窗识别 \(windows) 窗（约 50s/窗，切点取静音处）engine=\(engine)")
+
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("athos-asr", isDirectory: true)
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+
+        var collected: [Sentence] = []
+        var windowErrors: [String] = []
+
+        for index in 0..<windows {
+            let start = points[index]
+            let end = points[index + 1]
+            guard end - start > Int(rate * 0.3) else { continue }
+
+            let partURL = scratch.appendingPathComponent(UUID().uuidString + ".wav")
+            defer { try? FileManager.default.removeItem(at: partURL) }
+            try AudioNormalizer.writeMono(Array(samples[start..<end]), to: partURL)
+
+            let offset = Double(start) / rate
+            do {
+                let part = try await recognizeWindow(partURL, engineRecognizer: engineRecognizer, onDevice: onDevice)
+                for sentence in part {
+                    collected.append(Sentence(
+                        text: sentence.text,
+                        start: offset + sentence.start,
+                        duration: sentence.duration
+                    ))
+                }
+            } catch TranscribeError.noSpeech {
+                LinkLog.write("手机：第 \(index + 1)/\(windows) 窗没有语音，跳过")
+            } catch {
+                windowErrors.append("第 \(index + 1) 窗：\(error.localizedDescription)")
+            }
+        }
+
+        guard !collected.isEmpty else {
+            throw TranscribeError.failed(windowErrors.isEmpty
+                ? "这段音频里没识别出文字"
+                : windowErrors.joined(separator: "；"))
+        }
+        if !windowErrors.isEmpty {
+            LinkLog.write("手机：分窗识别有 \(windowErrors.count) 窗失败：\(windowErrors.joined(separator: "；"))")
+        }
+        return WindowedOutcome(sentences: collected, engine: engine)
+    }
+
+    private static func recognizeWindow(_ url: URL, engineRecognizer: SFSpeechRecognizer, onDevice: Bool) async throws -> [Sentence] {
         var lastError: Error = TranscribeError.unavailable
         for attempt in 1...2 {
             do {
-                return try await run(url: url, locale: locale)
+                return try await runRequest(url: url, engineRecognizer: engineRecognizer, onDevice: onDevice)
+            } catch TranscribeError.noSpeech {
+                throw TranscribeError.noSpeech
             } catch {
                 lastError = error
                 if attempt == 1 {
@@ -110,34 +325,17 @@ enum LocalTranscriber {
         throw lastError
     }
 
-    private static func run(url: URL, locale: Locale) async throws -> Outcome {
-        guard let recognizer = recognizer(locale), recognizer.isAvailable else {
-            throw TranscribeError.unavailable
-        }
-
+    private static func runRequest(url: URL, engineRecognizer: SFSpeechRecognizer, onDevice: Bool) async throws -> [Sentence] {
         let request = SFSpeechURLRecognitionRequest(url: url)
         request.shouldReportPartialResults = false
-        // 语记类的短句用 dictation 更准；不要用 .search，那会把
-        // 「我周五前把报价发给小李」里的时间词当搜索关键词砍掉。
+        // 口语长句用 dictation 更准；不要用 .search，那会把时间词当搜索关键词砍掉。
         request.taskHint = .dictation
         request.addsPunctuation = true
-
-        // 设备上能跑就在设备上跑：录音不出手机。跑不了才退到系统服务，
-        // 并在结果里如实标出来——engine 字段就是给排查用的。
-        //
-        // `-serverASR`：强制走系统服务，仅调试。存在的理由：模拟器里
-        // `supportsOnDeviceRecognition` 报 true，但端侧模型资产并不在，
-        // 于每一段都报「Failed to initialize recognizer」——看起来像识别服务
-        // 挂了，其实是我们坚持要端侧。强制服务端就能把「引擎坏」和「资产缺」
-        // 分开，这是判断该修哪边最快的办法。
-        let forcedServer = ProcessInfo.processInfo.arguments.contains("-serverASR")
-        let onDevice = !forcedServer && recognizer.supportsOnDeviceRecognition
         request.requiresOnDeviceRecognition = onDevice
-        let engine = onDevice ? "on-device" : "server"
 
         let result = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<SFSpeechRecognitionResult, Error>) in
             var resumed = false
-            recognizer.recognitionTask(with: request) { result, error in
+            engineRecognizer.recognitionTask(with: request) { result, error in
                 guard !resumed else { return }
                 if let result, result.isFinal {
                     resumed = true
@@ -146,17 +344,21 @@ enum LocalTranscriber {
                 }
                 if let error {
                     resumed = true
-                    continuation.resume(throwing: TranscribeError.failed(error.localizedDescription))
+                    let text = error.localizedDescription
+                    if text.localizedCaseInsensitiveContains("no speech") {
+                        continuation.resume(throwing: TranscribeError.noSpeech)
+                    } else {
+                        continuation.resume(throwing: TranscribeError.failed(text))
+                    }
                 }
             }
         }
-
-        let sentences = grouper.group(grouper.mergeUnfinished(group(result.bestTranscription.segments)))
+        let sentences = group(result.bestTranscription.segments)
         guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
-        return Outcome(sentences: sentences, engine: engine)
+        return sentences
     }
 
-    // MARK: 聚句
+    // MARK: 聚句（旧引擎的 segment → 句）
 
     /// `SFTranscriptionSegment` 在中文里是按词（甚至单字）切的，
     /// 直接把每个 segment 当成一句话，会得到「我 / 周五 / 前 / 把 / 报价 / 发给 / 小李」，
@@ -185,7 +387,7 @@ enum LocalTranscriber {
             let next = index + 1 < segments.count ? segments[index + 1] : nil
             // 三种断句：句末标点、明显停顿、已经太长
             let last = buffer.last
-            let endsSentence = last.map { "。！？!?…；;".contains($0) } ?? false
+            let endsSentence = last.map { ParagraphGrouper.sentenceEnders.contains($0) } ?? false
             // 以「，、：」结尾说明话还在继续，这种地方绝不断句。
             let continues = last.map { "，、：,:".contains($0) } ?? false
             // 0.55 秒太短：真机录音里词与词之间常有半秒以上的自然停顿，
@@ -205,5 +407,4 @@ enum LocalTranscriber {
         flush()
         return result
     }
-
 }

@@ -137,9 +137,15 @@ final class WatchLink: NSObject, ObservableObject {
                 dict[LinkKey.audio] = audio
                 deliver(dict, name: name, size: bytes, via: session)
             } else {
-                session.transferFile(url, metadata: metadata)
+                // transferFile 返回的句柄带 `progress`——这是整个链路里唯一能知道
+                // 「正在传多少、传了几成」的地方。接收方没有对应 API，所以进度
+                // 必须由手表这边推过去（见 `publishTransfer`）。
+                let transfer = session.transferFile(url, metadata: metadata)
+                activeTransfers[name] = transfer
+                transferBytes[name] = bytes
                 LinkLog.write("同步：文件通道 \(name)  \(bytes / 1024)KB")
                 markSent(name)
+                startProgressTicker()
             }
 
             queued += 1
@@ -153,7 +159,94 @@ final class WatchLink: NSObject, ObservableObject {
             lastNote = "已交给手机 \(queued) 段"
         }
         recount()
+        // 不管有没有新排队：这一轮可能刚把上一段传完，需要把「还剩几段」
+        // 或 idle 状态推给手机，否则手机上的进度会停在旧数字上。
+        publishTransfer(force: false)
         return queued
+    }
+
+    // MARK: 传输进度
+
+    /// 发送中的文件通道句柄（段 id → 句柄）。系统在后台替我们搬字节，
+    /// 但只要 App 没被挂起，`progress` 就会跟着涨——本机录音时正好有后台会话。
+    private var activeTransfers: [String: WCSessionFileTransfer] = [:]
+    private var transferBytes: [String: Int] = [:]
+    private var progressTimer: Timer?
+    private var lastTransferPublishAt = Date.distantPast
+    private var lastPublishedTransfer: TransferStatus?
+
+    /// 和账本快照共用的 applicationContext（property list 字典）。
+    /// 两个 key 必须一起写：只带进度会把账本冲掉，只带账本会把进度冲掉。
+    private var context: [String: Any] = [:]
+
+    private func pushContext() {
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        do {
+            try session.updateApplicationContext(context)
+        } catch {
+            LinkLog.write("推送上下文失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func currentTransferStatus() -> TransferStatus {
+        let active = activeTransfers.sorted { $0.key < $1.key }
+        let queued = pendingCount + active.count
+        // 有已经出字节的就报它；全都在等通道就报第一段（phase=queued）。
+        guard let (name, transfer) = active.first(where: { $0.value.progress.fractionCompleted > 0 }) ?? active.first else {
+            return TransferStatus(segmentID: nil, sentBytes: 0, totalBytes: 0, fraction: 0,
+                                  queued: queued, phase: .idle, at: Date())
+        }
+        let total = transferBytes[name] ?? Int(transfer.progress.totalUnitCount)
+        let fraction = max(0, min(1, transfer.progress.fractionCompleted))
+        return TransferStatus(
+            segmentID: name,
+            sentBytes: Int(Double(max(total, 0)) * fraction),
+            totalBytes: max(total, 0),
+            fraction: fraction,
+            queued: queued,
+            phase: fraction > 0 ? .sending : .queued,
+            at: Date()
+        )
+    }
+
+    private func startProgressTicker() {
+        guard progressTimer == nil else { return }
+        // 0.5 秒看一次；真发出去受 `publishTransfer` 的节流限制（变化≥1% 或 3 秒心跳）。
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tickProgress() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        progressTimer = timer
+    }
+
+    private func tickProgress() {
+        guard !activeTransfers.isEmpty else {
+            progressTimer?.invalidate()
+            progressTimer = nil
+            // 全部交付完：推一条 idle（带剩余排队数），手机进度条随之收起
+            publishTransfer(force: true)
+            return
+        }
+        publishTransfer(force: false)
+    }
+
+    private func publishTransfer(force: Bool) {
+        let status = currentTransferStatus()
+        let now = Date()
+        if !force, let last = lastPublishedTransfer,
+           last.phase == status.phase,
+           last.segmentID == status.segmentID,
+           last.queued == status.queued,
+           abs(last.fraction - status.fraction) < 0.01,
+           now.timeIntervalSince(lastTransferPublishAt) < 3 {
+            return
+        }
+        lastPublishedTransfer = status
+        lastTransferPublishAt = now
+        guard let data = LinkPayload.pack(status) else { return }
+        context[LinkKey.transfer] = data
+        pushContext()
     }
 
     /// 送一条带音频的字典消息。
@@ -259,6 +352,8 @@ final class WatchLink: NSObject, ObservableObject {
         lastNote = "已搬到手机，本地删除"
         LinkLog.write("删除：\(identifier) 已由手机落盘确认")
         recount()
+        // 落盘回执会消掉本地原件：排队的段数少了一段，顺手同步给手机
+        publishTransfer(force: false)
         return true
     }
 
@@ -346,12 +441,10 @@ final class WatchLink: NSObject, ObservableObject {
         // 「手表上还有 3 段在排队」就是从这里来的。
         snapshot.pendingSegments = pendingCount
         guard let data = LinkPayload.pack(snapshot) else { return }
-        do {
-            try session.updateApplicationContext([LinkKey.payload: data])
-            LinkLog.write("推送：\(ledger.commitments.count) 条承诺 → 手机")
-        } catch {
-            LinkLog.write("推送失败：\(error.localizedDescription)")
-        }
+        // 不直接写 [payload: data]：那样会把同一上下文里的传输进度冲掉
+        context[LinkKey.payload] = data
+        pushContext()
+        LinkLog.write("推送：\(ledger.commitments.count) 条承诺 → 手机")
     }
 
     // MARK: 接收
@@ -454,6 +547,9 @@ extension WatchLink: WCSessionDelegate {
         let descriptor = raw.flatMap { LinkPayload.unpack($0, as: SegmentDescriptor.self) }
         let identifier = descriptor?.id ?? fileTransfer.file.fileURL.lastPathComponent
         Task { @MainActor in
+            // 句柄用完就从字典里摘掉：进度条要切到下一段，或者推 idle
+            self.activeTransfers.removeValue(forKey: identifier)
+            self.transferBytes.removeValue(forKey: identifier)
             if let error {
                 self.sent.remove(identifier)
                 self.sentAt.removeValue(forKey: identifier)
@@ -462,7 +558,9 @@ extension WatchLink: WCSessionDelegate {
             } else {
                 // 只代表手机收到了临时文件，不代表它落了盘——落盘与否等回执。
                 LinkLog.write("同步：文件通道交付 \(identifier)，等落地回执")
+                self.recount()
             }
+            self.publishTransfer(force: true)
         }
     }
 

@@ -12,9 +12,16 @@ struct SegmentsView: View {
     var body: some View {
         List {
             Section {
-                Text("\(store.totalCount) 段 · \(RootView.formatDuration(store.totalDuration)) · \(Self.formatBytes(store.totalBytes))")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("\(store.totalCount) 段 · \(RootView.formatDuration(store.totalDuration)) · \(Self.formatBytes(store.totalBytes))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 2)
+                    // 与手机端共用的版本号（Shared/Domain/AppVersion.swift）
+                    Text(AppVersion.display)
+                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                }
             }
 
             if store.segments.isEmpty {

@@ -31,10 +31,17 @@ final class PhoneLink: NSObject, ObservableObject {
     @Published private(set) var isPaired = false
     @Published private(set) var isWatchAppInstalled = false
 
-    /// 最后一次从手表收到任何数据的时间。
+    /// 最后一次从手表收到任何数据的时间（落盘，重启后仍有效）。
     /// 可达性回答「现在能不能发」，这个回答「它最近还活着吗」——两者不能互替：
     /// 手表在后台不可达，但十分钟前刚传过音频，说明链路是好的。
     @Published private(set) var lastContactAt: Date?
+
+    /// 手表推来的最新传输进度。`transferUpdatedAt` 是手机收到它的本地时刻——
+    /// 手表那边的 `at` 可能因为两台设备时钟有偏差而不能直接和手机时间比较。
+    @Published private(set) var transfer: TransferStatus?
+    @Published private(set) var transferUpdatedAt: Date?
+
+    private static let lastContactKey = "athos.link.lastContactAt"
 
     /// 链路健康度。外显一句话，内部必须能分辨状态——因为每种状态要用户做的事不一样。
     enum LinkHealth {
@@ -50,8 +57,41 @@ final class PhoneLink: NSObject, ObservableObject {
         guard WCSession.isSupported() else { return .unsupported }
         guard isActivated else { return .activating }
         guard isPaired else { return .notPaired }
-        guard isWatchAppInstalled else { return .watchAppMissing }
-        return isReachable ? .ready : .away
+        if isReachable { return .ready }
+        // 只有「从没收到过手表任何东西，并且系统也说没装」才说没装。
+        //
+        // `isWatchAppInstalled` 在真机上并不可靠：通过 Xcode / devicectl 直接装进
+        // 手表的 App 正在后台传音频时，它仍然可以报 false。2026-12-15 的真机日志：
+        // 05:06 激活时报 paired=true watchApp=false，而同一会话从 05:10 起连续
+        // 收下了 5 段 600 秒的音频。若以它为准，界面就会在音频正传进来的时候
+        // 告诉用户「手表上还没装 Athos」。
+        if isWatchAppInstalled || hasWatchEvidence { return .away }
+        return .watchAppMissing
+    }
+
+    /// 界面上的「手表 App」勾：系统说装了，或它确实发来过数据，都算在。
+    var watchAppPresent: Bool { isWatchAppInstalled || hasWatchEvidence }
+
+    /// 有没有收到过手表发来的东西。落盘的 `lastContactAt` 在 App 重启后仍能作证；
+    /// 手机里已经躺着音频也是铁证（那些文件只可能从手表来）。
+    private var hasWatchEvidence: Bool {
+        if lastContactAt != nil { return true }
+        let files = (try? FileManager.default.contentsOfDirectory(at: inbox, includingPropertiesForKeys: nil)) ?? []
+        return files.contains { $0.pathExtension == "m4a" }
+    }
+
+    /// 正在进行的传输；手表超过 15 秒没再报进度就当成已失效（不会卡在 63%）。
+    func activeTransfer(at now: Date = Date()) -> TransferStatus? {
+        guard let transfer, transfer.isActive, let at = transferUpdatedAt,
+              now.timeIntervalSince(at) < 15 else { return nil }
+        return transfer
+    }
+
+    /// 手表最近报的排队段数；比账本快照里的 `pendingSegments` 新，优先用它。
+    func liveQueued(at now: Date = Date()) -> Int? {
+        guard let transfer, let at = transferUpdatedAt,
+              now.timeIntervalSince(at) < 60 else { return nil }
+        return transfer.queued
     }
 
     /// 手表推来的账本快照。手机首页就是它的镜像。
@@ -76,7 +116,11 @@ final class PhoneLink: NSObject, ObservableObject {
             || UserDefaults.standard.bool(forKey: "athos.fakeTranscript")
     }
 
-    private override init() { super.init() }
+    private override init() {
+        super.init()
+        let stamp = UserDefaults.standard.double(forKey: Self.lastContactKey)
+        if stamp > 0 { lastContactAt = Date(timeIntervalSince1970: stamp) }
+    }
 
     /// 唯一真源在 `PhoneStorage`：`AudioLibrary` 读列表用的也是它。
     var inbox: URL { PhoneStorage.received }
@@ -99,6 +143,36 @@ final class PhoneLink: NSObject, ObservableObject {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 self.replayInbox()
             }
+        }
+        // `-retranscribeOne <文件名>`：只重转一段，真机验证识别质量时用
+        // （replayInbox 会把 Inbox 全部 20 段排一遍，等完要很久）。
+        if let index = args.firstIndex(of: "-retranscribeOne"), index + 1 < args.count {
+            let identifier = args[index + 1]
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self.retranscribe(identifier)
+            }
+        }
+        // `-fakeTransfer`：没有手表时验证「正在接收」卡片的样子。
+        // 数据是手写的，不是真实进度——只进界面截图，不进任何断言。
+        if args.contains("-fakeTransfer") {
+            transfer = TransferStatus(
+                segmentID: "seg-20261215-112812-586.m4a",
+                sentBytes: 1_150_000,
+                totalBytes: 1_855_355,
+                fraction: 0.62,
+                queued: 3,
+                phase: .sending,
+                at: Date()
+            )
+            transferUpdatedAt = Date()
+        }
+        if args.contains("-fakeQueued") {
+            transfer = TransferStatus(
+                segmentID: nil, sentBytes: 0, totalBytes: 0, fraction: 0,
+                queued: 2, phase: .idle, at: Date()
+            )
+            transferUpdatedAt = Date()
         }
         #endif
     }
@@ -422,6 +496,18 @@ final class PhoneLink: NSObject, ObservableObject {
 
     private func handle(context: [String: Any]) {
         touch()
+        // 同一个上下文里可能只有进度、只有快照，或两者都有——各读各的，
+        // 不能因为缺了 payload 就整条丢掉（那样进度永远更新不上）。
+        if let data = context[LinkKey.transfer] as? Data,
+           let status = LinkPayload.unpack(data, as: TransferStatus.self) {
+            transfer = status
+            transferUpdatedAt = Date()
+            if status.phase != .idle {
+                LinkLog.write("手机：传输进度 \(status.segmentID ?? "-") \(Int((status.fraction * 100).rounded()))% \(status.sentBytes / 1024)/\(status.totalBytes / 1024)KB 排队 \(status.queued)")
+            } else {
+                LinkLog.write("手机：传输空闲 排队 \(status.queued)")
+            }
+        }
         guard let data = context[LinkKey.payload] as? Data,
               let snapshot = LinkPayload.unpack(data, as: LedgerSnapshot.self) else { return }
         LinkLog.write("手机：收到账本快照 \(snapshot.commitments.count) 条承诺")
@@ -437,7 +523,9 @@ final class PhoneLink: NSObject, ObservableObject {
 
     /// 每次收到手表的任何一帧都调一次。这是「它还在」的唯一证据来源。
     private func touch() {
-        lastContactAt = Date()
+        let now = Date()
+        lastContactAt = now
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastContactKey)
     }
 
     /// 把 WCSession 的四个事实搬进可观察属性。

@@ -93,6 +93,41 @@ public struct ParagraphGrouper {
 
     // MARK: - 文本拼接
 
+    /// 把一段带标点的文本按句末标点切成句子（标点留在句尾）。
+    ///
+    /// 新版端侧识别（`SpeechTranscriber`）一个 result 可能是连续的好几句，
+    /// 整块当成一个 Sentence 会让「聚段」的句数上限失效；按句切开再交给
+    /// `group`，时间戳由调用方按字数比例分摊。
+    public static func splitSentences(_ text: String) -> [String] {
+        let characters = Array(text)
+        var result: [String] = []
+        var buffer = ""
+        // 跟在句末标点后面的收尾引号/括号属于这一句
+        let closers: Set<Character> = Set("”’」』）)】》")
+
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            buffer.append(character)
+            if sentenceEnders.contains(character) {
+                var lookahead = index + 1
+                while lookahead < characters.count, closers.contains(characters[lookahead]) {
+                    buffer.append(characters[lookahead])
+                    lookahead += 1
+                }
+                let piece = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty { result.append(piece) }
+                buffer = ""
+                index = lookahead
+                continue
+            }
+            index += 1
+        }
+        let tail = buffer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { result.append(tail) }
+        return result
+    }
+
     /// 句末标点集合。用 `Set<Character>` 而不是 `CharacterSet`：后者只认 Unicode
     /// 标量，判断「这个字的最后一个字符是不是句号」时要来回转换，容易写成 bug。
     public static let sentenceEnders: Set<Character> = Set("。！？!?…；;")

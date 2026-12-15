@@ -129,6 +129,12 @@ struct PromisesView: View {
             Text(statusLine)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            // 版本号和手机端读同一个 AppVersion.current，放这一行末尾：
+            // 没内容时（空状态）这一行也在首屏，不用往下滚就能核对双端版本是否一致。
+            Text(AppVersion.display)
+                .font(.system(size: 9, weight: .medium, design: .monospaced))
+                .foregroundStyle(.tertiary)
         }
     }
 

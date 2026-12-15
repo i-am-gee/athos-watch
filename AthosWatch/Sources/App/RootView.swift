@@ -127,7 +127,11 @@ struct RootView: View {
                         }
                         .foregroundStyle(.white.opacity(0.4))
                         .tint(.white.opacity(0.4))
-                        .padding(.bottom, 3)
+                        .padding(.bottom, 1)
+
+                        // 版本号放最底下居中：右上角是系统状态栏的时钟，
+                        // 叠在那里会被「3:00」压住（实测模拟器截图如此）。
+                        versionBadge
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                 }
@@ -152,6 +156,20 @@ struct RootView: View {
         } message: {
             Text(controller.errorMessage ?? "")
         }
+    }
+
+    // MARK: - 版本号
+
+    /// 与手机端读同一个 `AppVersion.current`（Shared/Domain/AppVersion.swift），
+    /// 所以双端界面上必然是同一个数。8pt、低透明度：能查版本，不抢圆球的注意力。
+    /// 只在前景界面出现；息屏那一屏仍然只留一个点。
+    private var versionBadge: some View {
+        Text(AppVersion.display)
+            .font(.system(size: 8, weight: .medium, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.30))
+            .padding(.bottom, 2)
+            .allowsHitTesting(false)
+            .accessibilityLabel("Athos 版本 \(AppVersion.current)")
     }
 
     // MARK: - 息屏/压腕：只剩一个点

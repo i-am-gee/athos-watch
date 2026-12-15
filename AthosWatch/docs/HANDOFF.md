@@ -2,7 +2,7 @@
 
 > 写给接手继续开发的 agent / 开发者。目标：读完这一份就能改代码，不重复踩已经踩过的坑。
 >
-> 当前基线：**v2.2.0（提交 `8560160`）**。
+> 当前基线：**v2.2.4**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.2.4`；见 §9.5 版本号规矩）。
 > 本文只写**已经用命令或设备验证过**的事实；凡是推不出来的一律标注「未验证」。
 > `README.md` 里那份「当前状态」表停在 v1.x，**多行已作废**，见文末「文档地图」。
 
@@ -203,6 +203,48 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 收到落地回执后手表还会删原件，音频永久丢失。`AudioCaptureEngine.start()` 会清扫
 上次被强杀留下的残留占位。
 
+### 5.8 转写：先放大，再交给长音频引擎（v2.2.4，真机日志验证）
+
+- **先放大再识别。** 2026-12-15 真机 10 分钟切片实测：整段平均 −58.8 dBFS、峰值 −18.6 dBFS，
+  1 秒帧 RMS 中位 −66.2 dB、最响一秒 −38.2 dB，说话帧落在 −48 ~ −43 dB——比正常语音低
+  25–30 dB。同一段 +32 dB 后 whisper-small 能转出通顺成段的中文，不放大直接送 on-device
+  `SFSpeechRecognizer` 只得一句乱码。`Phone/Services/AudioNormalizer.swift` 按「高于噪声底
+  8 dB 的块的中位 RMS」估语音电平，拉到 −20 dBFS（增益上限 +42 dB），>0.7 的样点软限幅，
+  写成 16 kHz 单声道 WAV 临时文件。真机日志样例：
+  `归一化 seg-…586.m4a 片长 600.0s 语音RMS -57.0dB 增益 +37.0dB 峰值 -18.6→-0.2dB 限幅 10032 帧`。
+- **主引擎：iOS 26+ `SpeechAnalyzer` + `SpeechTranscriber`（端侧，长音频）。** 整段 600 秒
+  直接 `analyzeSequence(from:)`，`attributeOptions: [.audioTimeRange]` 拿时间戳；
+  一个 result 多句时 `ParagraphGrouper.splitSentences` 切开、按字数分摊时间，再走原来的
+  `mergeUnfinished` + `group`。真机日志：`SpeechAnalyzer 返回 31 条结果` →
+  `转写完成 … → 16 段 [speech-analyzer]`，覆盖 1.4s–386.8s（该文件 387s 后确实没人声，
+  whisper 只听到一句「差不多了」+ 幻觉字幕）。旧引擎同一文件只有末尾一句乱码。
+  语言模型资产没装时先 `AssetInventory.assetInstallationRequest` 下载；失败/不支持则回退。
+- **兜底：`SFSpeechRecognizer` 分窗。** 旧引擎对长文件有约 1 分钟上限，所以按 ~50 秒切窗
+  （`AudioNormalizer.cutPoints` 把刀口放在 ±1 秒内最安静的 20 ms 块），逐窗识别后时间戳加
+  偏移再合并。仍优先 on-device，`-serverASR` 强制服务。
+- **已知误报**：「片长 > 60s 且最后一段结束 < 片长 × 0.8 ⇒ 可能被截断」这条日志在
+  「后半段没人说话」的长片上会误报（386.8/600 就是一次）；它只写日志，不影响结果。
+  判断真截断要对照原文或 whisper，不要只看这一行。
+
+### 5.9 手机端链路健康 & 传输进度（v2.2.4）
+
+- **`isWatchAppInstalled` 在真机上不可靠。** 2026-12-15 真机日志：手机 `激活完成
+  state=2 reachable=false paired=true watchApp=false`，同一会话 05:10 起却连续收下 5 段
+  600 秒音频。Xcode / devicectl 直装进手表的 App 会报 `watchApp=false`。所以
+  `PhoneLink.health` 只在「`isWatchAppInstalled == false` **且** 从未收到过手表任何数据
+  （`lastContactAt` 落盘持久化，或 Inbox 已有 `.m4a`）」时才给 `.watchAppMissing`；
+  收到过就判 `.away`（「已配对 · 手表在后台」）。`LinkPill`、`LinkStatusCard` 同步改文案/勾。
+- **传输进度只能由手表推。** `WCSession.transferFile` 的 `progress` 只在发送方
+  （`WatchLink.activeTransfers` 保留返回句柄）；接收方落盘前没有 API 可查。手表每 0.5s
+  读一次 `progress`，变化 ≥1% 或每 3s 心跳，把 `TransferStatus`（Shared/Transport/
+  LinkProtocol.swift）写进 `updateApplicationContext` 的 `athos.transfer` key——与账本
+  快照的 `athos.payload` **共用一个 context 字典**，不能互相覆盖。手机 `PhoneLink`
+  读出后 `activeTransfer(at:)` 只看 15s 内的进度，`TimelineView` 每秒重判，手表没声了
+  进度条自动收起。手机录音页 `TransferProgressCard`：`sending` 显示百分比进度条/字节，
+  `queued` 显示「等待蓝牙通道」/「手表上还有 n 段等待传输」。
+- 验证：卡片两种状态的布局用 `-fakeTransfer` / `-fakeQueued` 在手机模拟器截过图
+  （数据手写，仅界面）；**手表真机上的进度回传尚未验证**（见 §6 未验证表）。
+
 ---
 
 ## 6. 当前验证状态
@@ -213,8 +255,11 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 |---|---|
 | 切片边界：静默不收片，满 600 秒才切 | `make gate` →「700 秒里只切一次」「切点在 600.02 秒」「静默产生 23 次收场事件」 |
 | 门控灵敏度 | 合成四组参数扫描 + `make gate` 全过 |
-| 段落聚段 | `make promises` 9 项聚段用例（共 47 项全过） |
-| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 47 项 |
+| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 54 项全过） |
+| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 54 项（含 3 项版本号一致性断言） |
+| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.2.4`（`make promises` PASS）；模拟器截图：手机首页 `Athos v2.2.4`，手表主屏左下 `v2.2.4`、承诺页状态行 `v2.2.4`、录音页统计行 `v2.2.4`；`-dimmed` 息屏态不显示 |
+| 真机 10 分钟转写质量 | 2026-12-15 iPhone 15 Pro Max 真机：旧路径 600s 片只出 1 句乱码（覆盖 374.9s）；新路径 `AudioNormalizer + SpeechAnalyzer` 31 条结果 → 16 段，覆盖 386.8s（该片 387s 后无人声，whisper 核对一致） |
+| 手机传输进度卡片布局 | 模拟器 `-showAudio -fakeTransfer` / `-fakeQueued` 截图（数据为手写，不代表真实传输） |
 | 两端编译 | `make device`、`make phone` 均 `BUILD SUCCEEDED` |
 | 手表画面 | 模拟器截屏：前台大圆球 + 电平短棒（说话约 10px 长棒、静默缩成点，2026-12-15 实测两帧对比）；`-dimmed` 下纯黑底 + 单个 6px 点；待机布局无溢出 |
 | 手表→手机→手表 全链路（模拟器，**仅字典通道 ≤56KB**） | `-synthetic -syntheticSeconds 40 -chunk 12` → 3 次 rotate，产物 12.0s / 12.0s / 4.0s，手机落盘后回执，手表删除；2026-12-14 又用 42KB 真实语音复验，1 秒内完成交付→收下→回执→删除 |
@@ -249,6 +294,8 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 | 10 分钟长片是否被 `SFSpeechRecognizer` 截断 | 没有 10 分钟真实中文音频跑过 | 见 §8-B（检测已埋） |
 | 真机门控实际手感 | 参数按合成信号定，真机未跑 | 见 §8-A 顺带观察 |
 | v2.2.0 全链路真实中文回归 | 真机装的还是 v2.2.0 之前的构建 | 见 §8-B |
+| 手表→手机的实时 TransferStatus 回传 | 2026-12-15 真机手表休眠，`devicectl ddiServices` 报 4000/1001，新版装不上 | 唤醒手表解锁后装表端、录一段满 10 分钟，手机日志应有 `手机：传输进度 …%`，录音页顶部出现进度条 |
+| 真机手机端链路卡片（`.away` 而非「未安装」） | 真机锁屏时截不到图 | 解锁真机打开录音页，应显示「已配对 · 手表在后台」/「手表 App」勾亮 |
 
 ---
 
@@ -391,6 +438,28 @@ xcrun devicectl device copy from \
 ```
 
 > 首次可能撞 `RemotePairingError 1001`（手表休眠）。**隔几秒重试就好**，这不是故障。
+
+---
+
+## 9.5 版本号（双端一致）
+
+- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`（当前 `2.2.4`），
+  展示用 `AppVersion.display`（`v2.2.4`）。两个 target 都编 `Shared`，所以手机端与手
+  表端界面上的版本号必然相同，不可能一边新一边旧。
+- **系统层面**（设置 → 通用 → 关于本机、`Info.plist` 的 `CFBundleShortVersionString`）
+  由 `project.yml` 的 `settings.base.MARKETING_VERSION` 经 `$(MARKETING_VERSION)` 注入两端；
+  `CURRENT_PROJECT_VERSION` 同理给 `CFBundleVersion`。
+- **发版规矩：任意一端有功能改动就要做**（不要只改一端）：
+  1. 改 `AppVersion.current`；
+  2. 改 `project.yml` 的 `MARKETING_VERSION` 为同一个字符串；
+  3. `make promises`（最后 3 项断言 `project.yml` 里只有一处 `MARKETING_VERSION` 且与
+     `AppVersion.current` 相等；忘了第 2 步会红）；
+  4. `make gen`（或 `make phone` / `make device` / `redeploy.sh`）重新生成两端 `Info.plist`；
+  5. 双端都重装，确认界面上是同一个 `vX.Y.Z`。
+- **展示位置**（都带可访问性标签「Athos 版本 X.Y.Z」）：
+  - 手机：首页列表底部居中 `Athos v2.2.4`；录音页日历/当日列表下方居中。
+  - 手表：主屏前景底部（「承诺 / 录音」入口下方）`v2.2.4`；承诺页蓝牙状态行末尾；
+    录音页顶部统计行右侧。息屏态（`-dimmed`）不显示版本号——那一屏只留一个点。
 
 ---
 

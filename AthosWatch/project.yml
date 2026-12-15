@@ -10,6 +10,11 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    # 双端共用的版本号。界面展示读 Shared/Domain/AppVersion.swift 的 current，
+    # 系统层面（Info.plist 的 CFBundleShortVersionString）由这里经 $(MARKETING_VERSION)
+    # 注入两端；两处必须同一个字符串，`make promises` 会断言它们相等。
+    MARKETING_VERSION: "2.2.4"
+    CURRENT_PROJECT_VERSION: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     # Xcode 27 的 explicit modules 在调 SwiftUI 的 @State 宏时会让
     # swift-plugin-server 返回 malformed response，关掉后正常。
@@ -42,8 +47,8 @@ targets:
       path: Support/Info-Phone.plist
       properties:
         CFBundleDisplayName: Athos
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -55,8 +60,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.kakaqiang.athos.phone
         PRODUCT_NAME: Athos
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.0"
-        CURRENT_PROJECT_VERSION: "1"
         # 图标由 tools/make-icon.swift 生成到 Phone/Assets.xcassets
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GENERATE_ASSET_SYMBOLS: YES
@@ -74,8 +77,8 @@ targets:
       path: Support/Info.plist
       properties:
         CFBundleDisplayName: Athos
-        CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # 单 target 的 watchOS App，但**不再是** WKWatchOnly：
         # 它作为 iPhone App 的伴随表盘 App 存在，这样 WCSession 才有配对对象。
         WKApplication: true

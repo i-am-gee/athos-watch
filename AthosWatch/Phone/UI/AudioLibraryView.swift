@@ -30,6 +30,11 @@ struct AudioLibraryView: View {
                     // 先答「能不能连上」，再答「传过来多少」——
                     // 没连上的时候，下面那张卡的数字全都不动，会让人误以为卡住了。
                     LinkStatusCard(link: link)
+                    // 后台正在传的段必须看得见：这是用户打开这一页最想问的问题。
+                    TransferProgressCard(
+                        link: link,
+                        watchPending: store.watchPendingSegments
+                    )
                     SyncStatusCard(
                         library: library,
                         watchPending: store.watchPendingSegments
@@ -41,6 +46,13 @@ struct AudioLibraryView: View {
                         calendar: calendar
                     )
                     daySection
+
+                    Text("Athos \(AppVersion.display)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 2)
+                        .accessibilityLabel("Athos 版本 \(AppVersion.current)")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -145,6 +157,106 @@ struct AudioLibraryView: View {
 
 // MARK: - 同步状态
 
+/// 「手表正把音频传过来」的实时进度。
+///
+/// 为什么手机自己画不出这条进度条：`WCSession.transferFile` 只有发送方拿得到
+/// `Progress`，接收方要等整份文件落盘才收到 `didReceive file:`。所以由手表把
+/// `TransferStatus` 写进 applicationContext（系统只保留最新一份），手机激活时
+/// 就能读到当前进度；`TimelineView` 每秒重新判断一次「这条进度还新鲜吗」，
+/// 手表没声了超过 15 秒就自动收起，不会卡在 63%。
+struct TransferProgressCard: View {
+
+    @ObservedObject var link: PhoneLink
+    let watchPending: Int?
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            content(now: context.date)
+        }
+    }
+
+    @ViewBuilder
+    private func content(now: Date) -> some View {
+        if let active = link.activeTransfer(at: now) {
+            activeCard(active)
+        } else if let queued = link.liveQueued(at: now) ?? watchPending, queued > 0 {
+            queuedCard(queued)
+        }
+    }
+
+    private func activeCard(_ active: TransferStatus) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(active.phase == .sending ? "正在接收手表录音" : "等待蓝牙通道")
+                    .font(.system(size: 15, weight: .medium))
+                Spacer()
+                if active.phase == .sending {
+                    Text("\(Int((active.fraction * 100).rounded()))%")
+                        .font(.system(size: 19, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                }
+            }
+
+            if active.phase == .sending {
+                ProgressView(value: max(0.02, min(1, active.fraction)))
+                    .tint(Theme.accent)
+            } else {
+                ProgressView()
+                    .tint(Theme.accent)
+            }
+
+            Text(activeDetail(active))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func queuedCard(_ queued: Int) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            ProgressView()
+                .tint(Theme.pending)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("手表上还有 \(queued) 段等待传输")
+                    .font(.system(size: 14, weight: .medium))
+                Text("手表在后台录着，切片会排队等蓝牙通道空闲后自动传来，不用打开手表 App。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func activeDetail(_ status: TransferStatus) -> String {
+        var parts: [String] = []
+        parts.append(segmentLabel(status.segmentID))
+        if status.totalBytes > 0 {
+            let sent = Double(status.sentBytes) / 1024
+            let total = Double(status.totalBytes) / 1024 / 1024
+            parts.append(String(format: "已传 %.0f KB / %.1f MB", sent, total))
+        }
+        let others = status.queued - 1
+        if others > 0 {
+            parts.append("手表上还有 \(others) 段排队")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func segmentLabel(_ identifier: String?) -> String {
+        guard let identifier, let date = SegmentStamp.date(from: identifier) else { return "录音段" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "HH:mm"
+        return "\(formatter.string(from: date)) 开始的那段"
+    }
+}
+
 struct SyncStatusCard: View {
 
     @ObservedObject var library: AudioLibrary
@@ -212,24 +324,21 @@ struct SyncStatusCard: View {
     private var note: String {
         if library.items.isEmpty {
             if let watchPending, watchPending > 0 {
-                return "手表上还有 \(watchPending) 段在排队，等蓝牙连上就会传过来。"
+                return "手表上还有 \(watchPending) 段在排队，连上后会自动传过来。"
             }
-            return "手表录到的话，会在蓝牙连上后自动传到这里。抬腕录音后稍等片刻。"
+            return "手表每录满 10 分钟切一段传过来，到达后会出现在这里并自动转写。"
         }
 
-        // 先说「东西在哪」——这是用户点进这一页最想知道的一句。
+        // 只写手机自己核实过的事实。以前这里会写「手表上已清空」——
+        // 依据是账本快照里的 pendingSegments，而那份快照可能已经过时，
+        // 说错比不说更糟。
         var parts: [String] = []
-        if let watchPending {
-            parts.append(watchPending > 0
-                         ? "手表上还有 \(watchPending) 段在排队"
-                         : "手表上已清空，原件都搬到了这里")
-        }
         parts.append("\(library.items.count) 段已安全存在这台手机上")
         if library.failedCount > 0 {
             parts.append("\(library.failedCount) 段没转出文字，点开能看到原因")
         }
         if let last = library.items.first?.startedAt {
-            parts.append("最近一段 \(DueText.stamp(last))")
+            parts.append("最近一段录于 \(DueText.stamp(last))")
         }
         return parts.joined(separator: " · ")
     }
@@ -395,8 +504,8 @@ struct AudioRow: View {
 
                 HStack(spacing: 6) {
                     StatusBadge(status: item.status)
-                    if let engine = item.engine {
-                        Text(engine == "on-device" ? "本机识别" : "系统识别")
+                    if let engine = AudioLibrary.engineLabel(item.engine) {
+                        Text(engine)
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                     }
@@ -495,8 +604,8 @@ struct AudioDetailSheet: View {
                 StatusBadge(status: item.status)
                 Text(AudioLibraryView.durationText(item.duration))
                 Text(byteText)
-                if let engine = item.engine {
-                    Text(engine == "on-device" ? "本机识别" : "系统识别")
+                if let engine = AudioLibrary.engineLabel(item.engine) {
+                    Text(engine)
                 }
             }
             .font(.system(size: 11))

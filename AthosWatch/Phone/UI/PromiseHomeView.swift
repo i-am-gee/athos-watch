@@ -66,6 +66,19 @@ struct PromiseHomeView: View {
                         SectionHeader(title: "已经结束", detail: nil)
                     }
                 }
+
+                // 双端版本号来自 Shared/Domain/AppVersion.swift 的同一个常量。
+                // 不用 Section footer：空内容的 Section 在某些系统版本上会多出一截空隙。
+                HStack {
+                    Spacer()
+                    Text("Athos \(AppVersion.display)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                }
+                .padding(.top, 4)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)

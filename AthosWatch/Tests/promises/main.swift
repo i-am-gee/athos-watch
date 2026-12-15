@@ -236,6 +236,45 @@ check("接上后整句完整", unfinished.first?.text == "提醒我一下要参�
 check("英文单词间加空格", ParagraphGrouper.needsSpace("send the", "quote"))
 check("中文之间不加空格", !ParagraphGrouper.needsSpace("发给", "小李"))
 
+// 6. 新版端侧识别的一个 result 常常是整段话，要按句末标点拆开再进聚段
+let split = ParagraphGrouper.splitSentences("我周五前把报价发给小李。你方便的时候看一下可以吗？另外他说“下周一之前完成。”就这样吧")
+check("按句末标点切成 4 句", split.count == 4, "实际 \(split.count) 句：\(split)")
+check("句末标点留在句尾", split.first == "我周五前把报价发给小李。", split.first ?? "-")
+check("收尾引号跟在本句后面", split.count >= 3 && split[2].hasSuffix("。”"),
+      split.count >= 3 ? split[2] : "-")
+check("无标点的整句原样保留", ParagraphGrouper.splitSentences("没有标点的一句话") == ["没有标点的一句话"])
+
+print()
+print("---------------------------------------------")
+print("版本号（AppVersion）：")
+
+// 界面展示只认 Shared 里的 AppVersion.current；project.yml 的 MARKETING_VERSION
+// 进 Info.plist，是系统层面读到的同一个版本。两处不一致就是「界面上写着 v2.2.4，
+// 系统设置里却是 2.2.3」这种查起来很烦的问题，所以在这里锁死。
+let versionCandidates = [
+    URL(fileURLWithPath: "project.yml"),
+    URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("project.yml")
+]
+let versionYAMLURL = versionCandidates.first { FileManager.default.fileExists(atPath: $0.path) }
+if let versionYAMLURL, let yaml = try? String(contentsOf: versionYAMLURL, encoding: .utf8) {
+    let marketingVersions = yaml.components(separatedBy: .newlines).compactMap { line -> String? in
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("MARKETING_VERSION:") else { return nil }
+        return trimmed.components(separatedBy: "\"").dropFirst().first
+    }
+    check("project.yml 只定义一处 MARKETING_VERSION", marketingVersions.count == 1, "实际 \(marketingVersions)")
+    check("版本号与 AppVersion.current 一致",
+          marketingVersions.first == AppVersion.current,
+          "yml=\(marketingVersions.first ?? "-") 代码=\(AppVersion.current)")
+    check("界面展示带 v 前缀", AppVersion.display == "v\(AppVersion.current)", AppVersion.display)
+} else {
+    check("能读到 project.yml", false, "在 \(versionCandidates.map(\.path).joined(separator: " 或 ")) 都没找到")
+}
+
 print()
 print("---------------------------------------------")
 if failures == 0 {

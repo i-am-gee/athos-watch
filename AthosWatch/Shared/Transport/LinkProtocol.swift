@@ -20,6 +20,8 @@ enum LinkKey {
     /// 放在 metadata 里，用来在文件还没解包时就能在日志里读出来
     static let kind = "athos.kind"
     static let segmentKind = "segment"
+    /// 手表 → 手机：当前传输进度（和账本快照共用一个 applicationContext，各占一个 key）
+    static let transfer = "athos.transfer"
 
     /// 字典通道（`transferUserInfo`）单条上限约 65KB。
     /// 留 8KB 给元数据，剩下的才放音频。
@@ -106,6 +108,37 @@ struct LandedReceipt: Codable {
     let at: Date
     /// 手机写下去的实际字节数，用来核对是否完整
     let bytes: Int
+}
+
+/// 手表 → 手机：某一段音频此刻传到哪了。
+///
+/// 为什么手机自己算不出这件事：`WCSession.transferFile` 只有发送方拿得到
+/// `Progress`，接收方只能等整份文件落盘后收到 `didReceive file:`。在那之前
+/// 手机对「正在传的这段有多大、传了几成」一无所知——于是打开手机 App 时
+/// 只能显示一条静态的「没连接/没安装」，而实际上音频正在后台一段段过来。
+/// 手表在传输期间把这份状态塞进 applicationContext（只保留最新一份，
+/// 丢一帧无所谓），手机一激活就能读到当前进度。
+struct TransferStatus: Codable, Equatable {
+    enum Phase: String, Codable {
+        /// 没有在传的段（queued 仍然有效：手表上还压着几段）
+        case idle
+        /// 已交给系统,等蓝牙通道把文件送出去
+        case queued
+        /// 已经传出字节
+        case sending
+    }
+
+    /// 正在传的那一段；idle 时为 nil
+    let segmentID: String?
+    let sentBytes: Int
+    let totalBytes: Int
+    let fraction: Double
+    /// 手表侧还没送到手机的段数（含正在传的这一段）
+    let queued: Int
+    let phase: Phase
+    let at: Date
+
+    var isActive: Bool { phase == .queued || phase == .sending }
 }
 
 /// 从文件名里读出这段录音的起始时间。

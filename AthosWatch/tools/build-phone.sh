@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.." || exit 1
 
 BUNDLE_ID="com.kakaqiang.athos.phone"
 # 默认发布目标。用 `ATHOS_PHONE_DEVICE="iPhone 17" make phone` 可以临时换一台。
-DEFAULT_DEVICE="iPhone 18 Pro Max"
+DEFAULT_DEVICE="iPhone 17e"
 DEVICE_NAME="${ATHOS_PHONE_DEVICE:-$DEFAULT_DEVICE}"
 SHOT="${2:-/tmp/athos-phone.png}"
 LAUNCH_ARGS=()
@@ -39,7 +39,7 @@ if [ -z "$UDID" ]; then
 fi
 
 if [[ -z "$UDID" ]]; then
-  echo "❌ 找不到模拟器「$DEVICE_NAME」。可用设备："
+  echo "❌ 找不到模拟器「${DEVICE_NAME}」。可用设备："
   xcrun simctl list devices available | grep -i iphone | head -10
   exit 1
 fi

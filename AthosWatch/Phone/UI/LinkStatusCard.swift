@@ -36,7 +36,9 @@ struct LinkStatusCard: View {
             HStack(spacing: 0) {
                 flag("配对", on: link.isPaired)
                 divider
-                flag("手表 App", on: link.isWatchAppInstalled)
+                // 用 watchAppPresent 而不是裸的 isWatchAppInstalled：后者在真机
+                // 直装（Xcode / devicectl）时会报 false，可手表明明正在传音频。
+                flag("手表 App", on: link.watchAppPresent)
                 divider
                 flag("即时通道", on: link.isReachable)
             }
@@ -59,9 +61,9 @@ struct LinkStatusCard: View {
         case .notPaired:       return "没有已配对的手表"
         case .watchAppMissing: return "手表上还没装 Athos"
         case .ready:           return "已连接"
-        // 不写「未连接」：那会让用户以为要重配对。写全「已配对 · 当前未连接」，
-        // 既如实回答了「连上没有」，又当场说明配对这层是好的。
-        case .away:            return "已配对 · 当前未连接"
+        // 不写「未连接」：那会让用户以为要重配对。写全「已配对 · 手表在后台」，
+        // 既如实回答了「连上没有」，又当场说明这不是故障。
+        case .away:            return "已配对 · 手表在后台"
         }
     }
 
@@ -74,12 +76,12 @@ struct LinkStatusCard: View {
         case .notPaired:
             return "iPhone 上没有检测到配对的 Apple Watch。打开「Watch」App 配对之后，这里会自动变成已连接。"
         case .watchAppMissing:
-            return "手表已经配对，但还没装这个 App。打开 iPhone 上的「Watch」App，在「可用 App」里安装 Athos。"
+            return "手表已经配对，但系统还没报告装了这个 App。如果刚用数据线装过表端 App，这个状态可能滞后——收到它发来的任意数据就会自动纠正。"
         case .ready:
             return "手表就在旁边，音频可以即时传过来。"
         case .away:
-            // 这一句是整张卡的重点：不可达是常态，不是故障。
-            return "配对和安装都正常。手表 App 回到前台时通道会自动恢复；它录下的音频会排队，下次连上时补传，不会丢。"
+            // 这一句是整张卡的重点：后台不可达是常态，不是故障。
+            return "配对和安装都正常。手表 App 在后台录音时，系统不会把它标成「可即时送达」，所以这里不显示「已连接」——传输不受影响：每满 10 分钟切一片排队传来，到了会出现在下面的录音列表里。"
         }
     }
 
@@ -154,7 +156,7 @@ struct LinkPill: View {
     private var text: String {
         switch link.health {
         case .ready:                        return "手表已连接，音频可以即时传过来"
-        case .away:                         return "手表已配对，当前未连接（App 不在前台）"
+        case .away:                         return "手表已配对，App 在后台（录音仍会切片传回来）"
         case .notPaired:                    return "没有已配对的手表"
         case .watchAppMissing:              return "手表上还没装 Athos"
         case .activating:                   return "正在连接手表…"

@@ -246,6 +246,82 @@ check("无标点的整句原样保留", ParagraphGrouper.splitSentences("没有�
 
 print()
 print("---------------------------------------------")
+print("时间线（周条、小时活动、当天承诺）：")
+
+let dayFmt: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "zh_CN")
+    f.timeZone = tz
+    f.dateFormat = "yyyy-MM-dd"
+    return f
+}()
+
+let tuesdayDec15 = makeDate(2026, 12, 15, 10, 0)
+let week = Timeline.weekDays(containing: tuesdayDec15, calendar: cal)
+check("周二所在的一周是周一到周日",
+      week.count == 7 && dayFmt.string(from: week[0]) == "2026-12-14" && dayFmt.string(from: week[6]) == "2026-12-20",
+      week.map(dayFmt.string).joined(separator: " "))
+
+let sundayWeek = Timeline.weekDays(containing: makeDate(2026, 12, 20, 23, 30), calendar: cal)
+check("周日归到同一周（周一开头）",
+      sundayWeek.first.map(dayFmt.string) == "2026-12-14" && sundayWeek.last.map(dayFmt.string) == "2026-12-20",
+      sundayWeek.map(dayFmt.string).joined(separator: " "))
+
+let mondayWeek = Timeline.weekDays(containing: makeDate(2026, 12, 14, 0, 0), calendar: cal)
+check("周一是一周第一天", mondayWeek.first.map(dayFmt.string) == "2026-12-14",
+      mondayWeek.first.map(dayFmt.string) ?? "-")
+
+let spans = [
+    Timeline.Span(start: makeDate(2026, 12, 15, 10, 55), seconds: 600),   // 10:55 → 11:05
+    Timeline.Span(start: makeDate(2026, 12, 15, 23, 50), seconds: 1200),  // 跨午夜，当天只算 10 分钟
+    Timeline.Span(start: makeDate(2026, 12, 14, 23, 50), seconds: 1200),  // 前一天跨进当天 0 点，当天算 10 分钟
+    Timeline.Span(start: makeDate(2026, 12, 15, 9, 0), seconds: -5),      // 负数时长不计
+]
+let buckets = Timeline.hourlySeconds(spans: spans, on: tuesdayDec15, calendar: cal)
+check("小时桶正好 24 个", buckets.count == 24, "实际 \(buckets.count)")
+check("跨整点的片段按边界切开", buckets[10] == 300 && buckets[11] == 300, "10 点 \(buckets[10])s，11 点 \(buckets[11])s")
+check("跨午夜的片段只算当天部分", buckets[23] == 600, "23 点 \(buckets[23])s")
+check("前一天跨入当天的片段计入 0 点", buckets[0] == 600, "0 点 \(buckets[0])s")
+check("负数时长不计入", buckets[9] == 0, "9 点 \(buckets[9])s")
+
+func makeCommitment(_ action: String, at date: Date) -> Commitment {
+    Commitment(
+        action: action,
+        promisor: .me,
+        promisee: nil,
+        due: nil,
+        strength: .firm,
+        status: .active,
+        revisions: [Revision(at: date, utteranceID: nil, change: .created(due: nil, strength: .firm))],
+        createdAt: date,
+        updatedAt: date
+    )
+}
+
+let timelineCommitments = [
+    makeCommitment("下午的事", at: makeDate(2026, 12, 15, 15, 0)),
+    makeCommitment("早上的事", at: makeDate(2026, 12, 15, 9, 12)),
+    makeCommitment("昨天深夜的事", at: makeDate(2026, 12, 14, 23, 59)),
+    makeCommitment("次日零点的事", at: makeDate(2026, 12, 16, 0, 0)),
+]
+let onDay = Timeline.commitments(on: tuesdayDec15, from: timelineCommitments, calendar: cal)
+check("只取当天的承诺并按时间正序", onDay.map(\.action) == ["早上的事", "下午的事"], "\(onDay.map(\.action))")
+
+let sameMinute = Timeline.rangeLabel(
+    from: makeDate(2026, 12, 15, 9, 12),
+    to: makeDate(2026, 12, 15, 9, 12).addingTimeInterval(5),
+    calendar: cal
+)
+check("同一分钟内只写一个时刻", sameMinute == "09:12", sameMinute)
+let acrossMinutes = Timeline.rangeLabel(
+    from: makeDate(2026, 12, 15, 5, 20),
+    to: makeDate(2026, 12, 15, 6, 45),
+    calendar: cal
+)
+check("跨分钟写成起止范围", acrossMinutes == "05:20-06:45", acrossMinutes)
+
+print()
+print("---------------------------------------------")
 print("版本号（AppVersion）：")
 
 // 界面展示只认 Shared 里的 AppVersion.current；project.yml 的 MARKETING_VERSION

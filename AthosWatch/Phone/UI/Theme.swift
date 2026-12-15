@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 手机端的视觉基调。刻意克制：这是每天要看十几次的账本，不是展示页。
 enum Theme {
@@ -8,6 +9,30 @@ enum Theme {
     static let done = Color(red: 0.42, green: 0.45, blue: 0.50)
     static let card = Color(.secondarySystemGroupedBackground)
     static let page = Color(.systemGroupedBackground)
+
+    // 首页时间线（v2.2.5）：浅蓝白底 + 大号深蓝日期 + 紫蓝活动柱。
+    // 三个颜色都用动态色，深色模式下换一套，不能把深蓝字直接放到黑底上。
+
+    /// 大号日期与分区标题的墨色
+    static let ink = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.90, green: 0.93, blue: 0.99, alpha: 1)
+            : UIColor(red: 0.10, green: 0.17, blue: 0.33, alpha: 1)
+    })
+
+    /// 页面顶部的浅蓝底
+    static let sky = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.06, green: 0.08, blue: 0.14, alpha: 1)
+            : UIColor(red: 0.905, green: 0.94, blue: 0.995, alpha: 1)
+    })
+
+    /// 活动柱的紫蓝
+    static let bar = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.48, green: 0.60, blue: 1.00, alpha: 1)
+            : UIColor(red: 0.36, green: 0.50, blue: 0.93, alpha: 1)
+    })
 }
 
 /// 截止时间怎么念。人话优先，绝对时间兜底。

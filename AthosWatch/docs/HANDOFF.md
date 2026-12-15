@@ -2,7 +2,7 @@
 
 > 写给接手继续开发的 agent / 开发者。目标：读完这一份就能改代码，不重复踩已经踩过的坑。
 >
-> 当前基线：**v2.2.4**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.2.4`；见 §9.5 版本号规矩）。
+> 当前基线：**v2.2.5**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.2.5`；见 §9.5 版本号规矩）。
 > 本文只写**已经用命令或设备验证过**的事实；凡是推不出来的一律标注「未验证」。
 > `README.md` 里那份「当前状态」表停在 v1.x，**多行已作废**，见文末「文档地图」。
 
@@ -94,9 +94,10 @@ Phone/            iPhone App
   Data/AudioLibrary.swift           录音库 + 转写结果 + 播放
   Data/PromiseStore.swift           承诺镜像与指令回传
   UI/AudioLibraryView.swift         录音页（同步状态 / 月历 / 回放 / 写成提醒）
-  UI/PromiseHomeView.swift          首页三段式
+  UI/PromiseHomeView.swift          首页：按天时间线（大日期 + 周条 + 活动柱 + 录音 + 承诺卡片，见 §5.10）
   UI/ReviewView.swift               周复盘
   UI/LinkStatusCard.swift           连接状态四态
+  UI/Theme.swift                    颜色（含时间线的 ink / sky / bar 动态色）与 DueText
 
 Shared/           两端共用（也编译进 macOS 命令行测试）
   Domain/PromiseParser.swift        中文句子 → 承诺（动词表、时间、对象）
@@ -105,12 +106,14 @@ Shared/           两端共用（也编译进 macOS 命令行测试）
   Domain/CommitmentLedger.swift     账本：按子句逐条判定
   Domain/ParagraphGrouper.swift     句子 → 段落（停顿、句数、字数三约束）
   Domain/WeeklyReview.swift         周复盘指标
+  Domain/Timeline.swift            时间线纯计算：周条、24 小时活动桶、当天承诺、时间范围文案
+  Domain/AppVersion.swift          双端版本号唯一来源
   Domain/Utterance.swift            一句话 + 它来自哪个文件哪个偏移
   Transport/LinkProtocol.swift      Dictionary/File 载荷的编解码（毫秒时间戳）
   Transport/LinkLog.swift           两端共用的链路日志
 
 Tests/main.swift                    门控 + 切片边界 + 时长格式，编译成 macOS 命令行
-Tests/promises/main.swift           承诺引擎 + 段落聚段，47 项断言
+Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + 版本号，65 项断言
 ```
 
 ---
@@ -245,6 +248,30 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 - 验证：卡片两种状态的布局用 `-fakeTransfer` / `-fakeQueued` 在手机模拟器截过图
   （数据手写，仅界面）；**手表真机上的进度回传尚未验证**（见 §6 未验证表）。
 
+### 5.10 首页 = 按天时间线（v2.2.5，按参考稿重做）
+
+- **结构**（`Phone/UI/PromiseHomeView.swift`）：浅蓝渐变底 → 大号日期（衬线数字）+ 星期 / 年月 /
+  当天计数 → 一周小日历条（周一开头，可左右切周、可点某天，圆点 = 那天有录音或承诺）→
+  24 小时录音活动柱（每小时一格，细胶囊柱；无活动的钟点只画 3pt 浅色底座）→ 当天录音 →
+  当天承诺卡片 → 「还没结束」→ 版本号。
+- **数据全部来自已有的两处**：录音列表与活动柱取 `AudioLibrary.items`（`startedAt/duration`）；
+  承诺取 `store.ledger.commitments` 按 `createdAt` 归日。演示模式（`-seedDemo`）没有音频文件，
+  由 `PromiseStore.demoRecordings` 手写 8 段与演示原话时间对齐的录音，仅用于截图评审。
+- **纯计算在 `Shared/Domain/Timeline.swift`**：`weekDays(containing:calendar:)`、
+  `hourlySeconds(spans:on:calendar:)`（跨整点按时钟边界切开、跨午夜只算当天、≤0 秒不计）、
+  `commitments(on:from:calendar:)`（当天 + 正序）、`rangeLabel(from:to:calendar:)`
+  （同一分钟写 `09:12`，否则 `09:20-09:45`）。`make promises` 有 11 项断言覆盖。
+- **卡片**：顶部 `时间范围` 小字（首句开始 → 末句结束）+ 状态徽标（已完成 / 已放弃 / 改期 N /
+  对方提的 / 提醒同步结果）；标题用 `store.title(for:)`；摘录取第一句与标题不同的原话，避免重复；
+  meta 行是截止 + 给谁 + 原话数；展开后是原来的原话时间线（播放钮仍弹「演示数据只有文本」）；
+  底部右下是描边按钮（待确认 →「确认承诺」+ 左侧「不是承诺」；进行中 →「标记完成」）。
+  「标记完成」调的是已有 `store.complete`，与手表账本同一套回传规则。
+- **默认只显示选中那一天**，因此「待确认 / 进行中但说在别的日子」的承诺收在今天的页面底部
+  「还没结束」卡片里，点一条会把 `selected` 跳到它被说下的那天并展开，避免换版后丢可见性。
+- **验收钩子（仅 DEBUG）**：`-seedDemo` 演示数据、`-scrollToEvents` 开场滚到承诺卡片、
+  `-selectPreviousDay` 直接看前一天。模拟器截过：今天（4 段录音 / 3 条承诺）、前一天（3 段 / 3 条）、
+  空态（无手表配对）、深色模式（卡片与文字可读）。真机未重新装包（锁屏）。
+
 ---
 
 ## 6. 当前验证状态
@@ -255,9 +282,10 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 |---|---|
 | 切片边界：静默不收片，满 600 秒才切 | `make gate` →「700 秒里只切一次」「切点在 600.02 秒」「静默产生 23 次收场事件」 |
 | 门控灵敏度 | 合成四组参数扫描 + `make gate` 全过 |
-| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 54 项全过） |
-| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 54 项（含 3 项版本号一致性断言） |
-| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.2.4`（`make promises` PASS）；模拟器截图：手机首页 `Athos v2.2.4`，手表主屏左下 `v2.2.4`、承诺页状态行 `v2.2.4`、录音页统计行 `v2.2.4`；`-dimmed` 息屏态不显示 |
+| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 65 项全过） |
+| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 65 项（含 11 项时间线断言、3 项版本号一致性断言） |
+| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.2.5`（`make promises` PASS）；模拟器：手机时间线首页底部 `Athos v2.2.5`（`-seedDemo` 截图）；手表组件未重截（v2.2.4 时截过主屏 / 承诺页 / 录音页三处，同一常量驱动）；`make device` 手表目标 `BUILD SUCCEEDED` |
+| 首页时间线布局 | 手机模拟器（iPhone 17e，`-seedDemo`）截图：今天 / 前一天 / 空态 / 深色模式四种；承诺卡片展开与操作未点过（无点击接口） |
 | 真机 10 分钟转写质量 | 2026-12-15 iPhone 15 Pro Max 真机：旧路径 600s 片只出 1 句乱码（覆盖 374.9s）；新路径 `AudioNormalizer + SpeechAnalyzer` 31 条结果 → 16 段，覆盖 386.8s（该片 387s 后无人声，whisper 核对一致） |
 | 手机传输进度卡片布局 | 模拟器 `-showAudio -fakeTransfer` / `-fakeQueued` 截图（数据为手写，不代表真实传输） |
 | 两端编译 | `make device`、`make phone` 均 `BUILD SUCCEEDED` |
@@ -443,8 +471,8 @@ xcrun devicectl device copy from \
 
 ## 9.5 版本号（双端一致）
 
-- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`（当前 `2.2.4`），
-  展示用 `AppVersion.display`（`v2.2.4`）。两个 target 都编 `Shared`，所以手机端与手
+- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`（当前 `2.2.5`），
+  展示用 `AppVersion.display`（`v2.2.5`）。两个 target 都编 `Shared`，所以手机端与手
   表端界面上的版本号必然相同，不可能一边新一边旧。
 - **系统层面**（设置 → 通用 → 关于本机、`Info.plist` 的 `CFBundleShortVersionString`）
   由 `project.yml` 的 `settings.base.MARKETING_VERSION` 经 `$(MARKETING_VERSION)` 注入两端；
@@ -457,8 +485,8 @@ xcrun devicectl device copy from \
   4. `make gen`（或 `make phone` / `make device` / `redeploy.sh`）重新生成两端 `Info.plist`；
   5. 双端都重装，确认界面上是同一个 `vX.Y.Z`。
 - **展示位置**（都带可访问性标签「Athos 版本 X.Y.Z」）：
-  - 手机：首页列表底部居中 `Athos v2.2.4`；录音页日历/当日列表下方居中。
-  - 手表：主屏前景底部（「承诺 / 录音」入口下方）`v2.2.4`；承诺页蓝牙状态行末尾；
+  - 手机：首页（时间线）底部居中 `Athos v2.2.5`；录音页日历/当日列表下方居中。
+  - 手表：主屏前景底部（「承诺 / 录音」入口下方）`v2.2.5`；承诺页蓝牙状态行末尾；
     录音页顶部统计行右侧。息屏态（`-dimmed`）不显示版本号——那一屏只留一个点。
 
 ---

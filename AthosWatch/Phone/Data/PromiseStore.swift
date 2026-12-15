@@ -22,6 +22,17 @@ final class PromiseStore: ObservableObject {
 
     /// 演示模式：界面截图和设计评审用，数据是手写的，不接蓝牙。
     private let isDemo: Bool
+    var isDemoMode: Bool { isDemo }
+
+    /// 演示用的录音段（时间线的录音列表与每小时活动柱）。
+    /// 真机上这块来自 `AudioLibrary`（手机收到的 m4a）；演示模式没有音频文件，只能手写。
+    struct DemoRecording: Identifiable {
+        let id: String
+        let startedAt: Date
+        let duration: Double
+        let title: String
+    }
+    private(set) var demoRecordings: [DemoRecording] = []
 
     init(seedDemo: Bool = false) {
         isDemo = seedDemo || ProcessInfo.processInfo.arguments.contains("-seedDemo")
@@ -255,5 +266,25 @@ final class PromiseStore: ObservableObject {
                 ledger.setStatus(done.id, to: .done, at: now.addingTimeInterval(-3600))
             }
         }
+
+        // 与上面的原话时间对齐：每段 10 分钟，摘出了下面这几句。
+        var recordingIndex = 0
+        func recording(dayOffset: Int, hour: Int, minute: Int, title: String) {
+            recordingIndex += 1
+            demoRecordings.append(DemoRecording(
+                id: String(format: "demo-rec-%02d", recordingIndex),
+                startedAt: slot(dayOffset, hour, minute),
+                duration: 600,
+                title: title
+            ))
+        }
+        recording(dayOffset: 0, hour: 9, minute: 8, title: "周五前把报价发给小李")
+        recording(dayOffset: 0, hour: 10, minute: 0, title: "要不周五发？")
+        recording(dayOffset: 0, hour: 11, minute: 25, title: "你有空帮我看一下吗？")
+        recording(dayOffset: 1, hour: 9, minute: 0, title: "合同整理，给王总回个电话")
+        recording(dayOffset: 1, hour: 16, minute: 35, title: "合同整理改到周四")
+        recording(dayOffset: 2, hour: 10, minute: 15, title: "给运营发个版本")
+        recording(dayOffset: 2, hour: 11, minute: 0, title: "发版本改到周五")
+        recording(dayOffset: -7, hour: 9, minute: 0, title: "把周报发给张总")
     }
 }

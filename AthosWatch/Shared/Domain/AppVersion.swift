@@ -23,8 +23,9 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-17 19 时该小时首版：接入本机 Qwen3-4B/MLX 语义模型、约束解码与内存修复）
-    public static let current = "1900261217"
+    /// （2026-12-17 21 时该小时首版：话题整理改为两阶段——逐句标签分段 + 逐话题内容生成，
+    /// 失败版本不再自动重跑，优先整理当前日期）
+    public static let current = "2100261217"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

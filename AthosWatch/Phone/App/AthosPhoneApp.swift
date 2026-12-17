@@ -54,6 +54,7 @@ struct AthosPhoneApp: App {
                 LocalTopicModelStore.shared.handleDidEnterBackground()
             case .active:
                 LocalTopicModelStore.shared.handleWillEnterForeground()
+                TopicStore.shared.refreshIdleTimer()
             default:
                 break
             }

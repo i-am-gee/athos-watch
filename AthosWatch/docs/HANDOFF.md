@@ -980,6 +980,36 @@ Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报�
   - 模拟器：MLX Metal 设备名为 null，一进入推理即 `SIGABRT`（`~/Library/Logs/DiagnosticReports/Athos-2026-12-17-175315.ips`），**模拟器不能验证真实推理**；只验证了 UI 状态（把快照+`installed.json` 放入模拟器容器显示「已就绪·离线可用」，移走清单显示未下载）。
 - **结论与遗留**：MLX 对接、下载入口/状态机、约束解码、内存与冷启动修复、真机 smoke 通过；但**真实整日转写的自动整理未通过**——4B 4bit 模型难以同时满足「句子不重不漏且连续成话题 + 待办证据严格语义校验」，且整日多窗口串行耗时不可接受。下一步需产品/设计决策：把本地模型改为两阶段（先约束输出连续话题划分/标签，再按话题小批量生成标题摘要与待办，或改用更易校验的结构）；或调整/拆分 X05 语义校验规则；并补真机下载路径验证与性能压测（/tmp 中模拟器截图 `settings-ready.png`、`settings-notdownloaded.png` 未入 docs）。本轮未关闭 Round 4 阻断（X02/X03/X05/X07/X09、T01–T13）。
 
+### 13.5 两阶段话题整理（v3）、断点续跑与调度收敛（2026-12-17，版本 2100261217）
+
+**为什么 v2 会一直显示「正在按聊天话题整理这一天的转写」**（用户报告，要求根本解决）
+- 一次性整篇 JSON 草稿被 `TopicDigestValidator` 反复拒绝（结构性）：话题跨句/句子编号重复、摘要编造原话没有的数字/时间、待办证据含否定或未定；每窗最多 3 次 × 多窗串行，真实 169/330 句数据单日 7 分钟以上仍不通过。
+- `TopicStore.refresh()` 每次进页面/回前台/重启都清 `autoFailureVersion`，失败的日子被反复重排重跑。
+- 设备自动锁屏挂起或长 prompt 内存峰值被系统回收（`signal 9`），没有断点 → 下次整日从头再来。
+
+**两阶段管线（`Shared/Domain/TopicDigest.swift`，`TopicDigestValidator.currentAlgorithmVersion = 3`，旧 v2 digest 全部视为过期）**
+1. 阶段一「逐句标签分段」：每窗只让模型输出 `{"labels":["N","K","I",…]}`；`segmentationJSONSchema(count:)` 固定 `minItems=maxItems=句数`、`enum ["N","K","I"]`，约束解码保证 JSON 合法；`parseSegmentation` 归一化大写并校验数量/取值。`topicGroups` 确定性归一化：`N` 开新话题、`K` 延续（前面为空视为开始）、`I` 忽略；整窗全为 `I` 是合法结果（这一窗全是寒暄/噪声，全部进入 `ignoredSentenceIDs`，不生成内容也不判失败），超过 `maxTopicsPerWindow` 时合并相邻句数最少的一对，保证不重不漏——**连续性不再依赖模型自己写对编号**。
+2. 确定性跨窗合并 `mergePartitions`：共享重叠句的话题并成一个；一窗中的话题同时命中多个已有话题（边界争议）时**不强行合并**，未覆盖的新句按与各话题的时间距离就近归入并置 `boundaryConflict` → 复核提示「跨段话题边界存在争议，已按时间就近保留不同话题，请复核」；最后安全修复：某话题句子之间夹着别的话题句子时按断点拆开（`I` 忽略的句子不算断点）。不再调用模型做「整体/分组语义核定」。
+3. 阶段二「单话题内容」：每个合并后的话题只给它自己的连续原话（`S1…` 重新编号），schema 为 `title / summary / actionItems[{text, evidenceSentenceIDs, deadlineText?}]`；`validateSingle` 逐话题校验，`checkContentBudget` 校验标题 24 / 摘要 160 / 待办正文 60 / 期限 24 字 / 最多 6 条（`outputBudgetExceeded` 走重试/降级，不静默截断）。
+4. 重试与降级（`makeTopic` / `salvageContent`）：解析/生成失败按 `maxAttempts`；校验类失败最多再试 1 次（`attempt >= min(2, maxAttempts)` 即降级）。降级时标题/摘要用 `repairedText`（丢掉含无依据 token 的分句、按完整分句截断），修不出改用 `excerpt` 原话摘录（`tokenSafePrefix` 不截断数字）；待办逐条校验，先尝试去掉无依据期限、再按证据分句修正正文，仍不过则略去；每条降级写入 `reviewNotes`（如「第 n 个话题有 k 条待办未通过证据校验，已略去」）。单条坏待办不再拖垮整天。
+5. 提示词：`segmentationMarker/contentMarker`、`segmentationSystemInstructions/contentSystemInstructions`、`segmentationUserPrompt/contentUserPrompt`；`requestOverheadCharacters` 取两套系统指令较长者。**内容阶段原话行不带时间戳**（`includeTimestamp: false`）：真机实测模型会把行首 `2026-12-17 10:00:00` 抄进 `deadlineText`，被证据校验判「期限无依据」。
+6. 证据规则（`TopicEvidenceGuard`）：按分句 `splitClauses` + `sentenceVerdict`：硬否定/撤回/取消/已完成出现在任何分句 → 整句不可作证据；弱疑问（是否/能不能/要不要…）被探究动词（确认/检查/看看/判断/评估…）支配时是承诺内容（「确认测试数据是否过滤」不再误判为未定），未被支配或整句疑问才算未定；含「我/咱」+ 肯定表述且无否定/已完成/软不确定的分句才算支撑。「周五 vs 礼拜五」「六个 vs 6个」这类同义写法由 `containsSemanticToken` 归一化（礼拜/星期→周、周天→周日、中文数字 ⇄ 阿拉伯数字），「周六」里的「六」不再被当作数量。
+7. 协议与运行时：`TopicLanguageModel` 新增 `complete(system:user:jsonSchema:)`（协议扩展默认忽略 schema 兼容 Foundation Models）；`LocalGuidedGrammar` 按 schema 字符串缓存 `GrammarConstraint`（FIFO 6）；`LocalTopicModelStore.complete(system:user:schema:)`；`LocalLLMTopicClient` 两套方法都实现，本机模型必带 schema。
+8. 断点续跑：`TopicDigestService.organize(…, checkpoint:onCheckpoint:)` + `OrganizeCheckpoint{partitions, topics}`，每完成一个分段窗口/一个话题回调保存；`TopicStore` 写 `Documents/topic-organize-checkpoint-<dayKey>.json`（每天一份，内容含 dayKey + 输入指纹 + 算法版本 + modelID），同天同指纹同版本同模型才续跑并跳过已完成分段与话题，落盘成功后删除；断点里引用了不存在的句子时丢弃该窗及之后的断点重算。窗口预算保持默认 3200 字符/窗：实测放大到 5200 后单窗 29 句、内容提示 ~6000 字，KV cache 峰值超过 3GB 被系统 `signal 9` 回收，而且分段总耗时几乎不变（每窗耗时随字数线性增长）。
+
+**调度、进度与防中断（`Phone/Data/TopicStore.swift`、`Phone/UI/TopicTimelineView.swift`、`Phone/UI/SettingsView.swift`、`Phone/App/AthosPhoneApp.swift`）**
+- `refresh()` 不再清 `autoFailureVersion`：进页面/回前台/重启不重跑失败版本；`modelDidBecomeReady()` 清空失败标记并刷新（模型就绪触发）。
+- `scheduleAutoOrganize()` 一次只启动一天：优先 `preferredDay`（当前查看日期，`focus(on:)` 设置），其余从新到旧；`runOrganize` 收尾释放任务后再调度下一天。**真机实测发现并修复竞态**：`scheduleAutoOrganize()` 只创建 `Task { organize(day:) }`，`organizeTasks` 要等 Task 实际执行才登记；连续多次调用（onAppear + 刷新 + 模型就绪）会在登记前排下多天，不同日期的 `organize(day:)` 各自建任务并行跑——日志出现 12/17 的「第 18 个话题」与 12/15 的「分段完成 17 句」交错、两天共用模型互相排队且共用一份断点文件互相覆盖。修复：`organize(day:)` 在登记前加任意日期互斥 `guard organizeTasks.isEmpty else { return }`（同日仍走 needsReorganize 等待路径），并由当前任务收尾后的 `scheduleAutoOrganize()` 按优先级重新调度；断点文件改为按天命名，互不覆盖。
+- `organizingProgress: [Date: String]` + `progress(for:)`：整理卡显示「正在切分话题：共 N 段原话」「正在切分话题（x/n）」「正在合并跨段时间线」「正在整理话题（i/total）」「正在校验整理结果」，不再只是一句无进度的文案。
+- 整理期间 `UIApplication.shared.isIdleTimerDisabled = true`（`refreshIdleTimer()` 在任务登记/收尾/回前台同步），避免自动锁屏把 App 挂起/回收导致半途而废；整理结束恢复系统自动锁屏。
+
+**验证**
+- 回归：`make topiccheck` **165 项全过**（v3 两阶段、证据同义写法、断点续跑、进度回报等）；`make promises` **303 项全过**。
+- 真机（iPhone 15 Pro Max，`00008130-001211900EF8001C`，iOS 27.2.1）：Debug 设备构建成功并安装（`com.kakaqiang.athos.phone 2100261217`）。
+  - smoke：`OK model=mlx-qwen3-4b-4bit elapsed=118.1s topics=3`（最终 digest `algorithmVersion: 3`）。
+  - 真实数据三天结论（`conversation-topics-v2.json` 17→51 KB，三天 `algorithmVersion: 3` 全部落盘；整理完成后断点文件已删除，无任何 date 再被自动重排）：**12/11** 4 话题 / 3 待办 / 忽略 8 句 / 0 条复核提示（22:27:58→22:30:03，约 2 分钟）；**12/17** 22 话题 / 19 待办 / 忽略 10 句 / 11 条复核提示（1 条跨段边界争议 + 10 条降级），22:01:37→22:23:27 约 21 分 50 秒（18 窗分段到 22:07:13 约 5.6 分钟，其余为 22 个话题内容）；**12/15** 330 句 51 话题 / 29 待办 / 忽略 106 句 / 17 条复核提示（1 条争议 + 16 条降级），22:23:27→23:05:41 约 42 分钟（其中 22:23:27→22:27:58 第一次在分段窗被模型全标 `I` 判失败；修复全 `I` 合法并重启后「从断点继续 2026-12-15：已完成分段 9 段」续跑，22:38:33 分段完，22:38:34→23:05:41 生成 51 个话题）。逐话题内容 13–40 秒/次（单话题校验不过最多重试 1 次后降级），内存 active≈2159 MB、peak≈2778–2880 MB，整理期间前台常亮、进程不再被回收。
+  - 其他：`-smokeTopicModel` 与手动重试互不干扰；真机首次在 5200 预算/无互斥版本上复现并修复了两个只在真机长跑出现的问题（prompt 过长被 `signal 9` 回收；`scheduleAutoOrganize` 连续调用导致两天并行整理、共用断点互相覆盖）。**仍未验证**：App 内下载模型路径；模拟器目标的本轮构建；Round 4 阻断项（X02/X03/X05/X07/X09、T01–T13）未关闭。
+
 ## 14. 待办（跨阶段，供后续会话）
 - 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
 - **协作规则（2026-12-17 用户指示）**：每次完成代码改动后，按发版规矩更新版本号（`AppVersion.current` + `project.yml` `MARKETING_VERSION`，见 §9.5），运行相关回归（至少 `make promises`，改到话题/共享领域逻辑时加 `make topiccheck`），然后提交并推送到 `https://github.com/i-am-gee/athos-watch.git` 的 `main`，提交信息以当前版本号 `v<HHssyyMMdd>` 开头；不再把多轮改动累积成一次提交。

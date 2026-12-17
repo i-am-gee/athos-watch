@@ -92,6 +92,20 @@ public struct TopicDigestDraft: Codable, Equatable {
     }
 }
 
+/// 阶段二（按单个话题生成内容）的模型输出：标题 / 摘要 / 待办。
+/// 句子归属由阶段一的逐句标签 + 确定性归一化决定，不再由这里一次性给出句子编号。
+public struct TopicContentDraft: Codable, Equatable {
+    public var title: String
+    public var summary: String
+    public var actionItems: [TopicActionDraft]?
+
+    public init(title: String, summary: String, actionItems: [TopicActionDraft]? = nil) {
+        self.title = title
+        self.summary = summary
+        self.actionItems = actionItems
+    }
+}
+
 public struct TopicActionItem: Codable, Equatable, Hashable, Identifiable {
     public let id: String
     public let text: String
@@ -161,13 +175,29 @@ public enum TopicDigestError: Error, Equatable {
 /// 或把原话里没有的时间/数量写进摘要。
 public enum TopicEvidenceGuard {
 
-    /// 否定、撤回、拒绝或明确表示未定：这类句子不能支撑一条待办。
-    private static let uncertaintyMarkers = [
+    /// 强否定 / 撤回 / 取消 / 明确未定：出现在同一句里时，该句不能作为待办证据。
+    private static let hardNegativeMarkers = [
         "不一定", "不确定", "还没定", "还没确定", "没确定", "没定", "未确定",
-        "先不要", "不用", "没答应", "不答应", "取消", "算了", "再说", "看情况",
-        "是否", "能不能", "要不要", "可不可以", "也许", "可能", "大概", "回头说",
-        "不会", "不负责", "不打算", "不准备", "没打算", "拒绝", "撤回", "作废",
-        "别做", "别发", "别去", "不要", "再讨论", "再议", "再定"
+        "先不要", "不用", "没答应", "不答应", "取消", "算了", "不会", "不负责",
+        "不打算", "不准备", "没打算", "拒绝", "撤回", "作废", "别做", "别发", "别去",
+        "不要", "再讨论", "再议", "再定"
+    ]
+
+    /// 语气上的不确定（可能/大概/看情况）：该分句不算明确承诺，但同一句里另有干净承诺分句时不影响。
+    private static let softUncertaintyMarkers = [
+        "再说", "看情况", "也许", "可能", "大概", "回头说"
+    ]
+
+    /// 弱疑问标记：「确认一下是否…」「问问能不能…」里的「是否/能不能」是在描述要做的事，
+    /// 不是对承诺本身的否定；只有没有被「确认/看看/判断…」这类探究动词支配时才算未确定。
+    private static let weakInterrogatives = [
+        "是否", "能不能", "要不要", "可不可以", "会不会", "有没有", "是不是"
+    ]
+
+    private static let inquiryVerbs = [
+        "确认", "核实", "检查", "了解", "问问", "问一下", "问下", "看一下", "看看", "看下",
+        "排查", "核对", "对一下", "查一下", "查下", "咨询", "探讨", "讨论", "研究", "商量",
+        "判断", "评估"
     ]
 
     /// 已经完成的事不是待办。
@@ -208,11 +238,125 @@ public enum TopicEvidenceGuard {
         return tokens
     }
 
+    /// 日期说法归一化：礼拜五 / 星期五 → 周五、「周天」→「周日」。
+    /// 模型把原话里的「礼拜五」概括成「周五」是合法的同义改写，不应被判成「原话没有的时间」。
+    static func normalizedDateWords(_ text: String) -> String {
+        text.replacingOccurrences(of: "礼拜", with: "周")
+            .replacingOccurrences(of: "星期", with: "周")
+            .replacingOccurrences(of: "周天", with: "周日")
+    }
+
+    /// 数字 token 的同义写法：中文数字 ↔ 阿拉伯数字（「六个」↔「6个」、「12」↔「十二」）。
+    static func numberEquivalentTokens(for token: String) -> [String] {
+        var variants = [token]
+        var prefix = ""
+        var rest = ""
+        for ch in token {
+            let isDigit = ch.isASCII && ch.isNumber
+            if rest.isEmpty && (isDigit || chineseNumerals.contains(ch)) {
+                prefix.append(ch)
+            } else {
+                rest.append(ch)
+            }
+        }
+        guard !prefix.isEmpty else { return variants }
+        if prefix.allSatisfy({ $0.isASCII && $0.isNumber }) {
+            if let value = Int(prefix), let cn = chineseNumeral(value) {
+                let candidate = cn + rest
+                if candidate != token { variants.append(candidate) }
+            }
+        } else if let value = arabicNumber(prefix) {
+            let candidate = String(value) + rest
+            if candidate != token { variants.append(candidate) }
+        }
+        return variants
+    }
+
+    private static func digitValue(_ ch: Character) -> Int? {
+        switch ch {
+        case "零": return 0
+        case "一": return 1
+        case "二", "两": return 2
+        case "三": return 3
+        case "四": return 4
+        case "五": return 5
+        case "六": return 6
+        case "七": return 7
+        case "八": return 8
+        case "九": return 9
+        default: return nil
+        }
+    }
+
+    private static func arabicNumber(_ text: String) -> Int? {
+        var total = 0
+        var section = 0
+        var number = 0
+        var sawAny = false
+        for ch in text {
+            if let d = digitValue(ch) {
+                number = number * 10 + d
+                sawAny = true
+            } else if ch == "十" || ch == "百" || ch == "千" {
+                let unit = ch == "十" ? 10 : (ch == "百" ? 100 : 1000)
+                section += (number == 0 ? 1 : number) * unit
+                number = 0
+                sawAny = true
+            } else if ch == "万" {
+                section += number
+                total += (section == 0 ? 1 : section) * 10000
+                section = 0
+                number = 0
+                sawAny = true
+            } else {
+                return nil
+            }
+        }
+        return sawAny ? total + section + number : nil
+    }
+
+    private static func chineseNumeral(_ value: Int) -> String? {
+        guard value >= 0, value <= 99999 else { return nil }
+        if value == 0 { return "零" }
+        let digits = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+        let units = ["", "十", "百", "千", "万"]
+        var v = value
+        var parts: [String] = []
+        var unitIndex = 0
+        var needZero = false
+        while v > 0 {
+            let d = v % 10
+            if d != 0 {
+                if needZero && !parts.isEmpty { parts.insert("零", at: 0) }
+                parts.insert(digits[d] + units[unitIndex], at: 0)
+                needZero = false
+            } else if !parts.isEmpty {
+                needZero = true
+            }
+            v /= 10
+            unitIndex += 1
+        }
+        var result = parts.joined()
+        if result.hasPrefix("一十") { result.removeFirst() }
+        return result
+    }
+
     /// 原话里是否真的包含这个数字/时间表达：
     /// - 数字按完整数字边界匹配（`5` 不能命中 `15`，`五家` 不能命中 `十五家`）；
     /// - `周五` 不能命中 `下周五`（时间修饰不同）；
+    /// - 同义写法视为包含：`礼拜五`/`星期五` 等同 `周五`，中文数字与阿拉伯数字互通；
     /// - 其余日期/时段词按子串匹配。
     public static func containsSemanticToken(_ token: String, in text: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        let haystack = normalizedDateWords(text)
+        let normalizedToken = normalizedDateWords(token)
+        for variant in numberEquivalentTokens(for: normalizedToken) {
+            if containsNormalizedToken(variant, in: haystack) { return true }
+        }
+        return false
+    }
+
+    private static func containsNormalizedToken(_ token: String, in text: String) -> Bool {
         guard !token.isEmpty else { return false }
         var searchStart = text.startIndex
         while let range = text.range(of: token, range: searchStart..<text.endIndex) {
@@ -222,7 +366,8 @@ public enum TopicEvidenceGuard {
             let after = range.upperBound < text.endIndex ? text[range.upperBound] : nil
             guard let first = token.first else { return false }
             if chineseNumerals.contains(first) {
-                if let before, chineseNumerals.contains(before) || before.isNumber { continue }
+                // 「周六」「周日」里的数字是星期，不是数量（如摘要写「6 个」不能被「周六」支撑）
+                if let before, chineseNumerals.contains(before) || before.isNumber || before == "周" { continue }
                 return true
             }
             if first.isASCII && first.isNumber {
@@ -239,12 +384,76 @@ public enum TopicEvidenceGuard {
         return false
     }
 
+    private static func maskedWeakInterrogatives(_ text: String) -> String {
+        var result = text
+        for weak in weakInterrogatives {
+            result = result.replacingOccurrences(of: weak, with: String(repeating: "□", count: weak.count))
+        }
+        return result
+    }
+
+    /// 句子里是否存在没有被探究动词支配的弱疑问标记（如「我能不能发」里的「能不能」）。
+    private static func hasUngovernedWeakInterrogative(in text: String) -> Bool {
+        for weak in weakInterrogatives {
+            var searchStart = text.startIndex
+            while let range = text.range(of: weak, range: searchStart..<text.endIndex) {
+                let prefix = String(text[text.startIndex..<range.lowerBound])
+                let governed = inquiryVerbs.contains { prefix.contains($0) }
+                if !governed { return true }
+                searchStart = range.upperBound
+            }
+        }
+        return false
+    }
+
+    /// 单句判定：能否支撑一条待办；不能支撑时是「否定/未确定」还是「已完成」。
+    /// 规则从「整句只要出现任何标记就否决」收紧到按分句判断：
+    ///   - 强否定/撤回/取消/已完成 出现在句子里（任何分句）→ 整句不能作证据；
+    ///   - 弱疑问标记只有未被探究动词支配时才是否定（「确认是否…」是承诺，「能不能…？」是疑问）；
+    ///   - 明确第一人称承诺分句（含「我/咱」+ 肯定表述、无否定/已完成/软不确定）才算支撑；
+    ///   - 整句是疑问句（带问号或以「吗」结尾）不算承诺。
+    private static func sentenceVerdict(_ raw: String) -> (supportive: Bool, uncertain: Bool, completed: Bool) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return (false, false, false) }
+        let question = isQuestion(text)
+        let masked = maskedWeakInterrogatives(text)
+        let clauses = splitClauses(masked)
+        let hardNegative = clauses.contains { clause in
+            hardNegativeMarkers.contains { clause.contains($0) }
+        }
+        let completed = clauses.contains { clause in
+            completionMarkers.contains { clause.contains($0) }
+        }
+        let ungovernedWeak = hasUngovernedWeakInterrogative(in: text)
+        let supportive = !question && !hardNegative && !completed && !ungovernedWeak && clauses.contains { clause in
+            (clause.contains("我") || clause.contains("咱"))
+                && !softUncertaintyMarkers.contains { clause.contains($0) }
+                && affirmativeMarkers.contains { clause.contains($0) }
+        }
+        if supportive { return (true, false, false) }
+        if hardNegative || ungovernedWeak { return (false, true, false) }
+        if completed { return (false, false, true) }
+        return (false, false, false)
+    }
+
+    /// 整句层面是否含否定/未确定/软不确定（供外部判断，语义比旧版更少误伤「确认是否…」这类嵌套）。
     public static func isUncertainOrNegative(_ text: String) -> Bool {
-        uncertaintyMarkers.contains { text.contains($0) }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let masked = maskedWeakInterrogatives(trimmed)
+        let clauses = splitClauses(masked)
+        if clauses.contains(where: { clause in
+            hardNegativeMarkers.contains { clause.contains($0) }
+                || softUncertaintyMarkers.contains { clause.contains($0) }
+        }) { return true }
+        return hasUngovernedWeakInterrogative(in: trimmed)
     }
 
     public static func isCompleted(_ text: String) -> Bool {
-        completionMarkers.contains { text.contains($0) }
+        let masked = maskedWeakInterrogatives(text)
+        return splitClauses(masked).contains { clause in
+            completionMarkers.contains { clause.contains($0) }
+        }
     }
 
     public static func isQuestion(_ text: String) -> Bool {
@@ -252,17 +461,13 @@ public enum TopicEvidenceGuard {
         return trimmed.contains("？") || trimmed.contains("?") || trimmed.hasSuffix("吗")
     }
 
-    /// 这句话是否像一句明确的本人承诺/安排（不是疑问、否定、已完成或模棱两可）。
+    /// 这句话是否有明确的本人承诺/安排分句（不是疑问、否定、已完成或模棱两可）。
     ///
     /// R13：生产链路说话人统一是 `.unknown`，无法只靠 speaker 判断责任主体，
-    /// 因此必须有**明确第一人称**（「我/咱」）的承诺表述；「对方说明天回复」这类
+    /// 因此必须有**明确第一人称**（「我/咱」）的承诺分句；「对方说明天回复」这类
     /// 没有本人主语的句子不会被当作本人待办证据。
     public static func isSupportive(_ sentence: TranscriptSentence) -> Bool {
-        let text = sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return false }
-        guard text.contains("我") || text.contains("咱") else { return false }
-        if isUncertainOrNegative(text) || isCompleted(text) || isQuestion(text) { return false }
-        return affirmativeMarkers.contains { text.contains($0) }
+        sentenceVerdict(sentence.text).supportive
     }
 
     /// 去掉日期/数字表达后的中文双字片段，用来检查待办动作/对象与原话是否有对应内容。
@@ -300,13 +505,14 @@ public enum TopicEvidenceGuard {
         if evidence.allSatisfy(\.isOtherSpeaker) {
             return "证据全部来自对方，不能直接当作自己的待办"
         }
-        if evidence.contains(where: { isUncertainOrNegative($0.text) }) {
+        let verdicts = evidence.map { sentenceVerdict($0.text) }
+        if verdicts.contains(where: { $0.uncertain }) {
             return "证据里有否定或未确定（含撤回/拒绝）的表达"
         }
-        if evidence.contains(where: { isCompleted($0.text) }) {
+        if verdicts.contains(where: { $0.completed }) {
             return "证据表示已经完成或已处理，不是待办"
         }
-        guard evidence.contains(where: isSupportive) else {
+        guard verdicts.contains(where: { $0.supportive }) else {
             return "证据没有明确答应或安排要做这件事"
         }
         let combined = evidence.map(\.text).joined(separator: " ")
@@ -354,6 +560,85 @@ public enum TopicEvidenceGuard {
         }
         return nil
     }
+
+    // MARK: - 降级修复（模型内容多次校验不过时保留可用部分）
+
+    /// 把模型文本按分句拆开（保留词序，去掉空白）。
+    static func splitClauses(_ text: String) -> [String] {
+        let separators = CharacterSet(charactersIn: "，。；;！!？?,\n")
+        return text.components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// 修复一段模型文本，使其满足「非空、不超过 limit、其中的数字/时间 token 都能在原话找到」：
+    /// 1. 先丢掉含无依据 token 的分句（不修改原句中的数量/日期）；
+    /// 2. 超长时按完整分句累加截断（不把数字从中间切断）；
+    /// 3. 修不出来返回 nil，由调用方改用原话摘录。
+    public static func repairedText(_ text: String, limit: Int, sentences: [TranscriptSentence]) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let effective = max(1, limit)
+        let clauses = splitClauses(trimmed).filter {
+            unsupportedSummaryToken(title: $0, summary: "", sentences: sentences) == nil
+        }
+        guard !clauses.isEmpty else { return nil }
+        var joined = ""
+        for clause in clauses {
+            let candidate = joined.isEmpty ? clause : joined + "，" + clause
+            if candidate.count <= effective {
+                joined = candidate
+            } else if joined.isEmpty {
+                return nil
+            } else {
+                break
+            }
+        }
+        guard !joined.isEmpty,
+              unsupportedSummaryToken(title: joined, summary: "", sentences: sentences) == nil else {
+            return nil
+        }
+        return joined
+    }
+
+    /// 原话摘录：按顺序拼接原句，总长不超过 limit（第一句就超长时按 token 安全前缀截取）。
+    /// 摘录只含原话文字，必然能通过「摘要不得出现原话没有的数字/时间」校验。
+    public static func excerpt(from sentences: [TranscriptSentence], limit: Int) -> String {
+        let effective = max(1, limit)
+        var result = ""
+        for sentence in sentences {
+            let text = sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            let candidate = result.isEmpty ? text : result + " " + text
+            if candidate.count <= effective {
+                result = candidate
+                continue
+            }
+            if result.isEmpty {
+                let prefix = tokenSafePrefix(of: text, limit: effective)
+                result = prefix.isEmpty ? "（原话略）" : prefix
+            }
+            break
+        }
+        return result.isEmpty ? "（原话略）" : result
+    }
+
+    /// 截取不超过 limit 的前缀，且截出来的数字/时间 token 不能在原句边界上改变含义
+    /// （例如「15万」不能截成「1」后被当成原话里没有的数字）。
+    static func tokenSafePrefix(of text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        var length = min(limit, text.count)
+        while length > 0 {
+            let prefix = String(text.prefix(length))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty,
+               semanticTokens(in: prefix).allSatisfy({ containsSemanticToken($0, in: text) }) {
+                return prefix
+            }
+            length -= 1
+        }
+        return ""
+    }
 }
 
 private extension TranscriptSentence {
@@ -367,7 +652,8 @@ private extension TranscriptSentence {
 public enum TopicDigestValidator {
 
     /// 当前算法版本。算法语义变化时递增；旧版本 digest 一律视为过期（R14）。
-    public static let currentAlgorithmVersion = 2
+    /// v3：两阶段整理（逐句标签分段 → 逐话题生成内容），单次整篇草稿的输出契约作废。
+    public static let currentAlgorithmVersion = 3
 
     public static func validate(
         draft: TopicDigestDraft,
@@ -768,6 +1054,8 @@ public struct TopicDigestBudget: Equatable {
     public var reservedFeedbackCharacters: Int
 
     public init(
+        // 真机实测：窗口/话题原话提示到 6000 字级时 KV cache 显著增长（peak > 3GB）被系统 signal 9 回收；
+        // 3200 时每窗约 10 句、提示 ~1500 字、peak ≈ 2.8–3.0GB，可在手机上稳定完成。
         maxWindowCharacters: Int = 3200,
         maxSentencesPerWindow: Int = 40,
         overlapSentences: Int = 2,
@@ -836,7 +1124,9 @@ public enum TopicDigestPrompt {
         budget: TopicDigestBudget = TopicDigestBudget()
     ) -> Int {
         let notesChars = notes.reduce(0) { $0 + $1.count + 3 }
-        return systemInstructions.count
+        // 两阶段整理每次请求只带「分段」或「单话题内容」其中一套系统指令，取较长者计入预算（N05）。
+        let systemChars = max(segmentationSystemInstructions.count, contentSystemInstructions.count)
+        return systemChars
             + max(0, budget.reservedOutputCharacters)
             + max(0, budget.reservedFeedbackCharacters)
             + notesChars
@@ -922,6 +1212,226 @@ public enum TopicDigestPrompt {
         )
     }
 
+    // MARK: - 两阶段整理提示词（v3）
+
+    /// 用户提示词中的阶段标记：便于测试/假模型与日志区分「逐句分段」与「单话题内容」。
+    public static let segmentationMarker = "【任务：逐句标注话题归属】"
+    public static let contentMarker = "【任务：为这个话题生成标题、摘要与待办】"
+
+    /// 阶段一系统指令：每句只给一个标签（N 新话题 / K 继续 / I 忽略）。
+    /// 3 个单字母标签的受约束输出让「连续、不重不漏」成为结构保证，而不是靠模型一次性写长 JSON 编号。
+    public static let segmentationSystemInstructions = """
+    你是 Athos 的对话整理助手。用户会给出一场聊天按时间顺序排列的原话，每句都有唯一编号 [S1]、[S2]…，每次输入都从 S1 重新编号。
+    你的唯一任务：给每一句标注它在话题上的归属，每句恰好一个标签：
+    - "N"：开启一个新话题。这句话开始一件新的事情（新的目标、对象、决定或安排），或者前面的话题已经结束、现在谈到另一件事。
+    - "K"：继续前一个话题。这句话仍在讨论同一件具体事情：补充信息、回答、确认、修改、撤回、改期、延续安排都算继续。
+    - "I"：忽略。寒暄、问候、语气词、单纯附和（嗯、好的、收到）、玩笑、与任何事项无关的闲话。
+    判断规则：
+    1. 标签数量必须等于输入句子数，按句子顺序一一对应，不能遗漏、重复或调换顺序。
+    2. 第一句如果已在谈正事就标 "N"；话题开始前若只有寒暄可标 "I"。
+    3. 同一件具体事情连续讨论只算一个话题：不要因为换了说话人、中间夹了「嗯/好的/行」或把一件事分几步说就标 "N"。
+    4. 同一件事被别的事情打断、之后又回来继续：回来后标 "N"（作为新时段的新话题）。
+    5. 宁可将同一目标下的相关安排合在一个话题，也不要每句都开新话题；但不同对象、不同目标的两件事不要合并。
+    6. 判断某句是继续还是新话题，看它是否在推进同一件具体事情；单纯回应、确认前一句用 "K"，纯附和可用 "I"。
+    只输出符合 JSON Schema 的 JSON，不要解释或 Markdown。
+    """
+
+    /// 阶段二系统指令：只针对一个小话题生成标题、摘要、待办。
+    public static let contentSystemInstructions = """
+    你是 Athos 的对话整理助手。用户会给你一个话题对应的连续原话，每句有唯一编号 [S1]、[S2]…（每次输入从 S1 重新编号）。请为这个话题生成标题、摘要与待办：
+    1. title：简洁、具体的标题（不超过 20 个汉字），说明这个话题实际谈了什么，不要「关于某事的讨论」这类空泛标题。
+    2. summary：1–3 句摘要（不超过 120 个汉字），只写这些原话能支持的事实。原话里没有出现的数字、日期、数量、人名一律不写、不推算、不统计；只写原话正文里说过的时间（如「明天下午三点」「周五之前」），不要写录音日期或时间戳；区分已确定和未确定的事。
+    3. actionItems：只列本人（「我/咱」）明确答应或安排要做、且尚未完成的事。对方说的话、提问、请求、否定、撤回、取消、未确定、已完成的事都不是待办；没有待办就输出空数组 []。对方明确答应的事不要写成本人的待办。
+       - text：待办正文（不超过 40 个汉字），尽量沿用原话里的说法，主体是本人时用「我」，不要改写时间或数量；
+       - evidenceSentenceIDs：支撑这条待办的原话编号（只能引用本次输入里的编号）；
+       - deadlineText：原话正文里明确说出的期限（没有就不写这个字段），照抄原话正文里的时间说法（如「周五」「明天下午三点」）；不要用任何日期时间戳或自行推断的日期。
+    4. 同一件事后文修改、撤回、取消或改期时，以后面的话为准：不保留已撤回或已取消的待办，摘要反映最新结论。
+    5. 如果给了【补充要求】，它仅用于理解上下文（例如跨天承接、修改或撤回）；不要为其中的原话生成待办，也不要把其中未在本话题原话出现的内容写进摘要。
+    6. 只输出符合 JSON Schema 的 JSON，不要输出解释或 Markdown 代码块。
+    """
+
+    /// 阶段二 JSON Schema：标题、摘要、待办数组（每项必须有正文与证据编号；期限可选）。
+    public static let contentJSONSchema = """
+    {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"},
+        "actionItems": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "text": {"type": "string"},
+              "evidenceSentenceIDs": {"type": "array", "items": {"type": "string"}},
+              "deadlineText": {"type": "string"}
+            },
+            "required": ["text", "evidenceSentenceIDs"]
+          }
+        }
+      },
+      "required": ["title", "summary", "actionItems"]
+    }
+    """
+
+    /// 阶段一 JSON Schema：固定长度的标签数组，元素只能是 N / K / I。
+    public static func segmentationJSONSchema(count: Int) -> String {
+        let n = max(0, count)
+        return """
+        {
+          "type": "object",
+          "properties": {
+            "labels": {
+              "type": "array",
+              "items": {"type": "string", "enum": ["N", "K", "I"]},
+              "minItems": \(n),
+              "maxItems": \(n)
+            }
+          },
+          "required": ["labels"]
+        }
+        """
+    }
+
+    private static func numberedLines(
+        for sentences: [TranscriptSentence],
+        calendar: Calendar,
+        includeTimestamp: Bool = true
+    ) -> String {
+        sentences.enumerated().map { index, sentence in
+            let speaker = sentence.speaker.displayName
+            let text = sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if includeTimestamp {
+                let stamp = timeFormatter(for: sentence, fallback: calendar).string(from: sentence.wallTime)
+                return "[\(shortID(at: index))] \(stamp) \(speaker)：\(text)"
+            }
+            return "[\(shortID(at: index))] \(speaker)：\(text)"
+        }.joined(separator: "\n")
+    }
+
+    private static func commonSections(
+        sentences: [TranscriptSentence],
+        extraInstructions: String?,
+        completenessNotes: [String],
+        feedback: String?
+    ) -> [String] {
+        var sections: [String] = []
+        let zones = Set(sentences.compactMap(\.timeZoneID)).sorted()
+        if !zones.isEmpty {
+            sections.append("【采集时区】\(zones.joined(separator: "、"))；原话中的「明天/周五」等相对时间按录音采集时的时区与日期解释。")
+        }
+        if let extraInstructions, !extraInstructions.isEmpty {
+            sections.append("【补充要求】\n\(extraInstructions)")
+        }
+        if !completenessNotes.isEmpty {
+            sections.append("【完整性提示】\n" + completenessNotes.map { "· \($0)" }.joined(separator: "\n"))
+        }
+        if let feedback, !feedback.isEmpty {
+            sections.append("【上次输出问题】\(feedback)\n请修正后只输出符合要求的 JSON。")
+        }
+        return sections
+    }
+
+    /// 阶段一用户提示：原话 + 明确要求输出恰好 N 个标签。
+    public static func segmentationUserPrompt(
+        sentences: [TranscriptSentence],
+        calendar: Calendar = .current,
+        completenessNotes: [String] = [],
+        feedback: String? = nil,
+        extraInstructions: String? = nil
+    ) -> String {
+        var sections: [String] = []
+        sections.append(
+            "\(segmentationMarker)\n共 \(sentences.count) 句，请按顺序给出恰好 \(sentences.count) 个标签（\"N\" 新话题开始 / \"K\" 继续前一个话题 / \"I\" 忽略寒暄或语气）：\n"
+                + numberedLines(for: sentences, calendar: calendar)
+        )
+        sections.append(contentsOf: commonSections(
+            sentences: sentences,
+            extraInstructions: extraInstructions,
+            completenessNotes: completenessNotes,
+            feedback: feedback
+        ))
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// 阶段二用户提示：只给本话题的原话（短编号从 S1 重新开始）。
+    public static func contentUserPrompt(
+        sentences: [TranscriptSentence],
+        calendar: Calendar = .current,
+        completenessNotes: [String] = [],
+        feedback: String? = nil,
+        extraInstructions: String? = nil
+    ) -> String {
+        var sections: [String] = []
+        // 内容阶段只给说话人与原话正文，不给每行的日期时间戳：
+        // 否则小模型会把提示行开头的时间当成「期限」抄进 deadlineText（原话里并不存在）。
+        sections.append(
+            "\(contentMarker)\n共 \(sentences.count) 句原话：\n"
+                + numberedLines(for: sentences, calendar: calendar, includeTimestamp: false)
+        )
+        sections.append(contentsOf: commonSections(
+            sentences: sentences,
+            extraInstructions: extraInstructions,
+            completenessNotes: completenessNotes,
+            feedback: feedback
+        ))
+        return sections.joined(separator: "\n\n")
+    }
+
+    private struct SegmentationDraft: Codable {
+        var labels: [String]
+    }
+
+    /// 解析逐句标签并做确定性校验：数量必须与句子数一致，取值只能是 N / K / I（归一化大写）。
+    public static func parseSegmentation(from raw: String, expectedCount: Int) throws -> [String] {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let object: String
+        do {
+            object = try extractFirstObject(from: text)
+        } catch let error as TopicDigestParseError {
+            throw error
+        } catch {
+            throw TopicDigestParseError.invalidJSON("无法读取 JSON 对象")
+        }
+        let decoded: SegmentationDraft
+        do {
+            decoded = try JSONDecoder().decode(SegmentationDraft.self, from: Data(object.utf8))
+        } catch {
+            throw TopicDigestParseError.invalidJSON("缺少 labels 数组")
+        }
+        let labels = decoded.labels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+        guard labels.count == expectedCount else {
+            throw TopicDigestParseError.invalidJSON(
+                "labels 数量 \(labels.count) 与句子数 \(expectedCount) 不一致"
+            )
+        }
+        for label in labels where !["N", "K", "I"].contains(label) {
+            throw TopicDigestParseError.invalidJSON("出现未知标签 \(label)")
+        }
+        return labels
+    }
+
+    /// 解析阶段二输出（标题 / 摘要 / 待办）。
+    public static func parseContent(from raw: String) throws -> TopicContentDraft {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            var body = text
+            if let firstNewline = body.firstIndex(of: "\n") {
+                body = String(body[body.index(after: firstNewline)...])
+            }
+            if let fence = body.range(of: "```", options: .backwards) {
+                body = String(body[..<fence.lowerBound])
+            }
+            return try parseContent(from: body.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let object = try extractFirstObject(from: text)
+        do {
+            return try JSONDecoder().decode(TopicContentDraft.self, from: Data(object.utf8))
+        } catch {
+            throw TopicDigestParseError.invalidJSON("话题内容缺少 title/summary/actionItems 或字段类型不符")
+        }
+    }
+
     /// 严格顶层对象解析：从说明文字里找到第一个完整、字符串感知的 JSON 对象。
     /// 花括号出现在字符串里或前后有多余内容时不会截错（R14）。
     public static func parseDraft(from raw: String) throws -> TopicDigestDraft {
@@ -994,7 +1504,18 @@ public enum TopicDigestParseError: Error, Equatable {
 /// 都通过同一「系统指令 + 用户输入 → 原始文本」接口接入，业务侧只依赖本协议。
 public protocol TopicLanguageModel {
     var modelID: String { get }
+    /// 原始文本生成（兼容旧的一次性草稿接口与测试假模型）。
     func complete(system: String, user: String) async throws -> String
+    /// 带 JSON Schema 的生成：`jsonSchema` 非 nil 时，输出必须符合该 Schema。
+    /// 支持约束解码的客户端（本机 MLX）据此保证结构合法；其余客户端可忽略 Schema。
+    func complete(system: String, user: String, jsonSchema: String?) async throws -> String
+}
+
+public extension TopicLanguageModel {
+    /// 默认忽略 Schema，退化为普通生成（Foundation Models、测试假模型）。
+    func complete(system: String, user: String, jsonSchema: String?) async throws -> String {
+        try await complete(system: system, user: user)
+    }
 }
 
 public enum TopicDigestServiceError: Error, Equatable {
@@ -1006,11 +1527,63 @@ public enum TopicDigestServiceError: Error, Equatable {
     case invalidInput(sentenceID: String, reason: String)
 }
 
-/// 从句子生成经过证据校验的话题整理结果。
+/// 从句子生成经过证据校验的话题整理结果（v3 两阶段整理）。
 ///
-/// 长输入按字符预算切成有重叠的窗口，逐窗调用模型、校验并映射回真实句子 ID，
-/// 再按重叠句子合并跨窗口的同一话题，最后对全部句子做一次总校验（R05）。
+/// 为什么不再「一次生成整篇结构化草稿」：
+/// 4B 级端侧模型同时完成「分段 + 标题 + 摘要 + 待办 + 全局句子编号」时，任何一个局部失误
+/// （重复编号、跨段、写错一个数字）都会让整篇结果被校验拒绝；而整篇失败后每次都从头重试，
+/// 长录音永远停留在「正在整理」。
+///
+/// 现在的做法把结构决策和语义内容拆开：
+///   阶段一（逐句分段）：模型只对每一句输出一个单字母标签（N 新话题 / K 继续 / I 忽略），
+///     配合 JSON Schema 约束解码与确定性归一化，**连续性、不重不漏由构造保证**；
+///   阶段二（单话题内容）：对每个话题只用该话题的原话生成标题、摘要与待办，
+///     逐话题校验，个别不合格只影响该话题（重试 → 保留可用部分 / 原话摘录降级）。
+/// 跨窗口合并只做确定性的按重叠句并组；不再调用模型做「整体/分组核定」。
 public enum TopicDigestService {
+
+    /// 整理进度回报（阶段 + 计数），供界面显示当前在做什么。
+    public typealias ProgressHandler = @Sendable (String) -> Void
+
+    /// 单话题内容的中间形态（证据编号已映射回真实句子 ID）。
+    struct MappedTopicContent {
+        var title: String
+        var summary: String
+        var actions: [TopicActionDraft]
+    }
+
+    struct PartitionMergeResult: Equatable {
+        var groups: [[String]]
+        var boundaryConflict: Bool
+    }
+
+    /// 整理断点：本机模型整理一天可能数分钟，期间 App 被挂起/回收时从已完成的部分继续，
+    /// 不把整天的分段与内容生成重做一遍。调用方按「日期 + 输入指纹 + 算法版本 + 模型」决定是否采用。
+    public struct OrganizeCheckpoint: Codable, Equatable {
+        public struct Topic: Codable, Equatable {
+            public var sentenceIDs: [String]
+            public var draft: TopicDraft
+            public var notes: [String]
+
+            public init(sentenceIDs: [String], draft: TopicDraft, notes: [String]) {
+                self.sentenceIDs = sentenceIDs
+                self.draft = draft
+                self.notes = notes
+            }
+        }
+
+        /// 已完成的窗口分段结果（窗口顺序）
+        public var partitions: [[[String]]]
+        /// 已完成的话题内容（按合并后的分组 `sentenceIDs` 对应）
+        public var topics: [Topic]
+
+        public init(partitions: [[[String]]] = [], topics: [Topic] = []) {
+            self.partitions = partitions
+            self.topics = topics
+        }
+    }
+
+    public typealias CheckpointHandler = @Sendable (OrganizeCheckpoint) -> Void
 
     public static func organize(
         sentences: [TranscriptSentence],
@@ -1020,7 +1593,10 @@ public enum TopicDigestService {
         calendar: Calendar = .current,
         budget: TopicDigestBudget = TopicDigestBudget(),
         extraInstructions: String? = nil,
-        contextFingerprint: String? = nil
+        contextFingerprint: String? = nil,
+        progress: ProgressHandler? = nil,
+        checkpoint: OrganizeCheckpoint? = nil,
+        onCheckpoint: CheckpointHandler? = nil
     ) async throws -> ConversationDigest {
         guard !sentences.isEmpty else { throw TopicDigestError.emptyTopics }
         // N01：入口统一校验唯一性与输入合法性，避免跨窗合并时重复键崩溃；同时显式要求时间顺序。
@@ -1051,10 +1627,70 @@ public enum TopicDigestService {
         let notes = Array(Set(sessionStatuses.compactMap(\.note))).sorted()
         let statusFingerprint = TopicDigestFingerprint.make(statuses: sessionStatuses)
         let windows = makeWindows(sentences: sentences, budget: budget, notes: notes)
-        var windowDigests: [ConversationDigest] = []
-        for window in windows {
-            let digest = try await organizeWindow(
+
+        // 阶段一：逐窗逐句标注（N / K / I）。结构由约束解码 + 确定性归一化保证。
+        // 断点：只采用与当前窗口 id 集合一致、不重不漏的已完成分段；任一段不合法就丢弃它及其后的断点。
+        var saved = OrganizeCheckpoint()
+        if let checkpoint {
+            let attempted = min(checkpoint.partitions.count, windows.count)
+            for index in 0..<attempted {
+                let window = windows[index]
+                let groups = checkpoint.partitions[index]
+                let windowIDs = Set(window.map(\.id))
+                let flat = groups.flatMap { $0 }
+                let valid = !groups.contains(where: { $0.isEmpty })
+                    && flat.allSatisfy { windowIDs.contains($0) }
+                    && Set(flat).count == flat.count
+                guard valid else { break }
+                saved.partitions.append(groups)
+            }
+            // 分段断点被截断过（或不完整）：之前基于旧分段生成的话题内容可能对不上合并结果，一律不用
+            if saved.partitions.count == attempted && attempted > 0 {
+                saved.topics = checkpoint.topics
+            }
+        }
+        let resumedPartitionCount = saved.partitions.count
+        let resumedTopics = saved.topics
+        progress?("正在切分话题：共 \(windows.count) 段原话")
+        for (index, window) in windows.enumerated() {
+            if index < resumedPartitionCount { continue }
+            progress?("正在切分话题（\(index + 1)/\(windows.count)）")
+            let groups = try await segmentWindow(
                 window,
+                allNotes: notes,
+                model: model,
+                calendar: calendar,
+                budget: budget,
+                extraInstructions: extraInstructions
+            )
+            saved.partitions.append(groups)
+            onCheckpoint?(saved)
+        }
+        let partitions = saved.partitions
+
+        // 确定性合并：共享重叠句的话题并成一个；边界争议时保守保留并提示复核。
+        progress?("正在合并跨段时间线")
+        let merged = mergePartitions(sentences: sentences, partitions: partitions)
+        var reviewNotes: [String] = []
+        if merged.boundaryConflict {
+            reviewNotes.append("跨段话题边界存在争议，已按时间就近保留不同话题，请复核")
+        }
+
+        // 阶段二：每个话题独立生成内容、独立校验、独立降级。
+        var topicDrafts: [TopicDraft] = []
+        let total = merged.groups.count
+        for (index, ids) in merged.groups.enumerated() {
+            // 断点复用：合并分组与已完成话题的句子 id 完全一致（且内容曾通过单话题校验）
+            if let done = resumedTopics.first(where: { $0.sentenceIDs == ids }) {
+                reviewNotes.append(contentsOf: done.notes)
+                topicDrafts.append(done.draft)
+                continue
+            }
+            progress?("正在整理话题（\(index + 1)/\(total)）")
+            let group = orderedSentences(ids, in: sentences)
+            let (draft, topicNotes) = try await makeTopic(
+                group,
+                ordinal: index + 1,
                 allNotes: notes,
                 model: model,
                 algorithmVersion: algorithmVersion,
@@ -1062,92 +1698,531 @@ public enum TopicDigestService {
                 budget: budget,
                 extraInstructions: extraInstructions
             )
-            windowDigests.append(digest)
+            reviewNotes.append(contentsOf: topicNotes)
+            topicDrafts.append(draft)
+            saved.topics.append(OrganizeCheckpoint.Topic(sentenceIDs: ids, draft: draft, notes: topicNotes))
+            onCheckpoint?(saved)
         }
-        let mergeResult = merge(windowDigests: windowDigests, sentences: sentences)
-        var reviewNotes: [String] = []
-        let needsConsolidation = windowDigests.count > 1
-            && (!mergeResult.multiWindowSentenceSets.isEmpty || mergeResult.boundaryConflict)
-        if needsConsolidation {
-            let fullChars = sentences.reduce(0) { $0 + TopicDigestPrompt.lineCharacterCount(for: $1, budget: budget) }
-            let fullRequestChars = fullChars + TopicDigestPrompt.requestOverheadCharacters(notes: notes, budget: budget)
-            if fullRequestChars <= max(1, budget.maxConsolidationCharacters) {
-                // N03：整体最终语义核定——以全部原话 + 初步窗口结果为输入，重新生成最终结论
-                let instructions = consolidationInstructions(
-                    draft: mergeResult.draft,
-                    boundaryConflict: mergeResult.boundaryConflict,
-                    sentences: sentences,
-                    extra: extraInstructions,
-                    basis: "同一场对话跨多个窗口得到的初步整理结果"
+
+        let covered = Set(merged.groups.flatMap { $0 })
+        let ignored = sentences.map(\.id).filter { !covered.contains($0) }
+        let finalDraft = TopicDigestDraft(
+            topics: topicDrafts,
+            ignoredSentenceIDs: ignored.isEmpty ? nil : ignored
+        )
+        progress?("正在校验整理结果")
+        return try validateDraft(
+            finalDraft,
+            sentences: sentences,
+            algorithmVersion: algorithmVersion,
+            modelID: model.modelID,
+            sessionStatusFingerprint: statusFingerprint,
+            reviewNotes: reviewNotes,
+            contextFingerprint: contextFingerprint
+        )
+    }
+
+    // MARK: - 阶段一：逐句分段
+
+    private static func segmentWindow(
+        _ window: [TranscriptSentence],
+        allNotes: [String],
+        model: TopicLanguageModel,
+        calendar: Calendar,
+        budget: TopicDigestBudget,
+        extraInstructions: String?
+    ) async throws -> [[String]] {
+        let maxAttempts = max(1, budget.maxAttempts)
+        let schema = TopicDigestPrompt.segmentationJSONSchema(count: window.count)
+        var feedback: String?
+        var lastError: TopicDigestServiceError = .generationFailed("模型没有返回话题标签")
+        for attempt in 1...maxAttempts {
+            let user = TopicDigestPrompt.segmentationUserPrompt(
+                sentences: window,
+                calendar: calendar,
+                completenessNotes: allNotes,
+                feedback: feedback,
+                extraInstructions: extraInstructions
+            )
+            let raw: String
+            do {
+                raw = try await model.complete(
+                    system: TopicDigestPrompt.segmentationSystemInstructions,
+                    user: user,
+                    jsonSchema: schema
                 )
-                do {
-                    let digest = try await organizeWindow(
-                        sentences,
-                        allNotes: notes,
-                        model: model,
-                        algorithmVersion: algorithmVersion,
-                        calendar: calendar,
-                        budget: budget,
-                        extraInstructions: instructions
-                    )
-                    return ConversationDigest(
-                        id: digest.id,
-                        algorithmVersion: digest.algorithmVersion,
-                        modelID: digest.modelID,
-                        topics: digest.topics,
-                        ignoredSentenceIDs: digest.ignoredSentenceIDs,
-                        sourceFingerprint: digest.sourceFingerprint,
-                        createdAt: digest.createdAt,
-                        sessionStatusFingerprint: statusFingerprint,
-                        reviewNotes: digest.reviewNotes,
-                        contextFingerprint: contextFingerprint
-                    )
-                } catch let error as TopicDigestServiceError {
-                    if mergeResult.boundaryConflict {
-                        // N02：无法确认边界时保留不同话题并显式提示复核，不强行合并
-                        reviewNotes.append("跨窗口话题边界未能通过模型重新确认，已保留不同话题，请复核")
-                    } else {
-                        throw error
-                    }
+            } catch {
+                lastError = .generationFailed(error.localizedDescription)
+                feedback = "上一次生成失败，请按格式输出恰好 \(window.count) 个标签的 JSON"
+                if attempt == maxAttempts { throw lastError }
+                continue
+            }
+            do {
+                let labels = try TopicDigestPrompt.parseSegmentation(from: raw, expectedCount: window.count)
+                // 全为 I 是合法的「这一窗全是寒暄/噪声」：这些句子进入 ignoredSentenceIDs（R14 允许空话题），
+                // 不能因此让整天失败。真机 12/15 曾有窗口被模型全标 I，重试 3 次整日判失败。
+                let topics = try topicGroups(from: labels, window: window, budget: budget)
+                #if DEBUG
+                let covered = topics.reduce(0) { $0 + $1.count }
+                LinkLog.write("话题：分段完成 \(window.count) 句 → \(topics.count) 个话题（忽略 \(window.count - covered) 句，第 \(attempt) 次通过）")
+                #endif
+                return topics
+            } catch let error as TopicDigestParseError {
+                lastError = .parsing(error)
+                feedback = "上一次的标签不符合要求：请为这 \(window.count) 句按顺序各给一个标签（\"N\"/\"K\"/\"I\"），标签数量必须等于句子数"
+                #if DEBUG
+                let sample = raw.prefix(160).replacingOccurrences(of: "\n", with: "⏎")
+                LinkLog.write("话题：分段输出不符（\(raw.count) 字，\(error)）开头：\(sample)")
+                #endif
+            } catch let error as TopicDigestError {
+                lastError = .validation(error)
+                feedback = describe(error, shortID: { shortID(for: $0, in: window) })
+            }
+            if attempt == maxAttempts { throw lastError }
+        }
+        throw lastError
+    }
+
+    /// 把逐句标签确定性归一化为话题分组（结构保证：每个话题是按时间连续的一段，句子不重不漏）：
+    ///   - `N` 开启新话题（若前面没有话题则直接开始）；`K` 延续当前话题（前面还没有话题时视为开启）；
+    ///   - `I` 忽略该句（不进入任何话题；话题遇到 `I` 后继续用 `K` 仍属于同一话题，中间被忽略的句子
+    ///     在校验器里允许作为寒暄跳过）；
+    ///   - 话题数超过 `maxTopicsPerWindow` 时，把相邻句数最少的一对合并，直到不超上限。
+    static func topicGroups(
+        from labels: [String],
+        window: [TranscriptSentence],
+        budget: TopicDigestBudget
+    ) throws -> [[String]] {
+        guard labels.count == window.count else {
+            throw TopicDigestParseError.invalidJSON("labels 数量 \(labels.count) 与句子数 \(window.count) 不一致")
+        }
+        var groups: [[String]] = []
+        var current: [String] = []
+        for (index, rawLabel) in labels.enumerated() {
+            let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let id = window[index].id
+            switch label {
+            case "N":
+                if !current.isEmpty {
+                    groups.append(current)
+                    current = []
                 }
-            } else {
-                // 超长输入：对跨窗口话题分组做最终语义核定（原始窗口结果保留为输入）
-                do {
-                    let consolidated = try await consolidateGroups(
-                        draft: mergeResult.draft,
-                        groups: mergeResult.multiWindowSentenceSets,
-                        sentences: sentences,
-                        notes: notes,
-                        model: model,
-                        algorithmVersion: algorithmVersion,
-                        calendar: calendar,
-                        budget: budget,
-                        extra: extraInstructions
-                    )
-                    reviewNotes.append("长对话跨窗口话题已分组重新核定")
-                    return try validateDraft(
-                        consolidated, sentences: sentences, algorithmVersion: algorithmVersion,
-                        modelID: model.modelID, sessionStatusFingerprint: statusFingerprint,
-                        reviewNotes: reviewNotes, contextFingerprint: contextFingerprint
-                    )
-                } catch {
-                    if mergeResult.boundaryConflict {
-                        reviewNotes.append("跨窗口话题边界未能确认，已保留不同话题，请复核")
-                    } else {
-                        throw error
-                    }
+                current = [id]
+            case "K":
+                if current.isEmpty {
+                    current = [id]
+                } else {
+                    current.append(id)
+                }
+            case "I":
+                continue
+            default:
+                throw TopicDigestParseError.invalidJSON("出现未知标签 \(rawLabel)")
+            }
+        }
+        if !current.isEmpty { groups.append(current) }
+
+        let cap = max(1, budget.maxTopicsPerWindow)
+        while groups.count > cap {
+            var bestIndex = 0
+            var bestCount = Int.max
+            for index in 0..<(groups.count - 1) {
+                let count = groups[index].count + groups[index + 1].count
+                if count < bestCount {
+                    bestCount = count
+                    bestIndex = index
+                }
+            }
+            groups[bestIndex].append(contentsOf: groups[bestIndex + 1])
+            groups.remove(at: bestIndex + 1)
+        }
+        return groups
+    }
+
+    /// 把各窗口的分段结果合并为全局话题分组。
+    ///
+    /// 相邻窗口有重叠句：两个话题只要有共享的句子就视为同一话题并合并；若某个窗口的话题同时命中
+    /// 多个已有话题（边界争议），不强行合并它们，只把未覆盖的新句子按与原话题的时间距离就近归入，
+    /// 并置 `boundaryConflict`。最后做一次确定性修复：若某话题的句子之间夹着别的话题的句子，
+    /// 按断点把该话题拆开（被忽略的句子不算断点），保证最终分组一定连续。
+    static func mergePartitions(
+        sentences: [TranscriptSentence],
+        partitions: [[[String]]]
+    ) -> PartitionMergeResult {
+        var order: [String: Int] = [:]
+        for (index, sentence) in sentences.enumerated() where order[sentence.id] == nil {
+            order[sentence.id] = index
+        }
+        let idByPosition = sentences.map(\.id)
+        struct Group {
+            var ids: Set<String>
+            var first: Int
+            var last: Int
+        }
+        var groups: [Group] = []
+        var boundaryConflict = false
+
+        func span(of ids: Set<String>) -> (Int, Int) {
+            let positions = ids.compactMap { order[$0] }
+            return (positions.min() ?? Int.max, positions.max() ?? -1)
+        }
+        func distance(from position: Int, to group: Group) -> Int {
+            if position < group.first { return group.first - position }
+            if position > group.last { return position - group.last }
+            return 0
+        }
+
+        for topics in partitions {
+            for topicIDs in topics where !topicIDs.isEmpty {
+                let incoming = Set(topicIDs)
+                let matches = groups.indices.filter { !groups[$0].ids.isDisjoint(with: incoming) }
+                if matches.isEmpty {
+                    let (first, last) = span(of: incoming)
+                    groups.append(Group(ids: incoming, first: first, last: last))
+                    continue
+                }
+                if matches.count == 1 {
+                    let index = matches[0]
+                    groups[index].ids.formUnion(incoming)
+                    let (first, last) = span(of: groups[index].ids)
+                    groups[index].first = first
+                    groups[index].last = last
+                    continue
+                }
+                // N02：一个话题同时命中多个已有话题 → 不强行合并，未覆盖句子按时间距离就近归入
+                boundaryConflict = true
+                var covered = Set<String>()
+                for index in matches { covered.formUnion(groups[index].ids) }
+                for id in topicIDs where !covered.contains(id) {
+                    guard let position = order[id] else { continue }
+                    let best = matches.min {
+                        distance(from: position, to: groups[$0]) < distance(from: position, to: groups[$1])
+                    } ?? matches[0]
+                    groups[best].ids.insert(id)
+                }
+                for index in matches {
+                    let (first, last) = span(of: groups[index].ids)
+                    groups[index].first = first
+                    groups[index].last = last
                 }
             }
         }
-        if mergeResult.boundaryConflict {
-            reviewNotes.append("跨窗口话题边界存在争议，已保守保留不同话题，请复核")
+
+        // 安全修复：某话题的句子之间若夹着别的话题的句子，按断点拆成多个连续话题（忽略句不算断点）
+        var owner: [Int: Int] = [:]
+        for (index, group) in groups.enumerated() {
+            for id in group.ids {
+                if let position = order[id] { owner[position] = index }
+            }
         }
-        return try validateDraft(
-            mergeResult.draft, sentences: sentences, algorithmVersion: algorithmVersion,
-            modelID: model.modelID, sessionStatusFingerprint: statusFingerprint,
-            reviewNotes: reviewNotes, contextFingerprint: contextFingerprint
+        var finalGroups: [[String]] = []
+        for (index, group) in groups.enumerated() {
+            let positions = group.ids.compactMap { order[$0] }.sorted()
+            guard !positions.isEmpty else { continue }
+            var run: [Int] = [positions[0]]
+            func flush() {
+                guard !run.isEmpty else { return }
+                finalGroups.append(run.map { idByPosition[$0] })
+                run = []
+            }
+            for position in positions.dropFirst() {
+                let previous = run.last ?? position
+                if position > previous + 1 {
+                    var blockedByOtherTopic = false
+                    for middle in (previous + 1)..<position
+                    where owner[middle] != nil && owner[middle] != index {
+                        blockedByOtherTopic = true
+                        break
+                    }
+                    if blockedByOtherTopic {
+                        flush()
+                        boundaryConflict = true
+                    }
+                }
+                run.append(position)
+            }
+            flush()
+        }
+        let ordered = finalGroups
+            .map { ids -> ([String], Int) in
+                (ids, ids.compactMap { order[$0] }.min() ?? Int.max)
+            }
+            .sorted { $0.1 < $1.1 }
+            .map { $0.0 }
+        return PartitionMergeResult(groups: ordered, boundaryConflict: boundaryConflict)
+    }
+
+    // MARK: - 阶段二：单话题内容
+
+    static func orderedSentences(_ ids: [String], in sentences: [TranscriptSentence]) -> [TranscriptSentence] {
+        let set = Set(ids)
+        return sentences.filter { set.contains($0.id) }
+    }
+
+    private static func makeTopic(
+        _ group: [TranscriptSentence],
+        ordinal: Int,
+        allNotes: [String],
+        model: TopicLanguageModel,
+        algorithmVersion: Int,
+        calendar: Calendar,
+        budget: TopicDigestBudget,
+        extraInstructions: String?
+    ) async throws -> (TopicDraft, [String]) {
+        let maxAttempts = max(1, budget.maxAttempts)
+        var feedback: String?
+        var lastError: TopicDigestServiceError = .generationFailed("模型没有返回话题内容")
+        var lastMapped: MappedTopicContent?
+
+        for attempt in 1...maxAttempts {
+            let user = TopicDigestPrompt.contentUserPrompt(
+                sentences: group,
+                calendar: calendar,
+                completenessNotes: allNotes,
+                feedback: feedback,
+                extraInstructions: extraInstructions
+            )
+            let raw: String
+            do {
+                raw = try await model.complete(
+                    system: TopicDigestPrompt.contentSystemInstructions,
+                    user: user,
+                    jsonSchema: TopicDigestPrompt.contentJSONSchema
+                )
+            } catch {
+                lastError = .generationFailed(error.localizedDescription)
+                feedback = "上一次生成失败，请按格式输出包含 title、summary、actionItems 的 JSON"
+                if attempt == maxAttempts {
+                    if lastMapped == nil { throw lastError }
+                    break
+                }
+                continue
+            }
+            do {
+                let parsed = try TopicDigestPrompt.parseContent(from: raw)
+                let mapped = mapContent(parsed, sentences: group)
+                lastMapped = mapped
+                try checkContentBudget(mapped, budget: budget)
+                let draft = makeTopicDraft(mapped, sentences: group)
+                _ = try validateSingle(
+                    draft,
+                    sentences: group,
+                    algorithmVersion: algorithmVersion,
+                    modelID: model.modelID
+                )
+                #if DEBUG
+                if attempt > 1 {
+                    LinkLog.write("话题：第 \(ordinal) 个话题第 \(attempt) 次生成通过校验")
+                }
+                #endif
+                return (draft, [])
+            } catch let error as TopicDigestParseError {
+                lastError = .parsing(error)
+                feedback = "输出不是符合要求的 JSON：请只输出包含 title、summary、actionItems 的 JSON 对象"
+                #if DEBUG
+                let sample = raw.prefix(200).replacingOccurrences(of: "\n", with: "⏎")
+                LinkLog.write("话题：第 \(ordinal) 个话题内容无法解析（\(raw.count) 字，\(error)）开头：\(sample)")
+                #endif
+            } catch let error as TopicDigestError {
+                lastError = .validation(error)
+                let message = describe(error, shortID: { shortID(for: $0, in: group) })
+                feedback = message
+                #if DEBUG
+                LinkLog.write("话题：第 \(ordinal) 个话题内容未通过校验（\(raw.count) 字）：\(message)")
+                #endif
+                // 校验类问题最多重试一次（第 2 次仍不过就进入降级修复），不再用 3 次整段重试空耗时间
+                if attempt >= min(2, maxAttempts) {
+                    break
+                }
+            }
+            if attempt == maxAttempts { break }
+        }
+
+        // 解析成功但多次校验仍不过：保留能通过证据校验的部分，其余降级为原话摘录，不让整天卡在失败
+        if let mapped = lastMapped {
+            let salvaged = salvageContent(mapped, sentences: group, ordinal: ordinal, budget: budget)
+            let draft = makeTopicDraft(salvaged.content, sentences: group)
+            #if DEBUG
+            LinkLog.write("话题：第 \(ordinal) 个话题降级完成：\(salvaged.notes.joined(separator: "；"))")
+            #endif
+            return (draft, salvaged.notes)
+        }
+        throw lastError
+    }
+
+    private static func makeTopicDraft(_ content: MappedTopicContent, sentences: [TranscriptSentence]) -> TopicDraft {
+        TopicDraft(
+            title: content.title.trimmingCharacters(in: .whitespacesAndNewlines),
+            summary: content.summary.trimmingCharacters(in: .whitespacesAndNewlines),
+            sentenceIDs: sentences.map(\.id),
+            actionItems: content.actions.isEmpty ? nil : content.actions
         )
     }
+
+    static func mapContent(_ content: TopicContentDraft, sentences: [TranscriptSentence]) -> MappedTopicContent {
+        func realID(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("S"), let number = Int(trimmed.dropFirst()),
+                  number >= 1, number <= sentences.count else {
+                return trimmed
+            }
+            return sentences[number - 1].id
+        }
+        let actions = (content.actionItems ?? []).map { action in
+            TopicActionDraft(
+                text: action.text,
+                evidenceSentenceIDs: action.evidenceSentenceIDs.map(realID),
+                deadlineText: action.deadlineText
+            )
+        }
+        return MappedTopicContent(title: content.title, summary: content.summary, actions: actions)
+    }
+
+    /// 输出预算硬约束（N04）：超限抛结构化错误交给重试；重试仍超限时由降级路径保留可用部分。
+    private static func checkContentBudget(_ content: MappedTopicContent, budget: TopicDigestBudget) throws {
+        let title = content.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = content.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if budget.maxTitleCharacters > 0, title.count > budget.maxTitleCharacters {
+            throw TopicDigestError.outputBudgetExceeded("标题超过 \(budget.maxTitleCharacters) 字，请精简表述")
+        }
+        if budget.maxSummaryCharacters > 0, summary.count > budget.maxSummaryCharacters {
+            throw TopicDigestError.outputBudgetExceeded("摘要超过 \(budget.maxSummaryCharacters) 字，请精简表述")
+        }
+        if budget.maxActionsPerTopic > 0, content.actions.count > budget.maxActionsPerTopic {
+            throw TopicDigestError.outputBudgetExceeded("这个话题有 \(content.actions.count) 条待办，超过单话题上限 \(budget.maxActionsPerTopic) 条")
+        }
+        for (index, action) in content.actions.enumerated() {
+            let text = action.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if budget.maxActionCharacters > 0, text.count > budget.maxActionCharacters {
+                throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 条待办正文超过 \(budget.maxActionCharacters) 字，请精简且保留完整时间/数量")
+            }
+            if let deadline = action.deadlineText?.trimmingCharacters(in: .whitespacesAndNewlines),
+               budget.maxDeadlineCharacters > 0, deadline.count > budget.maxDeadlineCharacters {
+                throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 条待办期限超过 \(budget.maxDeadlineCharacters) 字，请保留完整期限")
+            }
+        }
+    }
+
+    private static func validateSingle(
+        _ draft: TopicDraft,
+        sentences: [TranscriptSentence],
+        algorithmVersion: Int,
+        modelID: String
+    ) throws {
+        _ = try TopicDigestValidator.validate(
+            draft: TopicDigestDraft(topics: [draft], ignoredSentenceIDs: nil),
+            sentences: sentences,
+            algorithmVersion: algorithmVersion,
+            modelID: modelID
+        )
+    }
+
+    /// 降级修复：模型输出多次校验不过时，保留其中能通过证据校验的标题/摘要/待办，
+    /// 不合格的标题或摘要改为原话摘录，不合格的待办直接略去，并在复核提示里写明改了什么。
+    /// 返回值保证能通过 `TopicDigestValidator` 的单话题校验。
+    static func salvageContent(
+        _ content: MappedTopicContent,
+        sentences: [TranscriptSentence],
+        ordinal: Int,
+        budget: TopicDigestBudget
+    ) -> (content: MappedTopicContent, notes: [String]) {
+        var notes: [String] = []
+        let maxTitle = budget.maxTitleCharacters > 0 ? budget.maxTitleCharacters : Int.max
+        let maxSummary = budget.maxSummaryCharacters > 0 ? budget.maxSummaryCharacters : Int.max
+        let maxAction = budget.maxActionCharacters > 0 ? budget.maxActionCharacters : Int.max
+        let maxDeadline = budget.maxDeadlineCharacters > 0 ? budget.maxDeadlineCharacters : Int.max
+        let maxActions = budget.maxActionsPerTopic > 0 ? budget.maxActionsPerTopic : Int.max
+
+        let title: String
+        if let repaired = TopicEvidenceGuard.repairedText(content.title, limit: maxTitle, sentences: sentences) {
+            title = repaired
+        } else {
+            title = TopicEvidenceGuard.excerpt(from: sentences, limit: maxTitle)
+            notes.append("第 \(ordinal) 个话题的标题未通过证据校验，已改为原话摘录")
+        }
+        let summary: String
+        if let repaired = TopicEvidenceGuard.repairedText(content.summary, limit: maxSummary, sentences: sentences) {
+            summary = repaired
+        } else {
+            summary = TopicEvidenceGuard.excerpt(from: sentences, limit: maxSummary)
+            notes.append("第 \(ordinal) 个话题的摘要未通过证据校验，已改为原话摘录")
+        }
+
+        var kept: [TopicActionDraft] = []
+        var droppedActions = 0
+        var droppedDeadlines = 0
+        var droppedDueToCap = 0
+        for action in content.actions {
+            var text = action.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { droppedActions += 1; continue }
+            if text.count > maxAction {
+                if let repaired = TopicEvidenceGuard.repairedText(text, limit: maxAction, sentences: sentences) {
+                    text = repaired
+                } else {
+                    droppedActions += 1
+                    continue
+                }
+            }
+            var deadline = action.deadlineText?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let value = deadline, value.isEmpty { deadline = nil }
+            if let value = deadline, value.count > maxDeadline {
+                deadline = nil
+                droppedDeadlines += 1
+            }
+            let evidenceSet = Set(action.evidenceSentenceIDs)
+            let evidence = sentences.filter { evidenceSet.contains($0.id) }
+            guard !evidence.isEmpty else {
+                droppedActions += 1
+                continue
+            }
+            if let problem = TopicEvidenceGuard.actionEvidenceProblem(
+                text: text, deadlineText: deadline, evidence: evidence
+            ) {
+                // 先尝试保住这条待办：去掉无原话依据的期限 → 或按原话分句修正正文
+                var fixed = false
+                if deadline != nil,
+                   TopicEvidenceGuard.actionEvidenceProblem(text: text, deadlineText: nil, evidence: evidence) == nil {
+                    deadline = nil
+                    droppedDeadlines += 1
+                    fixed = true
+                }
+                if !fixed,
+                   let repaired = TopicEvidenceGuard.repairedText(text, limit: maxAction, sentences: evidence),
+                   TopicEvidenceGuard.actionEvidenceProblem(text: repaired, deadlineText: deadline, evidence: evidence) == nil {
+                    text = repaired
+                    fixed = true
+                }
+                if !fixed {
+                    droppedActions += 1
+                    #if DEBUG
+                    LinkLog.write("话题：第 \(ordinal) 个话题略去待办「\(text)」：\(problem)")
+                    #endif
+                    continue
+                }
+            }
+            if kept.count >= maxActions {
+                droppedDueToCap += 1
+                continue
+            }
+            kept.append(TopicActionDraft(
+                text: text,
+                evidenceSentenceIDs: action.evidenceSentenceIDs,
+                deadlineText: deadline
+            ))
+        }
+        if droppedActions > 0 {
+            notes.append("第 \(ordinal) 个话题有 \(droppedActions) 条待办未通过证据校验，已略去")
+        }
+        if droppedDueToCap > 0 {
+            notes.append("第 \(ordinal) 个话题有 \(droppedDueToCap) 条待办超过单话题数量上限，已略去")
+        }
+        if droppedDeadlines > 0 {
+            notes.append("第 \(ordinal) 个话题有 \(droppedDeadlines) 条待办的期限超长或无原话依据，已去掉期限表述")
+        }
+        return (MappedTopicContent(title: title, summary: summary, actions: kept), notes)
+    }
+
+    // MARK: - 公共辅助
 
     private static func validateDraft(
         _ draft: TopicDigestDraft,
@@ -1207,373 +2282,11 @@ public enum TopicDigestService {
         return windows
     }
 
-    private static func organizeWindow(
-        _ window: [TranscriptSentence],
-        allNotes: [String],
-        model: TopicLanguageModel,
-        algorithmVersion: Int,
-        calendar: Calendar,
-        budget: TopicDigestBudget,
-        extraInstructions: String? = nil
-    ) async throws -> ConversationDigest {
-        let maxAttempts = max(1, budget.maxAttempts)
-        var feedback: String?
-        var lastError: TopicDigestServiceError = .generationFailed("模型没有返回结果")
-        for attempt in 1...maxAttempts {
-            let user = TopicDigestPrompt.userPrompt(
-                sentences: window,
-                calendar: calendar,
-                completenessNotes: allNotes,
-                feedback: feedback,
-                extraInstructions: extraInstructions,
-                budget: budget
-            )
-            let raw: String
-            do {
-                raw = try await model.complete(system: TopicDigestPrompt.systemInstructions, user: user)
-            } catch {
-                lastError = .generationFailed(error.localizedDescription)
-                feedback = "上一次生成失败，请严格输出符合结构的 JSON"
-                if attempt == maxAttempts { throw lastError }
-                continue
-            }
-            do {
-                let parsed = try TopicDigestPrompt.parseDraft(from: raw)
-                let mapped = TopicDigestPrompt.mapDraftIDs(parsed, sentences: window)
-                // N04：超出预算直接返回结构化错误让模型收敛或显式失败，不静默截断丢弃待办
-                try checkBudget(mapped, budget: budget)
-                return try TopicDigestValidator.validate(
-                    draft: mapped,
-                    sentences: window,
-                    algorithmVersion: algorithmVersion,
-                    modelID: model.modelID
-                )
-            } catch let error as TopicDigestParseError {
-                lastError = .parsing(error)
-                #if DEBUG
-                let sample = raw.prefix(240).replacingOccurrences(of: "\n", with: "⏎")
-                LinkLog.write("话题：模型输出无法解析（\(raw.count) 字，\(error)）开头：\(sample)")
-                #endif
-                feedback = "输出不是合法 JSON（\(error)），请只返回 JSON"
-            } catch let error as TopicDigestError {
-                lastError = .validation(error)
-                // N05：重试反馈全部转回当前窗口短编号，避免模型同时面对两套编号
-                feedback = describe(error, shortID: { shortID(for: $0, in: window) })
-                #if DEBUG
-                LinkLog.write("话题：模型输出未通过校验（\(raw.count) 字）：\(feedback ?? "")")
-                #endif
-            }
-            if attempt == maxAttempts { throw lastError }
-        }
-        throw lastError
-    }
-
     private static func shortID(for realID: String, in window: [TranscriptSentence]) -> String {
         if let index = window.firstIndex(where: { $0.id == realID }) {
             return TopicDigestPrompt.shortID(at: index)
         }
         return realID
-    }
-
-    /// 输出预算硬约束：超限返回结构化错误（交给重试/显式失败），不截断文本、不丢弃待办（N04）。
-    private static func checkBudget(_ draft: TopicDigestDraft, budget: TopicDigestBudget) throws {
-        let maxTopics = max(1, budget.maxTopicsPerWindow)
-        if draft.topics.count > maxTopics {
-            throw TopicDigestError.outputBudgetExceeded("话题数量 \(draft.topics.count) 超过单窗上限 \(maxTopics)")
-        }
-        for (index, topic) in draft.topics.enumerated() {
-            let title = topic.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let summary = topic.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            if budget.maxTitleCharacters > 0, title.count > budget.maxTitleCharacters {
-                throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 个话题标题超过 \(budget.maxTitleCharacters) 字，请精简表述")
-            }
-            if budget.maxSummaryCharacters > 0, summary.count > budget.maxSummaryCharacters {
-                throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 个话题摘要超过 \(budget.maxSummaryCharacters) 字，请精简表述")
-            }
-            let actions = topic.actionItems ?? []
-            if budget.maxActionsPerTopic > 0, actions.count > budget.maxActionsPerTopic {
-                throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 个话题有 \(actions.count) 条待办，超过单话题上限 \(budget.maxActionsPerTopic)，请全部保留并拆分更小的话题")
-            }
-            for (actionIndex, action) in actions.enumerated() {
-                let text = action.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if budget.maxActionCharacters > 0, text.count > budget.maxActionCharacters {
-                    throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 个话题第 \(actionIndex + 1) 条待办正文超过 \(budget.maxActionCharacters) 字，请精简且保留完整时间/数量")
-                }
-                if let deadline = action.deadlineText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   budget.maxDeadlineCharacters > 0, deadline.count > budget.maxDeadlineCharacters {
-                    throw TopicDigestError.outputBudgetExceeded("第 \(index + 1) 个话题第 \(actionIndex + 1) 条待办期限超过 \(budget.maxDeadlineCharacters) 字，请保留完整期限")
-                }
-            }
-        }
-    }
-
-    private struct MergeResult {
-        var draft: TopicDigestDraft
-        /// 由多个窗口共同形成的话题（需要最终语义核定，N03）
-        var multiWindowSentenceSets: [[String]]
-        /// 有窗口话题同时命中多个已有话题（边界争议，不能直接合并，N02）
-        var boundaryConflict: Bool
-    }
-
-    private static func indexOrder(_ sentences: [TranscriptSentence]) -> [String: Int] {
-        var order: [String: Int] = [:]
-        for (index, sentence) in sentences.enumerated() where order[sentence.id] == nil {
-            order[sentence.id] = index
-        }
-        return order
-    }
-
-    private static func mergeAction(_ actions: inout [TopicActionDraft], _ incoming: TopicActionDraft) {
-        let key = incoming.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let index = actions.firstIndex(where: { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == key }) {
-            var existing = actions[index]
-            var ids = existing.evidenceSentenceIDs
-            for id in incoming.evidenceSentenceIDs where !ids.contains(id) {
-                ids.append(id)
-            }
-            existing.evidenceSentenceIDs = ids
-            if let deadline = incoming.deadlineText?.trimmingCharacters(in: .whitespacesAndNewlines), !deadline.isEmpty {
-                existing.deadlineText = deadline
-            }
-            actions[index] = existing
-        } else {
-            actions.append(incoming)
-        }
-    }
-
-    /// 把各窗口结果按共享句子合并：唯一命中时合并为同一话题；
-    /// 命中多个已有话题视为**边界争议**，不强行合并（N02），等待最终语义核定或保守拆分。
-    private static func merge(
-        windowDigests: [ConversationDigest],
-        sentences: [TranscriptSentence]
-    ) -> MergeResult {
-        let order = indexOrder(sentences)
-        struct Working {
-            var title: String
-            var summary: String
-            var sentenceIDs: [String]
-            var actions: [TopicActionDraft]
-            var windowIndices: Set<Int>
-        }
-        var merged: [Working] = []
-        var boundaryConflict = false
-
-        func orderedIDs(_ ids: Set<String>) -> [String] {
-            ids.sorted { (order[$0] ?? Int.max) < (order[$1] ?? Int.max) }
-        }
-        func distance(from position: Int, to group: Working) -> Int {
-            group.sentenceIDs.compactMap { order[$0] }.map { abs($0 - position) }.min() ?? Int.max
-        }
-
-        for (windowIndex, digest) in windowDigests.enumerated() {
-            for topic in digest.topics {
-                let incomingIDs = Set(topic.sentenceIDs)
-                let incomingActions = topic.actionItems.map {
-                    TopicActionDraft(text: $0.text, evidenceSentenceIDs: $0.evidenceSentenceIDs, deadlineText: $0.deadlineText)
-                }
-                let matchIndices = merged.indices.filter { index in
-                    !Set(merged[index].sentenceIDs).isDisjoint(with: incomingIDs)
-                }
-                if matchIndices.isEmpty {
-                    merged.append(Working(
-                        title: topic.title,
-                        summary: topic.summary,
-                        sentenceIDs: topic.sentenceIDs,
-                        actions: incomingActions,
-                        windowIndices: [windowIndex]
-                    ))
-                    continue
-                }
-                if matchIndices.count == 1 {
-                    let index = matchIndices[0]
-                    var group = merged[index]
-                    let union = Set(group.sentenceIDs).union(incomingIDs)
-                    group.sentenceIDs = orderedIDs(union)
-                    // 后一个窗口看到了更新的上下文（修改/撤回/改期），暂以后窗标题摘要为准，最终由核定阶段重写
-                    group.title = topic.title
-                    group.summary = topic.summary
-                    for action in incomingActions {
-                        mergeAction(&group.actions, action)
-                    }
-                    group.windowIndices.insert(windowIndex)
-                    merged[index] = group
-                    continue
-                }
-                // N02：同时命中多个已有话题 → 不合并它们，把新句子按时间距离就近归入，并标记边界争议
-                boundaryConflict = true
-                let covered = Set(matchIndices.flatMap { merged[$0].sentenceIDs })
-                var additions: [Int: [String]] = [:]
-                for id in topic.sentenceIDs where !covered.contains(id) {
-                    guard let position = order[id] else { continue }
-                    let best = matchIndices.min { lhs, rhs in
-                        distance(from: position, to: merged[lhs]) < distance(from: position, to: merged[rhs])
-                    } ?? matchIndices[0]
-                    additions[best, default: []].append(id)
-                }
-                for index in matchIndices {
-                    if let add = additions[index] {
-                        let union = Set(merged[index].sentenceIDs).union(add)
-                        merged[index].sentenceIDs = union.sorted {
-                            (order[$0] ?? Int.max) < (order[$1] ?? Int.max)
-                        }
-                    }
-                    merged[index].windowIndices.insert(windowIndex)
-                }
-                for action in incomingActions {
-                    guard let evidenceID = action.evidenceSentenceIDs.first, let position = order[evidenceID] else { continue }
-                    let best = matchIndices.min { lhs, rhs in
-                        distance(from: position, to: merged[lhs]) < distance(from: position, to: merged[rhs])
-                    } ?? matchIndices[0]
-                    mergeAction(&merged[best].actions, action)
-                }
-            }
-        }
-
-        let covered = Set(merged.flatMap(\.sentenceIDs))
-        let ignored = sentences.map(\.id).filter { !covered.contains($0) }
-        let multiWindow = merged.filter { $0.windowIndices.count > 1 }.map(\.sentenceIDs)
-        let topics = merged.map { item in
-            TopicDraft(
-                title: item.title,
-                summary: item.summary,
-                sentenceIDs: item.sentenceIDs,
-                actionItems: item.actions.isEmpty ? nil : item.actions
-            )
-        }
-        return MergeResult(
-            draft: TopicDigestDraft(topics: topics, ignoredSentenceIDs: ignored.isEmpty ? nil : ignored),
-            multiWindowSentenceSets: multiWindow,
-            boundaryConflict: boundaryConflict
-        )
-    }
-
-    /// 最终语义核定提示词：保留窗口结果作为可追溯输入，要求模型按完整原话重新给出最终结论（N03）。
-    private static func consolidationInstructions(
-        draft: TopicDigestDraft,
-        boundaryConflict: Bool,
-        sentences: [TranscriptSentence],
-        extra: String?,
-        basis: String
-    ) -> String {
-        var shortIndex: [String: Int] = [:]
-        for (index, sentence) in sentences.enumerated() where shortIndex[sentence.id] == nil {
-            shortIndex[sentence.id] = index
-        }
-        func short(_ id: String) -> String {
-            shortIndex[id].map { TopicDigestPrompt.shortID(at: $0) } ?? id
-        }
-        func render(_ actions: [TopicActionDraft]?) -> String {
-            guard let actions, !actions.isEmpty else { return "无" }
-            return actions.map { action in
-                let evidence = action.evidenceSentenceIDs.map(short).joined(separator: "、")
-                let deadline = action.deadlineText.map { "，期限 \($0)" } ?? ""
-                return "「\(action.text)」（证据 \(evidence)\(deadline)）"
-            }.joined(separator: "；")
-        }
-        var lines: [String] = []
-        lines.append("以下是\(basis)。请以全部原话为准，输出**最终**话题划分、标题、摘要与待办（结构必须与之前完全相同，使用本次输入的 S 编号）：")
-        for (index, topic) in draft.topics.enumerated() {
-            let ids = topic.sentenceIDs.map(short).joined(separator: "、")
-            lines.append("- 初步话题 \(index + 1)「\(topic.title)」：\(ids)；摘要：\(topic.summary)；待办：\(render(topic.actionItems))")
-        }
-        if let ignored = draft.ignoredSentenceIDs, !ignored.isEmpty {
-            lines.append("- 初步 ignored：\(ignored.map(short).joined(separator: "、"))")
-        }
-        lines.append("核定要求：")
-        lines.append("1. 同一话题跨多段/多窗口时，以后面原话为准：后文修改、撤回、取消或改期，最终摘要与待办必须反映最新有效结论，不能保留已撤回/作废的待办。")
-        lines.append("2. 摘要要概括完整话题的最终结论，不能只复述某一窗口的摘要。")
-        lines.append("3. 同一待办去重时合并全部支撑证据编号；期限变更只保留最终有效期限并引用相应原话；证据必须覆盖最终结论。")
-        lines.append("4. 待办必须是本人明确答应/安排要做的事；对方、否定、未确定、已完成的话都不算。")
-        lines.append("5. 所有原话必须恰好出现一次（话题或 ignored），话题必须对应连续时间段。")
-        if boundaryConflict {
-            lines.append("6. 边界争议：前面有窗口话题同时命中多个已有话题，不能直接合并。请根据完整原话重新判断真实话题边界：确实属于同一件事才合并，否则保留为不同话题并给出各自正确的句子范围与摘要。")
-        }
-        if let extra, !extra.isEmpty {
-            lines.append("【附加要求】\(extra)")
-        }
-        return lines.joined(separator: "\n")
-    }
-
-    /// 超长输入的分组核定：对每个跨窗口合并的话题单独重新整理（保留原窗口结果为输入）。
-    private static func consolidateGroups(
-        draft: TopicDigestDraft,
-        groups: [[String]],
-        sentences: [TranscriptSentence],
-        notes: [String],
-        model: TopicLanguageModel,
-        algorithmVersion: Int,
-        calendar: Calendar,
-        budget: TopicDigestBudget,
-        extra: String?
-    ) async throws -> TopicDigestDraft {
-        var topics = draft.topics
-        var ignored = Set(draft.ignoredSentenceIDs ?? [])
-        for group in groups {
-            let idSet = Set(group)
-            let subset = sentences.filter { idSet.contains($0.id) }
-            guard !subset.isEmpty else { continue }
-            let intersecting = topics.indices.filter { !Set(topics[$0].sentenceIDs).isDisjoint(with: idSet) }
-            // 只处理「完整落在本组内」的话题；与组外句子有交叠的话题无法安全替换，留给总校验兜底。
-            let memberIndices = intersecting.filter { Set(topics[$0].sentenceIDs).isSubset(of: idSet) }
-            guard !memberIndices.isEmpty, memberIndices.count == intersecting.count else { continue }
-            let subsetDraft = TopicDigestDraft(
-                topics: memberIndices.map { index in
-                    let topic = topics[index]
-                    return TopicDraft(
-                        title: topic.title,
-                        summary: topic.summary,
-                        sentenceIDs: topic.sentenceIDs.filter { idSet.contains($0) },
-                        actionItems: topic.actionItems?.compactMap { action in
-                            let evidence = action.evidenceSentenceIDs.filter { idSet.contains($0) }
-                            guard !evidence.isEmpty else { return nil }
-                            return TopicActionDraft(
-                                text: action.text, evidenceSentenceIDs: evidence, deadlineText: action.deadlineText
-                            )
-                        }
-                    )
-                },
-                ignoredSentenceIDs: ignored.filter { idSet.contains($0) }.sorted()
-            )
-            let instructions = consolidationInstructions(
-                draft: subsetDraft,
-                boundaryConflict: false,
-                sentences: subset,
-                extra: extra,
-                basis: "跨多个窗口合并的同一话题的初步结果"
-            )
-            let digest = try await organizeWindow(
-                subset,
-                allNotes: notes,
-                model: model,
-                algorithmVersion: algorithmVersion,
-                calendar: calendar,
-                budget: budget,
-                extraInstructions: instructions
-            )
-            let replacement = digest.topics.map { topic in
-                TopicDraft(
-                    title: topic.title,
-                    summary: topic.summary,
-                    sentenceIDs: topic.sentenceIDs,
-                    actionItems: topic.actionItems.isEmpty ? nil : topic.actionItems.map {
-                        TopicActionDraft(text: $0.text, evidenceSentenceIDs: $0.evidenceSentenceIDs, deadlineText: $0.deadlineText)
-                    }
-                )
-            }
-            // X01：先删除全部被替换的旧话题（含第一个），再在最小原位置插入新结果；
-            // 同时清掉本组内原有的 ignored，避免重新归入话题的句子仍留在 ignored 造成重复覆盖。
-            ignored.subtract(idSet)
-            ignored.formUnion(digest.ignoredSentenceIDs)
-            let first = memberIndices[0]
-            for index in memberIndices.sorted(by: >) {
-                topics.remove(at: index)
-            }
-            topics.insert(contentsOf: replacement, at: min(first, topics.count))
-        }
-        return TopicDigestDraft(
-            topics: topics,
-            ignoredSentenceIDs: ignored.isEmpty ? nil : ignored.sorted()
-        )
     }
 
     /// 给模型/界面可读的校验问题（同时用作重试反馈）。

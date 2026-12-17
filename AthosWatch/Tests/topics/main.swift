@@ -256,18 +256,18 @@ do {
     check("提示词标明说话人区分我和其他人", prompt.contains("我：") && prompt.contains("同事A："))
 }
 
-// 服务层：用一个假模型验证「调用→解析→校验」整条链路
+// 服务层：两阶段整理（逐句标签分段 → 单话题内容）。假模型按 user 提示词里的阶段标记分流。
 struct FakeModel: TopicLanguageModel {
     let modelID = "fake-local-llm"
     let response: String
     func complete(system: String, user: String) async throws -> String { response }
 }
 
-/// 按输入内容生成回复的测试模型（窗口合并/短编号映射用）。
-/// 线程安全调用计数（ScriptedModel 闭包是 @Sendable）。
+/// 按输入内容生成回复的测试模型（旧接口，只返回固定 user 的响应）。
 final class CallLog: @unchecked Sendable {
     private let lock = NSLock()
     private var value = 0
+    private var items: [String] = []
 
     var count: Int {
         lock.lock()
@@ -275,9 +275,22 @@ final class CallLog: @unchecked Sendable {
         return value
     }
 
+    var recorded: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return items
+    }
+
     func bump() {
         lock.lock()
         value += 1
+        lock.unlock()
+    }
+
+    func record(_ text: String) {
+        lock.lock()
+        value += 1
+        items.append(text)
         lock.unlock()
     }
 }
@@ -288,46 +301,163 @@ struct ScriptedModel: TopicLanguageModel {
     func complete(system: String, user: String) async throws -> String { respond(user) }
 }
 
-/// 记录调用并按模式返回：第一次故意失败，第二次给合法结果（重试验证用）。
-final class RetryResponder: @unchecked Sendable {
-    enum Mode { case parsing, validation, alwaysBad }
-    private let mode: Mode
-    private(set) var calls = 0
-    private(set) var users: [String] = []
+/// 两阶段假模型：按提示词阶段标记分流；可选记录收到的 schema 以便断言约束解码接入。
+final class SchemaCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(stage: String, schema: String?)] = []
+    func add(stage: String, schema: String?) {
+        lock.lock()
+        entries.append((stage, schema))
+        lock.unlock()
+    }
+    var all: [(stage: String, schema: String?)] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}
 
-    init(mode: Mode = .parsing) { self.mode = mode }
+struct TwoStageModel: TopicLanguageModel {
+    let modelID = "two-stage-fake"
+    /// 分段阶段：user 提示 → {"labels":[...]} 文本
+    let segment: @Sendable (String) -> String
+    /// 内容阶段：user 提示 → {"title","summary","actionItems"} 文本
+    let content: @Sendable (String) -> String
+    var capture: SchemaCapture? = nil
 
-    func respond(_ user: String) -> String {
-        calls += 1
-        users.append(user)
-        if mode == .alwaysBad { return "仍然不是合法 JSON" }
-        if calls == 1 {
-            if mode == .validation {
-                return "{\"topics\":[{\"title\":\"主题甲\",\"summary\":\"围绕主题甲\",\"sentenceIDs\":[\"S1\"]}]}"
+    func complete(system: String, user: String) async throws -> String {
+        try await complete(system: system, user: user, jsonSchema: nil)
+    }
+
+    func complete(system: String, user: String, jsonSchema: String?) async throws -> String {
+        let isSegment = user.hasPrefix(TopicDigestPrompt.segmentationMarker)
+        capture?.add(stage: isSegment ? "segment" : "content", schema: jsonSchema)
+        if isSegment { return segment(user) }
+        return content(user)
+    }
+}
+
+/// 从提示词里按 "[S1]" 形式提取短编号（保持顺序）。
+func promptShortIDs(_ user: String) -> [String] {
+    var ids: [String] = []
+    for line in user.split(separator: "\n") where line.hasPrefix("[S") {
+        guard let close = line.firstIndex(of: "]") else { continue }
+        let id = String(line[line.index(after: line.startIndex)..<close])
+        if !ids.contains(id) { ids.append(id) }
+    }
+    return ids
+}
+
+func labelsJSON(_ labels: [String]) -> String {
+    "{\"labels\":[\(labels.map { "\"\($0)\"" }.joined(separator: ","))]}"
+}
+
+func contentJSON(title: String, summary: String, actions: [String] = []) -> String {
+    let list = actions.isEmpty ? "[]" : "[" + actions.joined(separator: ",") + "]"
+    return "{\"title\":\"\(title)\",\"summary\":\"\(summary)\",\"actionItems\":\(list)}"
+}
+
+do {
+    let capture = SchemaCapture()
+    let model = TwoStageModel(
+        segment: { user in
+            // 8 句：S1–S4 话题甲（S5/S6 午饭寒暄忽略），S7–S8 话题乙
+            let count = promptShortIDs(user).count
+            let base = ["N", "K", "K", "K", "I", "I", "N", "K"]
+            let labels = count == base.count ? base : Array(repeating: count > 0 ? "N" : "K", count: count)
+            return labelsJSON(labels)
+        },
+        content: { user in
+            if user.contains("门店名单") {
+                return contentJSON(
+                    title: "门店试点名单",
+                    summary: "北京五家门店，周五前发名单。",
+                    actions: ["{\"text\":\"周五前发名单\",\"evidenceSentenceIDs\":[\"S4\"],\"deadlineText\":\"周五之前\"}"]
+                )
             }
-            return "不是 JSON"
+            return contentJSON(title: "午饭和报价", summary: "聊了午饭，并提到供应商合同报价。")
+        },
+        capture: capture
+    )
+    let digest = try await TopicDigestService.organize(sentences: sentences, model: model, calendar: calendar)
+    check("TopicDigestService 两阶段生成 2 个话题且记录模型 ID",
+          digest.topics.count == 2 && digest.modelID == "two-stage-fake",
+          "topics=\(digest.topics.map(\.title))")
+    check("有待办的话题有 1 条待办、无待办的话题为 0 条",
+          digest.topics[0].actionItems.count == 1 && digest.topics[1].actionItems.isEmpty)
+    check("忽略句进入 ignoredSentenceIDs 且不计入话题",
+          Set(digest.ignoredSentenceIDs) == ["S5", "S6"]
+          && digest.topics.flatMap(\.sentenceIDs).sorted() == ["S1", "S2", "S3", "S4", "S7", "S8"],
+          "ignored=\(digest.ignoredSentenceIDs)")
+    let captured = capture.all
+    check("分段阶段每个窗口都传入约束 schema（固定长度标签数组）",
+          captured.filter { $0.stage == "segment" }.allSatisfy { ($0.schema ?? "").contains("\"minItems\": 8") && ($0.schema ?? "").contains("\"enum\": [\"N\", \"K\", \"I\"]") },
+          "\(captured.map { $0.stage })")
+    check("内容阶段传入固定内容 schema",
+          captured.filter { $0.stage == "content" }.count == 2
+          && captured.filter { $0.stage == "content" }.allSatisfy { ($0.schema ?? "").contains("\"actionItems\"") && ($0.schema ?? "").contains("\"evidenceSentenceIDs\"") })
+}
+
+do {
+    // 全部句子标 I：合法——这一窗全是寒暄/噪声，直接进入 ignoredSentenceIDs，不失败也不生成内容
+    let log = CallLog()
+    let contentLog = CallLog()
+    let model = TwoStageModel(
+        segment: { user in
+            log.record(user)
+            let count = promptShortIDs(user).count
+            return labelsJSON(Array(repeating: "I", count: count))
+        },
+        content: { user in
+            contentLog.record(user)
+            return contentJSON(title: "安排", summary: "这是一个话题。")
         }
-        return "{\"topics\":[{\"title\":\"主题甲\",\"summary\":\"围绕主题甲\",\"sentenceIDs\":[\"S1\",\"S2\"]}]}"
+    )
+    do {
+        let digest = try await TopicDigestService.organize(sentences: [sentences[0], sentences[1]], model: model, calendar: calendar)
+        check("全 I 的分段被接受为全部忽略且不生成内容",
+              log.count == 1 && contentLog.count == 0
+              && digest.topics.isEmpty
+              && Set(digest.ignoredSentenceIDs ?? []) == Set([sentences[0].id, sentences[1].id]),
+              "seg=\(log.count) content=\(contentLog.count) ignored=\(digest.ignoredSentenceIDs ?? [])")
+    } catch {
+        check("全 I 的分段被接受为全部忽略且不生成内容", false, "\(error)")
+    }
+
+    // 分段标签数量不对：一直重试到上限后抛解析错误
+    let badLog = CallLog()
+    var small = TopicDigestBudget()
+    small.maxAttempts = 2
+    let badLabels = TwoStageModel(
+        segment: { user in
+            badLog.record(user)
+            return labelsJSON(["N"])
+        },
+        content: { _ in contentJSON(title: "T", summary: "S") }
+    )
+    do {
+        _ = try await TopicDigestService.organize(sentences: sentences, model: badLabels, calendar: calendar, budget: small)
+        check("分段标签数量不符重试耗尽后抛解析错误", false, "应抛错")
+    } catch let error as TopicDigestServiceError {
+        if case .parsing = error {
+            check("分段标签数量不符重试耗尽后抛解析错误", badLog.count == 2, "calls=\(badLog.count)")
+        } else {
+            check("分段标签数量不符重试耗尽后抛解析错误", false, "实际 \(error)")
+        }
+    } catch {
+        check("分段标签数量不符重试耗尽后抛解析错误", false, "\(error)")
     }
 }
 
 do {
-    let json = """
-    {"topics":[{"title":"门店试点","summary":"北京五家门店，周五前发名单。","sentenceIDs":["S1","S2","S3","S4"],"actionItems":[{"text":"周五前发试点名单","evidenceSentenceIDs":["S4"],"deadlineText":"周五之前"}]},{"title":"午饭和报价","summary":"聊了午饭，并提到供应商合同报价。","sentenceIDs":["S5","S6","S7","S8"],"actionItems":[]}]}
-    """
-    let digest = try await TopicDigestService.organize(sentences: sentences, model: FakeModel(response: json), calendar: calendar)
-    check("TopicDigestService 生成 2 个话题且记录模型 ID", digest.topics.count == 2 && digest.modelID == "fake-local-llm")
-    check("有待办的话题有 1 条待办、无待办的话题为 0 条",
-          digest.topics[0].actionItems.count == 1 && digest.topics[1].actionItems.isEmpty)
-}
-
-do {
-    let bad = "{\"topics\":[]}"
+    // 不再有「空话题草稿」路径；空输入在入口就被拒绝
     do {
-        _ = try await TopicDigestService.organize(sentences: sentences, model: FakeModel(response: bad), calendar: calendar)
-        check("空话题模型输出被服务层拦截", false, "应抛错")
-    } catch let error as TopicDigestServiceError {
-        check("空话题模型输出被服务层拦截", error == .validation(.emptyTopics), "\(error)")
+        _ = try await TopicDigestService.organize(sentences: [], model: FakeModel(response: "{}"), calendar: calendar)
+        check("空输入被服务层拦截", false, "应抛错")
+    } catch let error as TopicDigestError {
+        check("空输入被服务层拦截", error == .emptyTopics, "\(error)")
+    } catch {
+        check("空输入被服务层拦截", false, "\(error)")
     }
 }
 
@@ -574,14 +704,22 @@ do {
           && mapped.topics.first?.actionItems?.first?.evidenceSentenceIDs == ["seg-A#r2#1"])
     let serviceDigest = try await TopicDigestService.organize(
         sentences: real,
-        model: ScriptedModel { _ in
-            "{\"topics\":[{\"title\":\"门店名单\",\"summary\":\"北京先选五家，周五前发名单。\",\"sentenceIDs\":[\"S1\",\"S2\"],\"actionItems\":[{\"text\":\"周五前发名单\",\"evidenceSentenceIDs\":[\"S2\"],\"deadlineText\":\"周五之前\"}]}]}"
-        },
+        model: TwoStageModel(
+            segment: { _ in labelsJSON(["N", "K"]) },
+            content: { _ in
+                contentJSON(
+                    title: "门店名单",
+                    summary: "北京先选五家，周五前发名单。",
+                    actions: ["{\"text\":\"周五前发名单\",\"evidenceSentenceIDs\":[\"S2\"],\"deadlineText\":\"周五之前\"}"]
+                )
+            }
+        ),
         calendar: calendar
     )
-    check("服务层端到端映射短编号并校验通过",
+    check("服务层端到端把短编号映射回真实句子 ID，再生成并校验内容",
           serviceDigest.topics.first?.sentenceIDs == ["seg-A#r2#0", "seg-A#r2#1"]
-          && serviceDigest.topics.first?.actionItems.first?.evidenceSentenceIDs == ["seg-A#r2#1"])
+          && serviceDigest.topics.first?.actionItems.first?.evidenceSentenceIDs == ["seg-A#r2#1"],
+          "\(String(describing: serviceDigest.topics.first))")
 }
 
 do {
@@ -590,27 +728,29 @@ do {
         sentence("L\(index)", String(repeating: "讲", count: 30), at: base.addingTimeInterval(Double(index) * 5))
     }
     var budget = TopicDigestBudget()
-    budget.maxWindowCharacters = 1500
     budget.maxSentencesPerWindow = 10
     budget.overlapSentences = 1
     budget.reservedOutputCharacters = 100
     budget.reservedFeedbackCharacters = 50
     let overhead = TopicDigestPrompt.requestOverheadCharacters(notes: [], budget: budget)
+    // 给 2 行原话留出空间：总预算 = 固定开销 + 130，单行 60 字 → 每窗 2 句
+    let totalBudget = overhead + 130
+    budget.maxWindowCharacters = totalBudget
     let windows = TopicDigestService.makeWindows(sentences: longSentences, budget: budget)
     check("长输入按完整请求预算分成多个窗口", windows.count > 1, "窗口数 \(windows.count) overhead=\(overhead)")
     let windowChars = windows.map { window in
         window.reduce(0) { $0 + TopicDigestPrompt.lineCharacterCount(for: $1, budget: budget) }
     }
     check("每窗原话行 + 系统指令/输出/反馈预留不超总预算",
-          windowChars.allSatisfy { $0 + overhead <= 1500 },
-          "窗口字数 \(windowChars) overhead \(overhead)")
+          windowChars.allSatisfy { $0 + overhead <= totalBudget },
+          "窗口字数 \(windowChars) overhead \(overhead) total \(totalBudget)")
     check("相邻窗口保留重叠句子", windows.count >= 2 && windows[1].first?.id == windows[0].last?.id)
     let prompt = TopicDigestPrompt.userPrompt(sentences: [longSentences[0]], calendar: calendar, budget: budget)
     check("长句不被截断（全文进入提示词）", prompt.contains(String(repeating: "讲", count: 30)))
 }
 
 do {
-    // 跨窗口同一话题合并 + 重试反馈
+    // 跨窗口同一话题合并：共享重叠句的话题并成一个，按合并后的全部原话生成一份内容
     let chat = [
         sentence("W1", "主题甲：周五前发名单。", at: base),
         sentence("W2", "主题甲：北京选五家。", at: base.addingTimeInterval(5)),
@@ -622,75 +762,114 @@ do {
     budget.maxSentencesPerWindow = 2
     budget.overlapSentences = 1
     budget.maxWindowCharacters = 4000
-    let windowModel = ScriptedModel { user in
-        let lines = user.split(separator: "\n").filter { $0.hasPrefix("[S") }
-        var a: [String] = []
-        var b: [String] = []
-        for line in lines {
-            guard let close = line.firstIndex(of: "]") else { continue }
-            let id = String(line[line.index(after: line.startIndex)..<close])
-            if line.contains("主题甲") { a.append(id) } else if line.contains("主题乙") { b.append(id) }
+    let segLog = CallLog()
+    let contentLog = CallLog()
+    let windowModel = TwoStageModel(
+        segment: { user in
+            segLog.record(user)
+            let lines = user.split(separator: "\n").filter { $0.hasPrefix("[S") }
+            var labels: [String] = []
+            var previousKind: String?
+            for line in lines {
+                let kind = line.contains("主题甲") ? "甲" : (line.contains("主题乙") ? "乙" : "其他")
+                labels.append(kind == previousKind ? "K" : "N")
+                previousKind = kind
+            }
+            return labelsJSON(labels)
+        },
+        content: { user in
+            contentLog.record(user)
+            if user.contains("主题甲") {
+                return contentJSON(title: "主题甲", summary: "围绕主题甲作出安排。")
+            }
+            return contentJSON(title: "主题乙", summary: "围绕主题乙确认报价。")
         }
-        var topics: [String] = []
-        if !a.isEmpty {
-            topics.append("{\"title\":\"主题甲\",\"summary\":\"围绕主题甲\",\"sentenceIDs\":[\(a.map { "\"\($0)\"" }.joined(separator: ","))]}")
-        }
-        if !b.isEmpty {
-            topics.append("{\"title\":\"主题乙\",\"summary\":\"围绕主题乙\",\"sentenceIDs\":[\(b.map { "\"\($0)\"" }.joined(separator: ","))]}")
-        }
-        return "{\"topics\":[\(topics.joined(separator: ","))]}"
-    }
+    )
     let merged = try await TopicDigestService.organize(sentences: chat, model: windowModel, calendar: calendar, budget: budget)
     check("跨窗口同一话题合并为连续话题",
           merged.topics.map(\.title) == ["主题甲", "主题乙"]
           && merged.topics[0].sentenceIDs == ["W1", "W2"]
           && merged.topics[1].sentenceIDs == ["W3", "W4", "W5"],
           "\(merged.topics.map { ($0.title, $0.sentenceIDs) })")
+    check("分段逐窗调用 4 次、合并后每个话题只生成一次内容且只带本话题原话",
+          segLog.count == 4 && contentLog.count == 2
+          && (contentLog.recorded.first ?? "").contains("主题甲：周五前发名单")
+          && (contentLog.recorded.first ?? "").contains("主题甲：北京选五家")
+          && !(contentLog.recorded.first ?? "").contains("主题乙"),
+          "seg=\(segLog.count) content=\(contentLog.count)")
+    check("跨窗话题的内容提示包含前后两个窗口的原话",
+          (contentLog.recorded.last ?? "").contains("主题乙：明天下午确认报价")
+          && (contentLog.recorded.last ?? "").contains("主题乙：付款周期再确认"),
+          "content=\(contentLog.recorded.last?.suffix(120) ?? "")")
 
-    // 第一次非法 JSON，第二次按反馈修正成功
-    let responder = RetryResponder()
-    let retryModel = ScriptedModel { user in responder.respond(user) }
+    // 内容首次输出不是合法 JSON → 带反馈重试一次后成功
+    let parseLog = CallLog()
     var small = TopicDigestBudget()
     small.maxAttempts = 2
+    let retryModel = TwoStageModel(
+        segment: { _ in labelsJSON(["N", "K"]) },
+        content: { user in
+            parseLog.record(user)
+            if parseLog.count == 1 { return "不是 JSON" }
+            return contentJSON(title: "主题甲", summary: "讨论周五前发名单。")
+        }
+    )
     let retried = try await TopicDigestService.organize(
         sentences: [chat[0], chat[1]], model: retryModel, calendar: calendar, budget: small
     )
-    check("解析失败后按反馈重试一次并成功",
-          retried.topics.count == 1 && responder.calls == 2
-          && (responder.users.last ?? "").contains("上次输出问题"),
-          "calls=\(responder.calls)")
+    check("内容解析失败后按反馈重试一次并成功",
+          retried.topics.count == 1 && retried.topics[0].title == "主题甲"
+          && parseLog.count == 2
+          && (parseLog.recorded.last ?? "").contains("上次输出问题"),
+          "calls=\(parseLog.count)")
 
-    // 校验失败（漏句）后按反馈重试
-    let validationResponder = RetryResponder(mode: .validation)
-    let validationRetried = try await TopicDigestService.organize(
-        sentences: [chat[0], chat[1]],
-        model: ScriptedModel { validationResponder.respond($0) },
-        calendar: calendar,
-        budget: small
+    // 内容首次摘要出现原话没有的时间 → 证据校验失败，带反馈重试一次后成功
+    let validationLog = CallLog()
+    let validationModel = TwoStageModel(
+        segment: { _ in labelsJSON(["N", "K"]) },
+        content: { user in
+            validationLog.record(user)
+            if validationLog.count == 1 {
+                return contentJSON(title: "主题甲", summary: "约定下周三发名单。")
+            }
+            return contentJSON(title: "主题甲", summary: "约定周五前发名单。")
+        }
     )
-    check("校验失败后按反馈重试一次并成功",
-          validationRetried.topics.count == 1 && validationResponder.calls == 2
-          && (validationResponder.users.last ?? "").contains("遗漏"),
-          "calls=\(validationResponder.calls)")
+    let validationRetried = try await TopicDigestService.organize(
+        sentences: [chat[0], chat[1]], model: validationModel, calendar: calendar, budget: small
+    )
+    check("内容校验失败后按反馈重试一次并成功",
+          validationRetried.topics.count == 1
+          && validationRetried.topics[0].summary == "约定周五前发名单。"
+          && validationLog.count == 2
+          && (validationLog.recorded.last ?? "").contains("上次输出问题")
+          && (validationLog.recorded.last ?? "").contains("原话没有"),
+          "calls=\(validationLog.count)")
 
-    // 连续失败到上限后抛解析错误
+    // 内容始终不合格（非 JSON）且从未解析成功 → 耗尽重试后抛出解析错误
     var once = TopicDigestBudget()
     once.maxAttempts = 2
-    let alwaysBad = RetryResponder(mode: .alwaysBad)
+    let alwaysBadLog = CallLog()
+    let alwaysBad = TwoStageModel(
+        segment: { _ in labelsJSON(["N", "K"]) },
+        content: { user in
+            alwaysBadLog.record(user)
+            return "仍然不是合法 JSON"
+        }
+    )
     do {
         _ = try await TopicDigestService.organize(
-            sentences: [chat[0], chat[1]],
-            model: ScriptedModel { alwaysBad.respond($0) },
-            calendar: calendar,
-            budget: once
+            sentences: [chat[0], chat[1]], model: alwaysBad, calendar: calendar, budget: once
         )
         check("重试次数有限且耗尽后抛出错误", false, "应抛错")
     } catch let error as TopicDigestServiceError {
         if case .parsing = error {
-            check("重试次数有限且耗尽后抛出错误", alwaysBad.calls == 2, "calls=\(alwaysBad.calls)")
+            check("重试次数有限且耗尽后抛出错误", alwaysBadLog.count == 2, "calls=\(alwaysBadLog.count)")
         } else {
             check("重试次数有限且耗尽后抛出错误", false, "实际错误 \(error)")
         }
+    } catch {
+        check("重试次数有限且耗尽后抛出错误", false, "\(error)")
     }
 }
 
@@ -787,75 +966,89 @@ do {
 }
 
 do {
-    // N04：第七条待办/超长期限返回结构化预算错误，不静默截断
+    // N04：待办数量超上限/期限超长 → 先重试，仍超限则降级保留可用部分并写入复核提示
     let single = [sentence("B1", "我周五前把五份名单发给同事。", at: base)]
-    let actions = (0..<7).map { index in
-        "{\"text\":\"周五前发第\(index + 1)份名单\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"周五\"}"
+    let actions = (0..<7).map { _ in
+        "{\"text\":\"周五前把名单发给同事\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"周五前\"}"
     }.joined(separator: ",")
-    let sevenJSON = "{\"topics\":[{\"title\":\"发名单\",\"summary\":\"周五前发名单\",\"sentenceIDs\":[\"S1\"],\"actionItems\":[\(actions)]}]}"
+    let sevenJSON = contentJSON(title: "发名单", summary: "周五前发名单。", actions: [actions])
     var budget = TopicDigestBudget()
     budget.maxAttempts = 2
     budget.maxActionsPerTopic = 6
     let counter = CallLog()
-    do {
-        _ = try await TopicDigestService.organize(
-            sentences: single, model: ScriptedModel { _ in
-                counter.bump()
-                return sevenJSON
-            }, calendar: calendar, budget: budget
-        )
-        check("第七条待办触发结构化预算错误", false, "应抛错")
-    } catch let error as TopicDigestServiceError {
-        if case .validation(.outputBudgetExceeded(let reason)) = error {
-            check("第七条待办触发结构化预算错误", reason.contains("7 条待办") && counter.count == 2, "\(error) calls=\(counter.count)")
-        } else {
-            check("第七条待办触发结构化预算错误", false, "\(error)")
+    let sevenModel = TwoStageModel(
+        segment: { user in
+            let count = promptShortIDs(user).count
+            return labelsJSON((0..<count).map { $0 == 0 ? "N" : "K" })
+        },
+        content: { _ in
+            counter.bump()
+            return sevenJSON
         }
-    } catch {
-        check("第七条待办触发结构化预算错误", false, "\(error)")
-    }
+    )
+    let sevenDigest = try await TopicDigestService.organize(
+        sentences: single, model: sevenModel, calendar: calendar, budget: budget
+    )
+    check("第七条待办超上限时先重试再降级保留前六条",
+          counter.count == 2
+          && sevenDigest.topics.first?.actionItems.count == 6
+          && (sevenDigest.reviewNotes ?? []).contains(where: { $0.contains("超过单话题数量上限") }),
+          "calls=\(counter.count) actions=\(sevenDigest.topics.first?.actionItems.count ?? -1) notes=\(String(describing: sevenDigest.reviewNotes))")
 
-    let longDeadline = "{\"topics\":[{\"title\":\"发名单\",\"summary\":\"周五前发名单\",\"sentenceIDs\":[\"S1\"],\"actionItems\":[{\"text\":\"周五前发名单\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"下周五之前一定要把全部五份名单都发到每个人的邮箱里\"}]}]}"
+    let longDeadlineAction = "{\"text\":\"周五前发名单\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"下周五之前一定要把全部五份名单都发到每个人的邮箱里\"}"
+    let longDeadlineJSON = contentJSON(title: "发名单", summary: "周五前发名单。", actions: [longDeadlineAction])
     budget.maxAttempts = 1
-    do {
-        _ = try await TopicDigestService.organize(
-            sentences: single, model: ScriptedModel { _ in longDeadline }, calendar: calendar, budget: budget
-        )
-        check("超长期限返回预算错误而不是截断", false, "应抛错")
-    } catch let error as TopicDigestServiceError {
-        if case .validation(.outputBudgetExceeded(let reason)) = error {
-            check("超长期限返回预算错误而不是截断", reason.contains("期限"), "\(error)")
-        } else {
-            check("超长期限返回预算错误而不是截断", false, "\(error)")
-        }
-    } catch {
-        check("超长期限返回预算错误而不是截断", false, "\(error)")
-    }
+    let longModel = TwoStageModel(
+        segment: { _ in labelsJSON(["N"]) },
+        content: { _ in longDeadlineJSON }
+    )
+    let longDigest = try await TopicDigestService.organize(
+        sentences: single, model: longModel, calendar: calendar, budget: budget
+    )
+    check("超长期限不被截断而是去掉期限表述并保留待办",
+          longDigest.topics.first?.actionItems.count == 1
+          && longDigest.topics.first?.actionItems.first?.deadlineText == nil
+          && (longDigest.reviewNotes ?? []).contains(where: { $0.contains("去掉期限表述") }),
+          "actions=\(String(describing: longDigest.topics.first?.actionItems)) notes=\(String(describing: longDigest.reviewNotes))")
 }
 
 do {
-    // N05：重试反馈使用当前窗口短编号，不暴露内部真实句子 ID
+    // N05：重试反馈只含当前话题的短编号，不暴露内部真实句子 ID；成功后证据映射回真实 ID
     let real = [
         sentence("seg-A#r2#0", "我周五前发名单。", at: base),
         sentence("seg-A#r2#1", "我明天确认报价。", at: base.addingTimeInterval(5))
     ]
     var users: [String] = []
-    let model = ScriptedModel { user in
-        users.append(user)
-        if users.count == 1 {
-            return "{\"topics\":[{\"title\":\"发名单\",\"summary\":\"周五前发名单\",\"sentenceIDs\":[\"S1\"]}]}"
+    let model = TwoStageModel(
+        segment: { _ in labelsJSON(["N", "K"]) },
+        content: { user in
+            users.append(user)
+            if users.count == 1 {
+                return contentJSON(
+                    title: "发名单",
+                    summary: "周五前发名单。",
+                    actions: ["{\"text\":\"明天确认报价\",\"evidenceSentenceIDs\":[\"S5\"]}"]
+                )
+            }
+            return contentJSON(
+                title: "发名单与报价",
+                summary: "周五前发名单，明天确认报价。",
+                actions: ["{\"text\":\"明天确认报价\",\"evidenceSentenceIDs\":[\"S2\"],\"deadlineText\":\"明天\"}"]
+            )
         }
-        return "{\"topics\":[{\"title\":\"发名单与报价\",\"summary\":\"周五前发名单，明天确认报价。\",\"sentenceIDs\":[\"S1\",\"S2\"]}]}"
-    }
+    )
     let digest = try await TopicDigestService.organize(sentences: real, model: model, calendar: calendar)
     let feedback = users.last ?? ""
-    check("校验重试反馈只含短编号", feedback.contains("S2") && !feedback.contains("seg-A#r2#1"),
+    check("校验重试反馈只含短编号，不暴露真实句子 ID",
+          feedback.contains("S5") && !feedback.contains("seg-A#r2"),
           "feedback=\(feedback.suffix(160))")
-    check("重试成功后结果映射回真实句子 ID", digest.topics.first?.sentenceIDs == ["seg-A#r2#0", "seg-A#r2#1"])
+    check("重试成功后句子与待办证据映射回真实句子 ID",
+          digest.topics.first?.sentenceIDs == ["seg-A#r2#0", "seg-A#r2#1"]
+          && digest.topics.first?.actionItems.first?.evidenceSentenceIDs == ["seg-A#r2#1"])
 }
 
 do {
-    // N03：跨窗合并进行最终语义核定，后续撤回能覆盖前窗承诺
+    // N03：跨窗合并后只生成一次内容，内容阶段看到的是合并后的全部原话（含后文撤回）
     let chat = [
         sentence("R1", "我周五前把名单发给你。", at: base),
         sentence("R2", "嗯，我记下了。", at: base.addingTimeInterval(5), speaker: .other(name: "同事")),
@@ -865,35 +1058,38 @@ do {
     budget.maxSentencesPerWindow = 2
     budget.overlapSentences = 1
     budget.maxActionsPerTopic = 6
-    var calls: [String] = []
-    let model = ScriptedModel { user in
-        calls.append(user)
-        let ids = user.split(separator: "\n").compactMap { line -> String? in
-            guard line.hasPrefix("[S"), let close = line.firstIndex(of: "]") else { return nil }
-            return String(line[line.index(after: line.startIndex)..<close])
+    let segLog = CallLog()
+    let contentLog = CallLog()
+    let model = TwoStageModel(
+        segment: { user in
+            segLog.record(user)
+            let count = promptShortIDs(user).count
+            return labelsJSON((0..<count).map { $0 == 0 ? "N" : "K" })
+        },
+        content: { user in
+            contentLog.record(user)
+            if user.contains("先取消") {
+                return contentJSON(title: "名单取消", summary: "原本我周五前发名单，后来决定取消，不再发名单。")
+            }
+            return contentJSON(title: "周五发名单", summary: "我周五前把名单发给你。")
         }
-        let joined = ids.map { "\"\($0)\"" }.joined(separator: ",")
-        if user.contains("【补充要求】") {
-            return "{\"topics\":[{\"title\":\"名单取消\",\"summary\":\"原本我周五前发名单，后来决定取消，不再发名单。\",\"sentenceIDs\":[\(joined)]}]}"
-        }
-        if user.contains("不用发") {
-            return "{\"topics\":[{\"title\":\"名单取消\",\"summary\":\"名单不用发了，先取消。\",\"sentenceIDs\":[\(joined)]}]}"
-        }
-        return "{\"topics\":[{\"title\":\"周五发名单\",\"summary\":\"我周五前把名单发给同事。\",\"sentenceIDs\":[\(joined)],\"actionItems\":[{\"text\":\"周五前把名单发给同事\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"周五前\"}]}]}"
-    }
+    )
     let digest = try await TopicDigestService.organize(sentences: chat, model: model, calendar: calendar, budget: budget)
-    check("跨窗合并后执行最终语义核定（含初步结果输入）",
-          calls.count == 3 && calls.contains(where: { $0.contains("初步话题") && $0.contains("以后面原话为准") }),
-          "calls=\(calls.count)")
+    check("跨窗合并后内容阶段只调用一次且收到合并后的全部原话",
+          segLog.count == 2 && contentLog.count == 1
+          && (contentLog.recorded.first ?? "").contains("我周五前把名单发给你")
+          && (contentLog.recorded.first ?? "").contains("名单不用发了，先取消"),
+          "seg=\(segLog.count) content=\(contentLog.count)")
     check("后续撤回覆盖前窗承诺（最终无待办且摘要反映取消）",
           digest.topics.count == 1 && digest.topics[0].title == "名单取消"
           && digest.topics[0].actionItems.isEmpty
-          && digest.topics[0].summary.contains("取消"),
-          "\(digest.topics.map { ($0.title, $0.actionItems.count) })")
+          && digest.topics[0].summary.contains("取消")
+          && digest.topics[0].sentenceIDs == ["R1", "R2", "R3"],
+          "\(digest.topics.map { ($0.title, $0.actionItems.count, $0.sentenceIDs) })")
 }
 
 do {
-    // N02：窗口话题同时命中两个已有话题时不强行合并；模型确认后可分回两个话题
+    // N02：后窗话题同时命中两个已有话题（边界争议）→ 不强行合并，新句子按时间就近归入并提示复核
     let five = [
         sentence("M1", "我周五前把甲方案发给你。", at: base),
         sentence("M2", "先这样定下来。", at: base.addingTimeInterval(5)),
@@ -904,67 +1100,71 @@ do {
     var budget = TopicDigestBudget()
     budget.maxSentencesPerWindow = 4
     budget.overlapSentences = 3
-    let counter = CallLog()
-    let model = ScriptedModel { user in
-        counter.bump()
-        let ids = user.split(separator: "\n").compactMap { line -> String? in
-            guard line.hasPrefix("[S"), let close = line.firstIndex(of: "]") else { return nil }
-            return String(line[line.index(after: line.startIndex)..<close])
-        }
-        if user.contains("【补充要求】") {
-            // 模型重新核定边界：前两句=话题甲，其余=话题乙
-            let a = Array(ids.prefix(2))
-            let b = Array(ids.dropFirst(2))
-            var topics: [String] = []
-            if !a.isEmpty {
-                topics.append("{\"title\":\"话题甲\",\"summary\":\"讨论甲方案\",\"sentenceIDs\":[\(a.map { "\"\($0)\"" }.joined(separator: ","))]}")
+    let segLog = CallLog()
+    let contentLog = CallLog()
+    let model = TwoStageModel(
+        segment: { user in
+            segLog.record(user)
+            // 第一个窗口（含「我周五前把甲方案发给你」）：话题甲 = M1,M2；话题乙 = M3,M4
+            if user.contains("我周五前把甲方案发给你") {
+                return labelsJSON(["N", "K", "N", "K"])
             }
-            if !b.isEmpty {
-                topics.append("{\"title\":\"话题乙\",\"summary\":\"讨论乙方案\",\"sentenceIDs\":[\(b.map { "\"\($0)\"" }.joined(separator: ","))]}")
+            // 第二个窗口 [M2,M3,M4,M5]：模型把它们看成一个话题（同时命中甲、乙）
+            return labelsJSON(["N", "K", "K", "K"])
+        },
+        content: { user in
+            contentLog.record(user)
+            if user.contains("甲方案") && !user.contains("乙方案") {
+                return contentJSON(title: "话题甲", summary: "讨论甲方案安排。")
             }
-            return "{\"topics\":[\(topics.joined(separator: ","))]}"
+            return contentJSON(title: "话题乙", summary: "讨论乙方案预算。")
         }
-        if !user.contains("甲方案") && ids.count == 4 {
-            // 第二个窗口：一个话题覆盖全部（同时命中甲、乙）
-            return "{\"topics\":[{\"title\":\"合并话题\",\"summary\":\"讨论甲方案和乙方案\",\"sentenceIDs\":[\(ids.map { "\"\($0)\"" }.joined(separator: ","))]}]}"
-        }
-        return "{\"topics\":[{\"title\":\"话题甲\",\"summary\":\"讨论甲方案\",\"sentenceIDs\":[\"S1\",\"S2\"]},{\"title\":\"话题乙\",\"summary\":\"讨论乙方案\",\"sentenceIDs\":[\"S3\",\"S4\"]}]}"
-    }
+    )
     let digest = try await TopicDigestService.organize(sentences: five, model: model, calendar: calendar, budget: budget)
-    check("边界争议不强行合并为同一话题",
-          digest.topics.map(\.title) == ["话题甲", "话题乙"] && counter.count == 3,
-          "titles=\(digest.topics.map(\.title)) calls=\(counter.count)")
+    check("边界争议时不强行合并两个已有话题，新句子按时间就近归入",
+          digest.topics.map(\.title) == ["话题甲", "话题乙"]
+          && digest.topics[0].sentenceIDs == ["M1", "M2"]
+          && digest.topics[1].sentenceIDs == ["M3", "M4", "M5"]
+          && segLog.count == 2 && contentLog.count == 2,
+          "topics=\(digest.topics.map { ($0.title, $0.sentenceIDs) }) seg=\(segLog.count) content=\(contentLog.count)")
+    check("边界争议在复核提示中写明",
+          (digest.reviewNotes ?? []).contains(where: { $0.contains("边界") && $0.contains("复核") }),
+          "notes=\(String(describing: digest.reviewNotes))")
 }
 
 do {
-    // N02 兜底：模型无法确认边界时保留不同话题并标记复核提示
-    let five = [
-        sentence("F1", "我周五前把甲方案发给你。", at: base),
-        sentence("F2", "先这样定下来。", at: base.addingTimeInterval(5)),
-        sentence("F3", "我明天下午确认乙方案预算。", at: base.addingTimeInterval(10)),
-        sentence("F4", "乙方案预算下周再谈。", at: base.addingTimeInterval(15)),
-        sentence("F5", "那就先按这个来。", at: base.addingTimeInterval(20))
-    ]
+    // 内容多次校验不过（摘要编造时间 + 待办证据编号无效）→ 降级：标题/该保留的待办沿用，
+    // 摘要改为原话摘录、无效待办略去，并在复核提示里写明，不让整天卡在失败
+    let single = [sentence("X1", "我周五前发名单。", at: base)]
     var budget = TopicDigestBudget()
-    budget.maxSentencesPerWindow = 4
-    budget.overlapSentences = 3
-    budget.maxAttempts = 1
-    let model = ScriptedModel { user in
-        if user.contains("【补充要求】") { return "不是 JSON" }
-        let ids = user.split(separator: "\n").compactMap { line -> String? in
-            guard line.hasPrefix("[S"), let close = line.firstIndex(of: "]") else { return nil }
-            return String(line[line.index(after: line.startIndex)..<close])
+    budget.maxAttempts = 2
+    let counter = CallLog()
+    let model = TwoStageModel(
+        segment: { user in
+            let count = promptShortIDs(user).count
+            return labelsJSON((0..<count).map { $0 == 0 ? "N" : "K" })
+        },
+        content: { _ in
+            counter.bump()
+            return """
+            {"title":"发名单","summary":"约定下周三把名单发出去。","actionItems":[{"text":"周五前发名单","evidenceSentenceIDs":["S1"],"deadlineText":"周五前"},{"text":"周六整理合同","evidenceSentenceIDs":["S2"]}]}
+            """
         }
-        if !user.contains("甲方案") && ids.count == 4 {
-            return "{\"topics\":[{\"title\":\"合并话题\",\"summary\":\"讨论甲方案和乙方案\",\"sentenceIDs\":[\(ids.map { "\"\($0)\"" }.joined(separator: ","))]}]}"
-        }
-        return "{\"topics\":[{\"title\":\"话题甲\",\"summary\":\"讨论甲方案\",\"sentenceIDs\":[\"S1\",\"S2\"]},{\"title\":\"话题乙\",\"summary\":\"讨论乙方案\",\"sentenceIDs\":[\"S3\",\"S4\"]}]}"
-    }
-    let digest = try await TopicDigestService.organize(sentences: five, model: model, calendar: calendar, budget: budget)
-    check("边界无法确认时保守保留不同话题并提示复核",
-          digest.topics.map(\.title) == ["话题甲", "话题乙"]
-          && (digest.reviewNotes ?? []).contains(where: { $0.contains("复核") }),
-          "titles=\(digest.topics.map(\.title)) notes=\(String(describing: digest.reviewNotes))")
+    )
+    let digest = try await TopicDigestService.organize(sentences: single, model: model, calendar: calendar, budget: budget)
+    let notes = digest.reviewNotes ?? []
+    check("内容多次不过时摘要降级为原话摘录、无效待办略去、可用的待办保留",
+          counter.count == 2
+          && digest.topics.count == 1
+          && digest.topics[0].title == "发名单"
+          && digest.topics[0].summary == "我周五前发名单。"
+          && digest.topics[0].actionItems.count == 1
+          && digest.topics[0].actionItems[0].text == "周五前发名单",
+          "summary=\(digest.topics.first?.summary ?? "") actions=\(String(describing: digest.topics.first?.actionItems))")
+    check("降级内容写入复核提示",
+          notes.contains(where: { $0.contains("原话摘录") })
+          && notes.contains(where: { $0.contains("已略去") }),
+          "notes=\(notes)")
 }
 
 do {
@@ -1037,10 +1237,10 @@ do {
 
 print()
 print("---------------------------------------------")
-print("Round 3 回归：分组核定覆盖守恒、上下文失效、句尾越界、指纹安全")
+print("Round 3 回归：话题分组覆盖守恒、上下文失效、句尾越界、指纹安全")
 
 do {
-    // X01：超长输入进入分组核定——旧话题必须全部被移除，不能与新结果重复覆盖
+    // 跨窗重叠句拼接：三个窗口各自看到部分句子，重叠句把话题串成一个，覆盖守恒（每句恰好一次）
     let four = [
         sentence("G1", "我周五前把甲方案发给你。", at: base),
         sentence("G2", "好，先这样定。", at: base.addingTimeInterval(5)),
@@ -1050,32 +1250,34 @@ do {
     var budget = TopicDigestBudget()
     budget.maxSentencesPerWindow = 2
     budget.overlapSentences = 1
-    budget.maxConsolidationCharacters = 100   // 强制走分组核定路径
-    let calls = CallLog()
-    let model = ScriptedModel { user in
-        calls.bump()
-        let ids = user.split(separator: "\n").compactMap { line -> String? in
-            guard line.hasPrefix("[S"), let close = line.firstIndex(of: "]") else { return nil }
-            return String(line[line.index(after: line.startIndex)..<close])
+    let segLog = CallLog()
+    let contentLog = CallLog()
+    let model = TwoStageModel(
+        segment: { user in
+            segLog.record(user)
+            let count = promptShortIDs(user).count
+            return labelsJSON((0..<count).map { $0 == 0 ? "N" : "K" })
+        },
+        content: { user in
+            contentLog.record(user)
+            return contentJSON(title: "跨窗话题", summary: "讨论甲方案与乙方案安排。")
         }
-        if user.contains("跨多个窗口合并的同一话题的初步结果") {
-            // 分组核定：把模型给出的 4 句分成两个真实话题
-            guard ids.count == 4 else { return "{\"topics\":[]}" }
-            return "{\"topics\":[\(topicJSON(Array(ids.prefix(2)), "话题甲", "确认甲方案安排")),\(topicJSON(Array(ids.dropFirst(2)), "话题乙", "确认乙方案预算"))]}"
-        }
-        // 每个窗口都返回一个覆盖全部句子的同一话题（制造跨窗合并话题）
-        return "{\"topics\":[\(topicJSON(ids, "跨窗话题", "安排甲方案和乙方案"))]}"
-    }
+    )
     let digest = try await TopicDigestService.organize(
         sentences: four, model: model, calendar: calendar, budget: budget
     )
     let covered = digest.topics.flatMap(\.sentenceIDs).sorted()
-    check("分组核定后旧话题不残留（每个句子恰好覆盖一次）",
-          digest.topics.map(\.title) == ["话题甲", "话题乙"]
+    check("跨窗拼接后每个句子恰好覆盖一次且话题唯一",
+          digest.topics.map(\.title) == ["跨窗话题"]
           && covered == ["G1", "G2", "G3", "G4"]
-          && (digest.ignoredSentenceIDs ?? []).isEmpty,
-          "titles=\(digest.topics.map(\.title)) covered=\(covered) calls=\(calls.count)")
-    check("长输入分组核定确实调用过模型（3 个窗口 + 1 次分组）", calls.count == 4, "calls=\(calls.count)")
+          && (digest.ignoredSentenceIDs ?? []).isEmpty
+          && digest.topics[0].actionItems.isEmpty,
+          "titles=\(digest.topics.map(\.title)) covered=\(covered)")
+    check("三个窗口各分段一次，合并后只生成一次内容",
+          segLog.count == 3 && contentLog.count == 1
+          && (contentLog.recorded.first ?? "").contains("乙方案我明天确认")
+          && (contentLog.recorded.first ?? "").contains("我周五前把甲方案发给你"),
+          "seg=\(segLog.count) content=\(contentLog.count)")
 }
 
 do {
@@ -1133,6 +1335,321 @@ do {
     )
     check("超大但有限的时间可安全生成指纹",
           !TopicDigestFingerprint.make([far]).isEmpty)
+}
+
+// MARK: - v3 两阶段整理纯逻辑回归
+
+print()
+print("---------------------------------------------")
+print("两阶段整理：标签解析、确定性分段/合并、内容校验与降级")
+
+do {
+    // 语义 token 同义归一化：模型把原话的「礼拜五」概括成「周五」、把「六个」写成「6个」不算编造
+    check("礼拜五/星期五 等价于 周五",
+          TopicEvidenceGuard.containsSemanticToken("周五", in: "礼拜五找小张开会")
+          && TopicEvidenceGuard.containsSemanticToken("周五", in: "星期五下午开会")
+          && TopicEvidenceGuard.containsSemanticToken("下周五", in: "下礼拜五碰头"))
+    check("时间修饰不同仍不命中",
+          !TopicEvidenceGuard.containsSemanticToken("周五", in: "下礼拜五碰头")
+          && !TopicEvidenceGuard.containsSemanticToken("周六", in: "礼拜五找小张开会"))
+    check("周天等价于周日", TopicEvidenceGuard.containsSemanticToken("周日", in: "周天一起吃饭"))
+    check("中文数字与阿拉伯数字互通",
+          TopicEvidenceGuard.containsSemanticToken("6个", in: "六个人要开会")
+          && TopicEvidenceGuard.containsSemanticToken("六个", in: "6个人要开会")
+          && TopicEvidenceGuard.containsSemanticToken("12", in: "十二点开始")
+          && TopicEvidenceGuard.containsSemanticToken("十二点", in: "12点开始"))
+    check("数字边界仍然严格",
+          !TopicEvidenceGuard.containsSemanticToken("6", in: "十六个人")
+          && !TopicEvidenceGuard.containsSemanticToken("五家", in: "十五家门店"))
+    let realDay = [
+        sentence("R1", "礼拜五找小张开会。", at: base),
+        sentence("R2", "我礼拜六跟麦克碰头。", at: base.addingTimeInterval(5))
+    ]
+    check("「周五」「周六」摘要不再被误判为原话没有的时间",
+          TopicEvidenceGuard.unsupportedSummaryToken(title: "周五开会与周六碰头", summary: "约定周五找小张，周六见麦克。", sentences: realDay) == nil)
+    check("修复后保留含同义日期的分句",
+          TopicEvidenceGuard.repairedText("周五找小张开会，6个议题要确认", limit: 40, sentences: realDay) == "周五找小张开会")
+}
+
+do {
+    let ok = try TopicDigestPrompt.parseSegmentation(from: "{\"labels\":[\"n\",\" k \",\"I\"]}", expectedCount: 3)
+    check("标签解析归一化大小写与空白", ok == ["N", "K", "I"], "\(ok)")
+    for bad in ["{\"labels\":[\"N\",\"K\"]}", "{\"labels\":[\"N\",\"X\",\"K\"]}", "{\"labels\":\"N\"}", "[]", "not json"] {
+        do {
+            _ = try TopicDigestPrompt.parseSegmentation(from: bad, expectedCount: 3)
+            check("非法标签输出被拒绝: \(bad)", false, "应抛错")
+        } catch is TopicDigestParseError {
+            check("非法标签输出被拒绝: \(bad)", true)
+        } catch {
+            check("非法标签输出被拒绝: \(bad)", false, "\(error)")
+        }
+    }
+    let schema = TopicDigestPrompt.segmentationJSONSchema(count: 4)
+    check("分段 schema 固定长度并限定三种标签",
+          schema.contains("\"minItems\": 4") && schema.contains("\"maxItems\": 4")
+          && schema.contains("\"enum\": [\"N\", \"K\", \"I\"]") && schema.contains("\"required\": [\"labels\"]"))
+    check("内容 schema 必填 title/summary/actionItems 且待办证据必填",
+          TopicDigestPrompt.contentJSONSchema.contains("\"required\": [\"title\", \"summary\", \"actionItems\"]")
+          && TopicDigestPrompt.contentJSONSchema.contains("\"required\": [\"text\", \"evidenceSentenceIDs\"]"))
+    check("分段与内容提示词都标出阶段标记",
+          TopicDigestPrompt.segmentationUserPrompt(sentences: sentences, calendar: calendar).hasPrefix(TopicDigestPrompt.segmentationMarker)
+          && TopicDigestPrompt.contentUserPrompt(sentences: sentences, calendar: calendar).hasPrefix(TopicDigestPrompt.contentMarker))
+    let content = try TopicDigestPrompt.parseContent(from: "```json\n{\"title\":\"T\",\"summary\":\"S\",\"actionItems\":[{\"text\":\"发名单\",\"evidenceSentenceIDs\":[\"S1\"]}]}\n```")
+    check("内容解析支持代码块且 actionItems 可解码", content.title == "T" && content.actionItems?.count == 1)
+}
+
+do {
+    let list = (0..<6).map { sentence("T\($0)", "句子\($0)", at: base.addingTimeInterval(Double($0) * 5)) }
+    let firstK = try TopicDigestService.topicGroups(
+        from: ["K", "I", "K", "N", "I", "K"], window: list, budget: TopicDigestBudget()
+    )
+    check("首个非 I 标签为 K 时仍开启话题；I 忽略不打断话题；N 开新话题",
+          firstK == [["T0", "T2"], ["T3", "T5"]], "\(firstK)")
+
+    var capBudget = TopicDigestBudget()
+    capBudget.maxTopicsPerWindow = 2
+    let many = try TopicDigestService.topicGroups(
+        from: ["N", "K", "N", "K", "N", "K"], window: list, budget: capBudget
+    )
+    let flat = many.flatMap { $0 }
+    check("话题数超过单窗上限时相邻合并到不超上限且不重不漏",
+          many.count <= 2 && flat == list.map(\.id), "groups=\(many)")
+
+    do {
+        _ = try TopicDigestService.topicGroups(from: ["N", "X"], window: Array(list.prefix(2)), budget: TopicDigestBudget())
+        check("未知标签在归一化阶段被拒绝", false, "应抛错")
+    } catch is TopicDigestParseError {
+        check("未知标签在归一化阶段被拒绝", true)
+    }
+}
+
+do {
+    // 合并：共享句并组；边界争议就近归入；夹着别的话题句子的分组被拆开
+    let five = (0..<5).map { sentence("A\($0)", "句\($0)", at: base.addingTimeInterval(Double($0) * 5)) }
+    let conflict = TopicDigestService.mergePartitions(
+        sentences: five,
+        partitions: [[["A0", "A1"], ["A2", "A3"]], [["A1", "A2", "A3", "A4"]]]
+    )
+    check("后窗话题同时命中两个已有话题：不合并，未覆盖句子就近归入并标记争议",
+          conflict.groups == [["A0", "A1"], ["A2", "A3", "A4"]] && conflict.boundaryConflict,
+          "\(conflict)")
+
+    let shared = TopicDigestService.mergePartitions(
+        sentences: five,
+        partitions: [[["A0", "A1"]], [["A1", "A2"]], [["A2", "A3", "A4"]]]
+    )
+    check("重叠句把相邻窗口的话题串成一个且保持顺序",
+          shared.groups == [["A0", "A1", "A2", "A3", "A4"]] && !shared.boundaryConflict,
+          "\(shared)")
+
+    let three = Array(five.prefix(3))
+    let split = TopicDigestService.mergePartitions(
+        sentences: three,
+        partitions: [[["A0", "A2"]], [["A1"]]]
+    )
+    check("话题中间夹着别的话题句子时按断点拆开，保证连续",
+          split.groups == [["A0"], ["A1"], ["A2"]] && split.boundaryConflict,
+          "\(split)")
+}
+
+do {
+    // 降级修复：去掉带无依据 token 的分句；按分句截断；摘录只含原话
+    let topic = [
+        sentence("D1", "我周五前发名单。", at: base),
+        sentence("D2", "算了，名单不用发了，先取消。", at: base.addingTimeInterval(5))
+    ]
+    let repaired = TopicEvidenceGuard.repairedText(
+        "确定名单，共11人参加。", limit: 40, sentences: topic
+    )
+    check("修复时去掉含原话没有数字的分句，保留其余分句",
+          repaired == "确定名单", "\(String(describing: repaired))")
+    check("分句超长时按完整分句截断而不切数字",
+          TopicEvidenceGuard.repairedText("共11人参加，周五前发名单，另外安排培训", limit: 12, sentences: topic) == "周五前发名单",
+          "\(String(describing: TopicEvidenceGuard.repairedText("共11人参加，周五前发名单，另外安排培训", limit: 12, sentences: topic)))")
+    check("全部可行分句都不在原话依据内时修复失败返回 nil",
+          TopicEvidenceGuard.repairedText("共11人参加，约在下周三", limit: 40, sentences: topic) == nil)
+    let excerpt = TopicEvidenceGuard.excerpt(from: topic, limit: 160)
+    check("原话摘录按顺序拼接且不超过上限",
+          excerpt == "我周五前发名单。 算了，名单不用发了，先取消。", "\(excerpt)")
+    let shortExcerpt = TopicEvidenceGuard.excerpt(from: topic, limit: 6)
+    check("原话摘录截断不产生原句里没有的数字/时间 token",
+          shortExcerpt.count <= 6
+          && TopicEvidenceGuard.semanticTokens(in: shortExcerpt).allSatisfy {
+              TopicEvidenceGuard.containsSemanticToken($0, in: topic.map(\.text).joined(separator: " "))
+          },
+          "\(shortExcerpt)")
+
+    let mapped = TopicDigestService.MappedTopicContent(
+        title: "下周三计划",
+        summary: "周五前发名单。",
+        actions: [
+            TopicActionDraft(text: "周五前发名单", evidenceSentenceIDs: ["D1"], deadlineText: "周五"),
+            TopicActionDraft(text: "取消发名单", evidenceSentenceIDs: ["D2"]),
+            TopicActionDraft(text: "周六发合同", evidenceSentenceIDs: ["D404"])
+        ]
+    )
+    let salvaged = TopicDigestService.salvageContent(
+        mapped, sentences: topic, ordinal: 2, budget: TopicDigestBudget()
+    )
+    check("降级修复：标题回退原话摘录、摘要去掉无依据分句、仅保留通过证据校验的待办",
+          salvaged.content.title == "我周五前发名单。 算了，名单不用发了，先取消。"
+          && salvaged.content.summary == "周五前发名单"
+          && salvaged.content.actions.count == 1
+          && salvaged.content.actions[0].text == "周五前发名单"
+          && salvaged.notes.contains(where: { $0.contains("第 2 个话题") && $0.contains("原话摘录") })
+          && salvaged.notes.contains(where: { $0.contains("已略去") }),
+          "content=\(salvaged.content) notes=\(salvaged.notes)")
+}
+
+do {
+    // 进度回报：分段、整理话题、校验各阶段都会回报
+    final class ProgressBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [String] = []
+        func add(_ text: String) { lock.lock(); items.append(text); lock.unlock() }
+        var all: [String] { lock.lock(); defer { lock.unlock() }; return items }
+    }
+    let box = ProgressBox()
+    let model = TwoStageModel(
+        segment: { user in
+            let count = promptShortIDs(user).count
+            return labelsJSON((0..<count).map { $0 == 0 ? "N" : "K" })
+        },
+        content: { _ in contentJSON(title: "安排", summary: "讨论安排。") }
+    )
+    _ = try await TopicDigestService.organize(
+        sentences: [sentence("P1", "我周五前发名单。", at: base), sentence("P2", "好。", at: base.addingTimeInterval(5), speaker: .other(name: "同事"))],
+        model: model, calendar: calendar,
+        progress: { box.add($0) }
+    )
+    let stages = box.all
+    check("整理过程回报分段/整理话题/校验进度",
+          stages.contains(where: { $0.contains("切分话题") })
+          && stages.contains(where: { $0.contains("整理话题（1/1）") })
+          && stages.contains(where: { $0.contains("校验") }),
+          "\(stages)")
+}
+
+do {
+    // 整理断点：分段按窗口、内容按话题保存；续跑只补没做完的部分，结果与一次性跑完一致
+    let chat = [
+        sentence("K1", "主题甲：我周五前把名单发给你。", at: base),
+        sentence("K2", "主题甲：北京先选五家门店。", at: base.addingTimeInterval(5)),
+        sentence("K3", "主题乙：明天下午确认报价。", at: base.addingTimeInterval(60)),
+        sentence("K4", "主题乙：我周四前回复付款周期。", at: base.addingTimeInterval(65)),
+        sentence("K5", "主题乙：付款周期再确认。", at: base.addingTimeInterval(70))
+    ]
+    var budget = TopicDigestBudget()
+    budget.maxSentencesPerWindow = 2
+    budget.overlapSentences = 1
+    budget.maxWindowCharacters = 4000
+    func makeModel(_ segLog: CallLog, _ contentLog: CallLog) -> TwoStageModel {
+        TwoStageModel(
+            segment: { user in
+                segLog.record(user)
+                let lines = user.split(separator: "\n").filter { $0.hasPrefix("[S") }
+                var labels: [String] = []
+                var previousKind: String?
+                for line in lines {
+                    let kind = line.contains("主题甲") ? "甲" : "乙"
+                    labels.append(kind == previousKind ? "K" : "N")
+                    previousKind = kind
+                }
+                return labelsJSON(labels)
+            },
+            content: { user in
+                contentLog.record(user)
+                if user.contains("主题甲") {
+                    return contentJSON(title: "主题甲", summary: "围绕主题甲作出安排。")
+                }
+                return contentJSON(title: "主题乙", summary: "围绕主题乙确认报价。")
+            }
+        )
+    }
+    let baseSeg = CallLog()
+    let baseContent = CallLog()
+    let fullDigest = try await TopicDigestService.organize(
+        sentences: chat, model: makeModel(baseSeg, baseContent), calendar: calendar, budget: budget
+    )
+    let windowCount = baseSeg.count
+    let topicCount = baseContent.count
+    check("断点测试基线：多窗口多话题",
+          windowCount == 4 && topicCount == 2 && fullDigest.topics.map(\.title) == ["主题甲", "主题乙"],
+          "windows=\(windowCount) topics=\(topicCount)")
+
+    final class CheckpointBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [TopicDigestService.OrganizeCheckpoint] = []
+        func add(_ checkpoint: TopicDigestService.OrganizeCheckpoint) {
+            lock.lock(); items.append(checkpoint); lock.unlock()
+        }
+        var all: [TopicDigestService.OrganizeCheckpoint] {
+            lock.lock(); defer { lock.unlock() }; return items
+        }
+    }
+    let box = CheckpointBox()
+    let captureSeg = CallLog()
+    let captureContent = CallLog()
+    _ = try await TopicDigestService.organize(
+        sentences: chat, model: makeModel(captureSeg, captureContent), calendar: calendar, budget: budget,
+        onCheckpoint: { box.add($0) }
+    )
+    let checkpoints = box.all
+    check("每个分段窗口与每个话题完成后都回报断点",
+          checkpoints.count == windowCount + topicCount
+          && checkpoints.contains(where: { $0.partitions.count == 1 && $0.topics.isEmpty })
+          && checkpoints.contains(where: { $0.partitions.count == windowCount && $0.topics.count == 1 }),
+          "checkpoints=\(checkpoints.count)")
+
+    // 场景 A：第 1 窗分段后中断 → 续跑只分段剩余窗口，内容全部重做
+    if let afterFirstWindow = checkpoints.first(where: { $0.partitions.count == 1 && $0.topics.isEmpty }) {
+        let segLog = CallLog()
+        let contentLog = CallLog()
+        let resumed = try await TopicDigestService.organize(
+            sentences: chat, model: makeModel(segLog, contentLog), calendar: calendar, budget: budget,
+            checkpoint: afterFirstWindow
+        )
+        check("从分段断点续跑：跳过已完成窗口、内容仍逐个生成且结果一致",
+              segLog.count == windowCount - 1 && contentLog.count == topicCount
+              && resumed.topics.map(\.title) == fullDigest.topics.map(\.title)
+              && resumed.topics.map(\.sentenceIDs) == fullDigest.topics.map(\.sentenceIDs),
+              "seg=\(segLog.count) content=\(contentLog.count)")
+    } else {
+        check("从分段断点续跑：缺少首个窗口断点样本", false)
+    }
+
+    // 场景 B：分段全部完成、第 1 个话题内容完成后中断 → 续跑不再分段、不再生成第 1 个话题
+    if let afterFirstTopic = checkpoints.first(where: { $0.partitions.count == windowCount && $0.topics.count == 1 }) {
+        let segLog = CallLog()
+        let contentLog = CallLog()
+        let resumed = try await TopicDigestService.organize(
+            sentences: chat, model: makeModel(segLog, contentLog), calendar: calendar, budget: budget,
+            checkpoint: afterFirstTopic
+        )
+        check("从内容断点续跑：不再分段、只生成剩余话题且结果一致",
+              segLog.count == 0 && contentLog.count == topicCount - 1
+              && resumed.topics == fullDigest.topics
+              && resumed.reviewNotes == fullDigest.reviewNotes,
+              "seg=\(segLog.count) content=\(contentLog.count)")
+    } else {
+        check("从内容断点续跑：缺少首个话题断点样本", false)
+    }
+
+    // 场景 C：断点里的分段引用了不存在的句子 → 丢弃整份断点，从头整理
+    let bad = TopicDigestService.OrganizeCheckpoint(
+        partitions: [[["NOT_A_REAL_ID"]]],
+        topics: [.init(sentenceIDs: ["K1", "K2"], draft: TopicDraft(title: "坏断点", summary: "坏断点", sentenceIDs: ["K1", "K2"]), notes: [])]
+    )
+    let segLog = CallLog()
+    let contentLog = CallLog()
+    let resumed = try await TopicDigestService.organize(
+        sentences: chat, model: makeModel(segLog, contentLog), calendar: calendar, budget: budget,
+        checkpoint: bad
+    )
+    check("非法断点被丢弃：窗口与话题全部重算且不混入坏内容",
+          segLog.count == windowCount && contentLog.count == topicCount
+          && resumed.topics.map(\.title) == fullDigest.topics.map(\.title),
+          "seg=\(segLog.count) content=\(contentLog.count) titles=\(resumed.topics.map(\.title))")
 }
 
 print()

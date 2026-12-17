@@ -74,11 +74,12 @@ struct TopicTimelineView: View {
             Text(hint ?? "")
         }
         .onAppear {
-            topics.refresh()
             let days = topics.availableDays()
             if !days.contains(selected), let first = days.first {
                 selected = first
             }
+            topics.focus(on: selected)
+            topics.refresh()
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-expandFirstTopic"),
                let first = topics.snapshot(for: selected)?.topics.first {
@@ -90,9 +91,9 @@ struct TopicTimelineView: View {
             #endif
         }
         .onChange(of: localModel.state) { _, newState in
-            // 模型下载/载入完成：立刻补跑缺失或过期的话题整理（下载期间没有整理入口）。
+            // 模型下载/载入/重试就绪：清除历史失败标记，立刻补跑缺失或过期的话题整理。
             if newState == .ready {
-                topics.refresh()
+                topics.modelDidBecomeReady()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
@@ -157,10 +158,12 @@ struct TopicTimelineView: View {
     private func dayChip(_ day: Date) -> some View {
         let isSelected = calendar.isDate(day, inSameDayAs: selected)
         return Button {
-            selected = calendar.startOfDay(for: day)
+            let dayStart = calendar.startOfDay(for: day)
+            selected = dayStart
             expanded.removeAll()
             playingSentenceID = nil
             playback.stop()
+            topics.focus(on: dayStart)
         } label: {
             VStack(spacing: 2) {
                 Text(dayNumber(day))
@@ -473,15 +476,24 @@ struct TopicTimelineView: View {
     }
 
     private var organizingCard: some View {
-        HStack(spacing: 10) {
-            ProgressView()
-                .controlSize(.small)
-            Text("正在按聊天话题整理这一天的转写…")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.ink.opacity(0.8))
-            Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在按聊天话题整理这一天的转写…")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.ink.opacity(0.8))
+                Spacer(minLength: 0)
+            }
+            if let detail = topics.progress(for: selected) {
+                Text("\(detail) · 结果会按话题逐个生成并校验")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("正在整理话题")

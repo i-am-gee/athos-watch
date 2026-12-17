@@ -40,7 +40,7 @@ struct SettingsView: View {
             .onChange(of: localModel.state) { _, newState in
                 // 模型就绪后立刻补跑当天/历史缺整理或过期的话题（下载期间页面没有可整理的入口）。
                 if newState == .ready {
-                    TopicStore.shared.refresh()
+                    TopicStore.shared.modelDidBecomeReady()
                 }
             }
             .background {

@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import UIKit
 
 /// 手机端的话题整理主存储（V2 第一稿）。
 ///
@@ -53,8 +54,12 @@ final class TopicStore: ObservableObject {
     private var dayVersions: [Date: Int] = [:]
     /// 等待重跑标记（运行中收到新触发 / 模型调用期间输入变化）
     private var needsReorganize: Set<Date> = []
-    /// 同一版本自动整理失败后不再无限自动重试；手动整理/模型恢复/回前台时清除
+    /// 同一版本自动整理失败后不再无限自动重试；手动整理/模型恢复时清除
     private var autoFailureVersion: [Date: Int] = [:]
+    /// 用户当前在话题页查看的日期：自动整理优先处理它，其次按日期从新到旧
+    private(set) var preferredDay: Date?
+    /// 正在整理日期的进度说明（如「正在切分话题（2/9）」），只用于界面提示
+    @Published private(set) var organizingProgress: [Date: String] = [:]
 
     // MARK: 句子索引缓存（R15）
 
@@ -352,20 +357,29 @@ final class TopicStore: ObservableObject {
     }
 
     /// 自动整理调度：按日期版本号判断是否有原话但缺少有效 digest / digest 过期；
-    /// 同一版本失败不无限重试（R03）。索引同步不再消耗更新。
+    /// 同一版本失败不无限自动重试（R03）。索引同步不再消耗更新。
+    ///
+    /// 一次只启动一天：优先用户正在看的日期，其余按日期从新到旧；当天任务结束后在
+    /// `runOrganize` 收尾里再次调度下一天，避免一次性把所有历史日期排进同一队列。
     private func scheduleAutoOrganize() {
         guard !isDemoMode, TopicModelProvider.isAvailable, !storeReadOnly else { return }
         #if DEBUG
         // `-smokeTopicModel` 验收要独占模型队列，不自动整理真实录音日期。
         if ProcessInfo.processInfo.arguments.contains("-smokeTopicModel") { return }
         #endif
-        let days = sentencesByDay.keys.filter { !(sentencesByDay[$0] ?? []).isEmpty }.sorted()
+        guard organizeTasks.isEmpty else { return }
+        let preferred = preferredDay.map { calendar.startOfDay(for: $0) }
+        let days = sentencesByDay.keys
+            .filter { !(sentencesByDay[$0] ?? []).isEmpty }
+            .sorted { lhs, rhs in
+                if lhs == preferred { return true }
+                if rhs == preferred { return false }
+                return lhs > rhs
+            }
         for day in days {
-            guard organizeTasks[day] == nil, statusByDay[day]?.isOrganizing != true else { continue }
             let version = dayVersions[day] ?? 0
             if autoFailureVersion[day] == version { continue }
             let list = sentencesByDay[day] ?? []
-            let statuses = statusesByDay[day] ?? []
             let fp = statusFingerprintByDay[day] ?? Self.emptyStatusFingerprint
             let contextFP = contextFingerprintByDay[day] ?? Self.emptyContextFingerprint
             let digest = stored[dayKey(day)]
@@ -373,6 +387,7 @@ final class TopicStore: ObservableObject {
                 || digest!.isStale(for: list, sessionStatusFingerprint: fp, contextFingerprint: contextFP)
             guard stale else { continue }
             Task { await self.organize(day: day) }
+            return
         }
     }
 
@@ -546,12 +561,33 @@ final class TopicStore: ObservableObject {
 
     // MARK: - 组织话题
 
-    /// 回到前台 / 模型恢复可用时调用：清除自动失败标记并重新扫描有原话但缺有效 digest 的日期（R03-C）。
+    /// 回到前台 / 模型恢复可用时调用：重新扫描有原话但缺有效 digest 的日期。
+    /// 已经失败过的版本不会因为进页面/回前台/重启页面就清掉失败标记重跑（失败状态保持稳定，
+    /// 等用户点「重试整理」、模型恢复就绪或转写内容真的变化后再自动整理）。
     func refresh() {
         guard !isDemoMode else { return }
         AudioLibrary.shared.reload()
-        autoFailureVersion.removeAll()
         refreshFromLibrary(triggerOrganize: true)
+    }
+
+    /// 本机模型从未就绪变为就绪（下载完成/载入成功/重试成功）时调用：
+    /// 之前失败的日期重新获得自动整理资格。
+    func modelDidBecomeReady() {
+        guard !isDemoMode else { return }
+        autoFailureVersion.removeAll()
+        refresh()
+    }
+
+    /// 用户在日期条上切换日期：把该日期设为当前优先整理的日期，并尝试调度。
+    func focus(on day: Date) {
+        guard !isDemoMode else { return }
+        preferredDay = calendar.startOfDay(for: day)
+        scheduleAutoOrganize()
+    }
+
+    /// 某天当前整理进度说明（无则为 nil）。
+    func progress(for day: Date) -> String? {
+        organizingProgress[calendar.startOfDay(for: day)]
     }
 
     func organize(day: Date) async {
@@ -566,26 +602,52 @@ final class TopicStore: ObservableObject {
             statusByDay[dayStart] = .failed(message)
             return
         }
-        // 同一时间只允许一个整理任务；运行中再收到触发只记「待重跑」，结束后用最新输入再整理一次（R03）。
+        // 同一时间只允许一个整理任务；同一天运行中再收到触发只记「待重跑」，结束后用最新输入再整理一次（R03）。
+        // 手动重试先清该日失败标记（即使此刻别的日期在整理，收尾后的自动调度仍会排上它）。
+        autoFailureVersion.removeValue(forKey: dayStart)
         if let running = organizeTasks[dayStart] {
             needsReorganize.insert(dayStart)
             await running.value
             return
         }
-        autoFailureVersion.removeValue(forKey: dayStart)
+        // 任意日期互斥：`scheduleAutoOrganize()` 连续调用时可能在首个任务登记前就排了多天，
+        // 这些迟到的 `organize(day:)` 不能再起第二天并行整理（共用同一个本机模型与断点），
+        // 直接返回，由当前任务收尾后的 `scheduleAutoOrganize()` 按优先级重新调度。
+        guard organizeTasks.isEmpty else { return }
         let task = Task { @MainActor in
             await self.runOrganize(day: dayStart)
         }
         organizeTasks[dayStart] = task
+        refreshIdleTimer()
         await task.value
     }
 
+    /// 整理期间保持屏幕常亮：本机模型串行整理一天可能数分钟，设备自动锁屏后 App 被挂起/回收，
+    /// 会中断任务且此前的分段/内容进度不保留，下次又从头开始。整理全部结束后恢复系统自动锁屏；
+    /// 退后台或回前台时由 App 入口再次调用，保证状态与 `organizeTasks` 一致。
+    func refreshIdleTimer() {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-smokeTopicModel") {
+            UIApplication.shared.isIdleTimerDisabled = false
+            return
+        }
+        #endif
+        UIApplication.shared.isIdleTimerDisabled = !organizeTasks.isEmpty
+    }
+
     private func runOrganize(day dayStart: Date) async {
-        defer { organizeTasks[dayStart] = nil }
+        defer {
+            organizingProgress[dayStart] = nil
+            organizeTasks[dayStart] = nil
+            // 当前日期整理结束后再调度下一个待整理日期（优先 preferredDay，其次从新到旧）
+            scheduleAutoOrganize()
+            refreshIdleTimer()
+        }
         repeat {
             needsReorganize.remove(dayStart)
             let startVersion = dayVersions[dayStart] ?? 0
             statusByDay[dayStart] = .organizing
+            organizingProgress[dayStart] = "正在准备原话…"
             dayErrors[dayStart] = nil
 
             refreshFromLibrary(triggerOrganize: false)
@@ -611,7 +673,13 @@ final class TopicStore: ObservableObject {
 
             do {
                 let model = try TopicModelProvider.makeDefault()
-                LinkLog.write("话题：开始整理 \(dayKey(dayStart))，原话 \(currentSentences.count) 句")
+                let key = dayKey(dayStart)
+                let modelID = model.modelID
+                LinkLog.write("话题：开始整理 \(key)，原话 \(currentSentences.count) 句")
+                let resumed = loadCheckpoint(dayKey: key, fingerprint: fingerprintBefore, modelID: modelID)
+                if let resumed {
+                    LinkLog.write("话题：从断点继续 \(key)：已完成分段 \(resumed.partitions.count) 段、话题内容 \(resumed.topics.count) 个")
+                }
                 let digest = try await TopicDigestService.organize(
                     sentences: currentSentences,
                     sessionStatuses: statuses,
@@ -619,7 +687,18 @@ final class TopicStore: ObservableObject {
                     algorithmVersion: Self.algorithmVersion,
                     calendar: calendar,
                     extraInstructions: context?.text,
-                    contextFingerprint: contextFP
+                    contextFingerprint: contextFP,
+                    progress: { [weak self] stage in
+                        Task { @MainActor in
+                            self?.organizingProgress[dayStart] = stage
+                        }
+                    },
+                    checkpoint: resumed,
+                    onCheckpoint: { [weak self] checkpoint in
+                        Task { @MainActor in
+                            self?.saveCheckpoint(checkpoint, dayKey: key, fingerprint: fingerprintBefore, modelID: modelID)
+                        }
+                    }
                 )
                 // 模型调用期间输入发生变化（新增/删除/重转/完整性或跨天上下文变化）：丢弃旧结果，用最新输入重跑（R03）。
                 refreshFromLibrary(triggerOrganize: false)
@@ -637,6 +716,7 @@ final class TopicStore: ObservableObject {
                 }
                 // 只有真正落盘成功才算 .ready（R04）
                 if storeDigest(digest, for: dayStart) {
+                    clearCheckpoint(dayKey: key)
                     dayErrors[dayStart] = nil
                     statusByDay[dayStart] = .ready
                     autoFailureVersion.removeValue(forKey: dayStart)
@@ -709,6 +789,66 @@ final class TopicStore: ObservableObject {
     private struct StoredDigest: Codable {
         let dayKey: String
         var digest: ConversationDigest
+    }
+
+    private struct StoredOrganizeCheckpoint: Codable {
+        let dayKey: String
+        let fingerprint: String
+        let algorithmVersion: Int
+        let modelID: String
+        var checkpoint: TopicDigestService.OrganizeCheckpoint
+    }
+
+    /// 断点文件与 digest 同目录：`topic-organize-checkpoint-<dayKey>.json`（每天一份，互不覆盖）。
+    private func checkpointURL(dayKey: String) -> URL {
+        storeURL.deletingLastPathComponent()
+            .appendingPathComponent("topic-organize-checkpoint-\(dayKey).json")
+    }
+
+    /// 只有同一天、同一输入指纹、同一算法版本、同一模型的断点才会被继续使用；
+    /// 其余（含损坏）一律忽略，从头整理。
+    private func loadCheckpoint(
+        dayKey: String,
+        fingerprint: String,
+        modelID: String
+    ) -> TopicDigestService.OrganizeCheckpoint? {
+        guard let data = try? Data(contentsOf: checkpointURL(dayKey: dayKey)),
+              let stored = try? JSONDecoder().decode(StoredOrganizeCheckpoint.self, from: data) else {
+            return nil
+        }
+        guard stored.dayKey == dayKey,
+              stored.fingerprint == fingerprint,
+              stored.algorithmVersion == Self.algorithmVersion,
+              stored.modelID == modelID else {
+            return nil
+        }
+        return stored.checkpoint
+    }
+
+    private func saveCheckpoint(
+        _ checkpoint: TopicDigestService.OrganizeCheckpoint,
+        dayKey: String,
+        fingerprint: String,
+        modelID: String
+    ) {
+        guard !isDemoMode else { return }
+        let stored = StoredOrganizeCheckpoint(
+            dayKey: dayKey,
+            fingerprint: fingerprint,
+            algorithmVersion: Self.algorithmVersion,
+            modelID: modelID,
+            checkpoint: checkpoint
+        )
+        guard let data = try? JSONEncoder().encode(stored) else { return }
+        try? data.write(to: checkpointURL(dayKey: dayKey), options: .atomic)
+    }
+
+    private func clearCheckpoint(dayKey: String) {
+        guard !isDemoMode else { return }
+        try? FileManager.default.removeItem(at: checkpointURL(dayKey: dayKey))
+        // 旧版单文件断点（无日期后缀）已不再使用，顺手清掉
+        let legacy = storeURL.deletingLastPathComponent().appendingPathComponent("topic-organize-checkpoint.json")
+        try? FileManager.default.removeItem(at: legacy)
     }
 
     private func dayKey(_ day: Date) -> String {

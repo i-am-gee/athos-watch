@@ -306,39 +306,57 @@ private enum LocalTopicModelMemory {
     }
 }
 
-/// 约束解码（XGrammar）的一次性准备：词表提取 + 按话题草稿 JSON Schema 编译。
-/// 语法编译和 15 万词表的提取成本高，缓存后每次请求只新建一个 matcher（freshMatcher）。
+/// 约束解码（XGrammar）的一次性准备：词表提取 + 按 JSON Schema 编译。
+/// 语法编译和 15 万词表的提取成本高；按 schema 字符串缓存编译结果（FIFO 淘汰），
+/// 每次请求只新建一个 matcher（freshMatcher）。分段阶段每个窗口一个 schema（长度 = 句数），
+/// 内容阶段共用一个固定 schema。
 private final class LocalGuidedGrammar: @unchecked Sendable {
 
     static let shared = LocalGuidedGrammar()
 
     private let lock = NSLock()
     private var grammarTokenizer: GrammarTokenizer?
-    private var template: GrammarConstraint?
+    private var vocabSizeValue = 0
+    private var compiled: [String: GrammarConstraint] = [:]
+    private var compiledOrder: [String] = []
+    private let cacheCapacity = 6
 
-    func makeConstraint(
+    func makeMatcher(
+        schema: String,
         hostTokenizer: any MLXLMCommon.Tokenizer
     ) throws -> (constraint: GrammarConstraint, vocabSize: Int) {
         lock.lock()
         defer { lock.unlock() }
-        if let grammarTokenizer, let template {
-            return (try template.freshMatcher(), grammarTokenizer.vocabSize)
+        if let existing = compiled[schema] {
+            return (try existing.freshMatcher(), vocabSizeValue)
         }
-        let vocab = TokenizerVocabExtractor.extractForGrammar(from: hostTokenizer)
-        let tokenizer = try GrammarTokenizer(
-            vocab: vocab.vocab,
-            vocabType: vocab.vocabType,
-            eosTokenId: Int32(hostTokenizer.eosTokenId ?? 0)
-        )
+        let tokenizer: GrammarTokenizer
+        if let grammarTokenizer {
+            tokenizer = grammarTokenizer
+        } else {
+            let vocab = TokenizerVocabExtractor.extractForGrammar(from: hostTokenizer)
+            let created = try GrammarTokenizer(
+                vocab: vocab.vocab,
+                vocabType: vocab.vocabType,
+                eosTokenId: Int32(hostTokenizer.eosTokenId ?? 0)
+            )
+            grammarTokenizer = created
+            vocabSizeValue = created.vocabSize
+            tokenizer = created
+        }
         let constraint = try GrammarConstraint(
             tokenizer: tokenizer,
-            jsonSchema: LocalTopicModelSpec.draftJSONSchema,
+            jsonSchema: schema,
             fastForward: true,
             hostTokenizer: hostTokenizer
         )
-        grammarTokenizer = tokenizer
-        template = constraint
-        return (try constraint.freshMatcher(), tokenizer.vocabSize)
+        compiled[schema] = constraint
+        compiledOrder.append(schema)
+        if compiledOrder.count > cacheCapacity {
+            let evicted = compiledOrder.removeFirst()
+            compiled.removeValue(forKey: evicted)
+        }
+        return (try constraint.freshMatcher(), vocabSizeValue)
     }
 }
 
@@ -432,8 +450,8 @@ actor LocalTopicModelEngine {
 
     // MARK: 生成
 
-    /// 生成一次原始文本。Qwen3 支持思考模式，这里显式关闭，只输出 JSON 草稿。
-    func generate(system: String, user: String) async throws -> String {
+    /// 生成一次符合给定 JSON Schema 的原始文本（约束解码）。Qwen3 支持思考模式，这里显式关闭。
+    func generate(system: String, user: String, schema: String) async throws -> String {
         guard let container else { throw LocalTopicModelError.notLoaded }
         let activity = self.activity
         return try await gate.run {
@@ -446,17 +464,19 @@ actor LocalTopicModelEngine {
                     Task { await self.releaseIfIdle() }
                 }
             }
-            return try await Self.respond(container: container, system: system, user: user)
+            return try await Self.respond(container: container, system: system, user: user, schema: schema)
         }
     }
 
     private static func respond(
         container: ModelContainer,
         system: String,
-        user: String
+        user: String,
+        schema: String
     ) async throws -> String {
         try await container.perform { context in
-            let (constraint, vocabSize) = try LocalGuidedGrammar.shared.makeConstraint(
+            let (constraint, vocabSize) = try LocalGuidedGrammar.shared.makeMatcher(
+                schema: schema,
                 hostTokenizer: context.tokenizer
             )
             let input = UserInput(
@@ -712,7 +732,8 @@ final class LocalTopicModelStore: ObservableObject {
     // MARK: 生成
 
     /// `TopicLanguageModel.complete` 的实现入口：保证已载入后生成原始文本。
-    func complete(system: String, user: String) async throws -> String {
+    /// `schema` 为 nil 时使用旧版整篇草稿 schema（兼容单次草稿接口）；非 nil 时用传入 schema 约束解码。
+    func complete(system: String, user: String, schema: String? = nil) async throws -> String {
         guard installed else {
             switch state {
             case .downloading(let progress):
@@ -729,7 +750,11 @@ final class LocalTopicModelStore: ObservableObject {
         LinkLog.write("语义模型：请求开始（指令 \(system.count) 字，原话提示 \(user.count) 字）")
         do {
             try await ensureLoaded()
-            let output = try await engine.generate(system: system, user: user)
+            let output = try await engine.generate(
+                system: system,
+                user: user,
+                schema: schema ?? LocalTopicModelSpec.draftJSONSchema
+            )
             LinkLog.write("语义模型：请求完成 \(String(format: "%.1f", Date().timeIntervalSince(started)))s，输出 \(output.count) 字")
             return output
         } catch let error as TopicModelUnavailableError {
@@ -776,13 +801,17 @@ final class LocalTopicModelStore: ObservableObject {
     }
 }
 
-/// `TopicLanguageModel` 的 MLX Qwen3-4B 实现：只做「system + user → 原始文本」。
+/// `TopicLanguageModel` 的 MLX Qwen3-4B 实现：只做「system + user + JSON Schema → 原始文本」。
 struct LocalLLMTopicClient: TopicLanguageModel {
 
     var modelID: String { "mlx-qwen3-4b-4bit" }
 
     func complete(system: String, user: String) async throws -> String {
-        try await LocalTopicModelStore.shared.complete(system: system, user: user)
+        try await LocalTopicModelStore.shared.complete(system: system, user: user, schema: nil)
+    }
+
+    func complete(system: String, user: String, jsonSchema: String?) async throws -> String {
+        try await LocalTopicModelStore.shared.complete(system: system, user: user, schema: jsonSchema)
     }
 }
 

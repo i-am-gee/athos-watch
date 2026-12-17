@@ -17,6 +17,18 @@ enum WhisperTranscription {
     static let engineLabel = "whisperkit-large-v3"
     static let modelVariant = "large-v3-v20240930_626MB"
     static let modelRepo = "argmaxinc/whisperkit-coreml"
+    /// WhisperKit 加载模型后还会按该仓库名找分词器（见 `ModelUtilities.loadTokenizer`）。
+    private static let tokenizerRepoName = "openai/whisper-large-v3"
+
+    /// 随包预置的分词器文件：模型权重下载完成后，加载阶段仍会通过 Hub 联网取分词器，
+    /// 国内网络默认 60 秒超时导致 large-v3 永远加载不起来（真机实测）。
+    /// 这里把官方 `openai/whisper-large-v3` 的分词器随 App 打包，首次加载前复制到
+    /// WhisperKit 的本地 hub 搜索路径，做到纯离线加载。
+    private static let bundledTokenizerFiles: [(resource: String, ext: String, destination: String)] = [
+        ("whisper-large-v3-tokenizer", "json", "tokenizer.json"),
+        ("whisper-large-v3-tokenizer-config", "json", "tokenizer_config.json"),
+        ("whisper-large-v3-config", "json", "config.json")
+    ]
 
     /// 模型必需文件（相对模型文件夹）；缺任何一项都视为缓存不完整。
     static let requiredRelativeFiles = [
@@ -275,6 +287,9 @@ enum WhisperTranscription {
     }
 
     private static func createModel() async throws -> WhisperKit {
+        // 分词器必须在加载模型前就位：WhisperKit 若找不到本地 tokenizer.json 会联网下载，
+        // 而该请求默认 60 秒超时，会让已下载好的 620MB 模型权重也加载失败。
+        installBundledTokenizerIfNeeded()
         let folder: URL
         if let cached = cachedModelFolder() {
             folder = cached
@@ -302,6 +317,47 @@ enum WhisperTranscription {
     private static func repoDirectory() -> URL {
         HubApiWrapper(downloadBase: modelBase)
             .localRepoLocation(HubApiWrapper.Repo(id: modelRepo))
+    }
+
+    /// WhisperKit 本地分词器搜索的第一优先目录：`<modelBase>/models/openai/whisper-large-v3`。
+    private static func tokenizerRepoDirectory() -> URL {
+        HubApiWrapper(downloadBase: modelBase)
+            .localRepoLocation(HubApiWrapper.Repo(id: tokenizerRepoName))
+    }
+
+    /// 把随包分词器复制到 WhisperKit 本地搜索路径；同名文件大小一致则跳过，不一致则覆盖。
+    private static func installBundledTokenizerIfNeeded() {
+        let fm = FileManager.default
+        let dest = tokenizerRepoDirectory()
+        let bundle = Bundle.main
+        var installed: [String] = []
+        for item in bundledTokenizerFiles {
+            let target = dest.appendingPathComponent(item.destination)
+            let source = bundle.url(forResource: item.resource, withExtension: item.ext)
+            let sourceSize = source.flatMap {
+                (try? $0.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            }
+            let targetSize = (try? target.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            if let sourceSize, let targetSize, sourceSize == targetSize, targetSize > 0,
+               fm.fileExists(atPath: target.path) {
+                continue
+            }
+            guard let source, let sourceSize, sourceSize > 0 else {
+                LinkLog.write("手机：WhisperKit 随包分词器缺少 \(item.resource).\(item.ext)，加载模型时可能仍需联网下载分词器")
+                continue
+            }
+            do {
+                try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+                try fm.copyItem(at: source, to: target)
+                installed.append(item.destination)
+            } catch {
+                LinkLog.write("手机：WhisperKit 预置分词器 \(item.destination) 失败（\(error.localizedDescription)）")
+            }
+        }
+        if !installed.isEmpty {
+            LinkLog.write("手机：WhisperKit 已预置本地分词器 \(installed.joined(separator: "、")) → \(dest.path)")
+        }
     }
 
     private static func activeOverrideFolder() -> URL? {

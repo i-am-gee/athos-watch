@@ -28,9 +28,10 @@ struct AthosPhoneApp: App {
             ? probe
             : documents.appendingPathComponent("Received").appendingPathComponent(name)
         let output = documents.appendingPathComponent("whisper-probe.txt")
+        let preferWhisper = args.contains("-whisperProbeOnly")
         Task { @MainActor in
             do {
-                let outcome = try await LocalTranscriber.transcribe(url: source)
+                let outcome = try await LocalTranscriber.transcribe(url: source, preferWhisper: preferWhisper)
                 let lines = outcome.sentences.map {
                     String(format: "[%.2f +%.2f] %@", $0.start, $0.duration, $0.text)
                 }

@@ -1036,6 +1036,33 @@ Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报�
   - **12/11（17 句）**：v3 为 4 个话题；v4.1 为 **2 个话题/5 条待办**（「会议安排与任务讨论」15 句、「体检与接人安排及确认」2 句），耗时 **1 分 09 秒**，`reviewNotes` 为空。
   - 断点文件 `topic-organize-checkpoint-*.json` 三天整理完成后均已删除；`currentAlgorithmVersion` 仍为 4，因此 12/17 的 6 条待办是 v4 旧上限（6 条）下的结果，未用 v4.1 重跑；未知说话人小话题的摘要仍会写「未知说话人提到…」（仅摘要，标题已无此问题）。
 
+### 13.7 ASR 术语表/置信度（Apple 端侧）与 WhisperKit 真机打通（2026-12-18，版本 0000261218 → 0002261218）
+
+**Apple 端侧转写接入术语表 + 置信度 + 多候选（版本 `0000261218`，已提交 `ed404e4`）**
+- 新增 `Shared/Domain/TranscriptionGlossary.swift`：默认 12 个术语（CD、MAU、SLA、H5、OKR、KPI、PMS、AB测试、堂食、外卖、宫保鸡丁、小馄饨），分隔符 `\n \r , ， 、 ; ；`，去引号/空白、忽略大小写去重、单条 ≤24 字、最多 100 条。`AppSettings.transcriptionGlossary` 持久化，设置页「转写术语表」`TextEditor` + 「恢复默认」可维护。
+- `SpeechAnalyzer`：`SpeechTranscriber(transcriptionOptions: [], reportingOptions: [.alternativeTranscriptions], attributeOptions: [.audioTimeRange, .transcriptionConfidence])`；术语表通过 `AnalysisContext().contextualStrings[.general]` + `analyzer.setContext(context)`（`analyzeSequence` 之前）。置信度读 `run[AttributeScopes.SpeechAttributes.ConfidenceAttribute.self]`（点语法 `run[\.speech.transcriptionConfidence]` 编译不过）；汇总样本/低置信度（<0.35）占比/最低值/候选数 → `RecognitionQuality`（`lowConfidenceRatio > 0.4` 且样本存在 → `requiresSecondaryRecognition = true`），无样本不伪造质量。日志：`SpeechAnalyzer 置信度 样本 N 低置信度 x% 最低 y 候选 z 条`。
+- `SFSpeechURLRecognitionRequest`（分窗/补转路径）：`request.contextualStrings = glossary`。
+- 真机探针（`seg-20261211-230147-414.m4a`，TTS 合成音，含已知「小小」读音）：`SpeechAnalyzer 返回 5 条结果 片长 15.4s 术语 12 个`、`置信度 样本 8 低置信度 12% 最低 0.22 候选 8 条`、输出 `engine=speech-analyzer complete=partial [0.78 +7.26] 看望小小小小李。`。
+
+**WhisperKit 真机为什么一直没生效（根因与修复）**
+- 现象：真机无 `Library/Application Support/WhisperKit` 模型缓存；日志 `WhisperKit 首次使用，开始下载模型…` 后直接 `Download failed: The request timed out.`（默认端点 `huggingface.co` 60 秒超时），被 `isLikelyCacheDamage` 识别为临时错误不隔离，回退 Apple。
+- 修复 1（下载镜像回退）：`WhisperTranscription.downloadModel()` 默认端点失败 → 改试 `https://hf-mirror.com`，日志 `WhisperKit 默认端点下载失败（…），改试镜像`；下载到独立 `Staging-…` 目录（约 10 分钟、620MB，402.4MB AudioEncoder + 193.8MB TextDecoder 等），校验必需文件非空 + 写清单后移入规范目录 `…/WhisperKit/models/argmaxinc/whisperkit-coreml/openai_whisper-large-v3-v20240930_626MB`；失败清理本次 Staging。
+- 根因 2：模型下载完成后 `WhisperKit(config)` → `loadModels()` → `loadTokenizerIfNeeded()` → `ModelUtilities.loadTokenizer(for:variant, tokenizerFolder:, additionalSearchPaths:)` 依次找 `hubTokenizerFolder`（`<modelBase>/models/openai/whisper-large-v3`）、`tokenizerFolder`、`[modelFolder, modelFolder 下 hub 路径]` 中是否存在 `tokenizer.json`（本地加载还需 `tokenizer_config.json`，`config.json` 可选）。模型目录没有分词器文件 → 退回 `AutoTokenizerWrapper.from(pretrained: "openai/whisper-large-v3")` 联网下载 → 再次 60 秒超时 → 加载失败回退 Apple。
+- 修复 2（随包预置分词器，版本 `0001261218`）：从 `hf-mirror.com/openai/whisper-large-v3` 取官方分词器文件放入 `Phone/Resources/WhisperTokenizer/`（`whisper-large-v3-tokenizer.json` 2,480,617 B、`whisper-large-v3-tokenizer-config.json` 282,843 B、`whisper-large-v3-config.json` 1,272 B；XcodeGen 作为 App 资源随包）。`WhisperTranscription.createModel()` 开头调用 `installBundledTokenizerIfNeeded()`：复制到 `tokenizerRepoDirectory() = HubApiWrapper(downloadBase: modelBase).localRepoLocation(Repo(id: "openai/whisper-large-v3"))`（同名目标大小一致跳过，不一致覆盖）；日志 `WhisperKit 已预置本地分词器 … → <路径>`。纯离线加载，不再依赖加载期网络。
+- 修复 3（DEBUG 对比探针，版本 `0002261218`）：`LocalTranscriber.transcribe(url:locale:preferWhisper:)` 新增参数（默认 false，供 `-whisperProbe <文件> -whisperProbeOnly` 使用）：有 WhisperKit 候选时直接返回其文本，不等 Apple；正常路径不变。注意 devicectl 透传带 `-whisper…` 的应用参数需加 `--` 分隔。
+
+**真机验证（iPhone 15 Pro Max `00008130-001211900EF8001C`，安装版本 `0002261218`）**
+- 加载：`171705.343Z` 预置分词器 → `171829.839Z 模型已加载 large-v3-v20240930_626MB`（首次含图编译约 84.5 秒）；同进程后续或下次启动约 1.2 秒（`171920.704Z` / `172521.071Z`）。无任何加载期网络请求，离线可用。
+- TTS 探针 `seg-20261211-230147-414.m4a`（15.4 秒，疑似语音 5.8 秒）：WhisperKit 输出 `results=1 segments=1 words=2`、`[0.80 +0.58] 看望`，覆盖 18.0%、2 处缺口 → 判不完整；探针最终仍选 Apple `speech-analyzer`（覆盖 86.9%）。说明该合成音上 WhisperKit 仅识别出开头两字，不能以「已加载」当质量达标。
+- 真实会议片段 `seg-20261217-100014-233.m4a`（598.6 秒，1.8MB，疑似语音 521.7s/103 段）：
+  - WhisperKit：`171920.704`（模型就绪）→ `172040.414` 转写完成，约 **79.7 秒**（约 7.5× 实时）；`results=26 segments=281 words=2071`，聚成 15 句；词级审计覆盖 **86.7%**、缺口 26 处 63.3s；低置信度 5%、无效词时间 20、乱序 56 → `requiresSecondaryRecognition=true`。`-whisperProbeOnly` 复跑同样结果（`172642.855Z`，模型 1.2s 加载后约 81 秒）。
+  - Apple SpeechAnalyzer：`172040.414` → `172054.160` 返回 223 条结果（约 **13.7 秒**），样本 2840、低置信度 3%、最低 0.12、候选 355 条；6 处缺口补转得 2 句（4 窗无语音）；最终 31 句、覆盖 **98.7%**、缺口 4 处 6.0s。
+  - 候选选择：`bestOutcome` 中两者都非完整；Apple 异常计数 0（无无效/乱序词）优于 WhisperKit 的 20 + 2×56 = 132，故自动选中 Apple；随后覆盖 98.7% > 86.7% 也指向 Apple。**WhisperKit 路径已通，但长会议自动选择结果仍是 Apple**。
+  - 文本抽检（非人工标注 CER，仅定性）：WhisperKit 保住了 `MAU / 知识命中率 / Token / Codex / SIP / P95 / 6.93秒 / 7.9 / 活跃数` 等术语与数字，Apple 对应出现 `MVAU / 知识命生率 / 巨大率 / TDU / 首想`；两者对业务词仍有同音错字（WhisperKit `巨答率、互兰、家众商`，Apple `巨大率、布栏/互兰、加工高/加工商`）。尚无人工校对基准，不能给出 CER/漏字率结论。
+- 回归（版本 `0002261218`）：`make promises` 308 项全过、`make topiccheck` 176 项全过、`make watchcheck` 202、`make segmentcheck` 73、`make enginecheck` 14，`make gen` 后工程含 3 个分词器资源且 Info.plist 版本 `0002261218`。
+- 残留：真机容器内留有两个旧暂存目录 `Staging-1797526286`（空）与 `Staging-1797526466-1C40B6`（仅 `.cache/huggingface/download` 元数据）；未在代码里加清理逻辑。
+- 后续：① 排查 WhisperKit 长音频 `AudioInputOptions(audioLoadingMode: .incremental)` 下 20 无效/56 乱序词时间（可评估 `.full` 或 30 秒分窗逐段转写再拼接），让词级时间可靠、覆盖提升；② 建人工校对基准（CER/漏字率/专名正确率）再决定默认引擎；③ 可考虑对 WhisperKit 也做业务词偏置（注意 promptTokens 曾导致时间戳退化）与旧 Staging 自动清理（>24h 且非当前）。
+
 ## 14. 待办（跨阶段，供后续会话）
 - 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
 - **协作规则（2026-12-17 用户指示）**：每次完成代码改动后，按发版规矩更新版本号（`AppVersion.current` + `project.yml` `MARKETING_VERSION`，见 §9.5），运行相关回归（至少 `make promises`，改到话题/共享领域逻辑时加 `make topiccheck`），然后提交并推送到 `https://github.com/i-am-gee/athos-watch.git` 的 `main`，提交信息以当前版本号 `v<HHssyyMMdd>` 开头；不再把多轮改动累积成一次提交。

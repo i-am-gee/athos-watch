@@ -113,7 +113,9 @@ enum LocalTranscriber {
 
     // MARK: 转写主流程
 
-    static func transcribe(url: URL, locale: Locale? = nil) async throws -> Outcome {
+    /// `preferWhisper` 仅供 DEBUG 探针使用：有 WhisperKit 候选时直接返回它（即使不完整），
+    /// 用于把 WhisperKit 文本与 Apple 端侧结果单独取出来对比。
+    static func transcribe(url: URL, locale: Locale? = nil, preferWhisper: Bool = false) async throws -> Outcome {
         let locale = locale ?? debugLocale ?? Locale(identifier: "zh-CN")
 
         // 1. 归一化：读出 16 kHz 单声道、按说话电平放大、写成临时 WAV
@@ -154,6 +156,10 @@ enum LocalTranscriber {
         if mode == .local, !forceServer {
             do {
                 if let whisper = try await whisperOutcome(url: normalizedURL, report: report, locale: locale) {
+                    if preferWhisper {
+                        LinkLog.write("手机：WhisperProbe 强制取 WhisperKit 候选（完整性由日志审计给出，不等 Apple 端侧）")
+                        return whisper
+                    }
                     if whisper.audit.isComplete, !whisper.requiresSecondaryRecognition {
                         return whisper
                     }

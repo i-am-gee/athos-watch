@@ -23,10 +23,9 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-18 00时 该小时首版：接入转写术语表设置（Apple SpeechAnalyzer 上下文词 /
-    /// SFSpeechRecognizer contextualStrings），SpeechAnalyzer 开启置信度与多候选并记录质量，
-    /// 低置信度样本与 WhisperKit 候选按统一口径比较）
-    public static let current = "0000261218"
+    /// （2026-12-18 00时 该小时第三版：DEBUG 探针加 `-whisperProbeOnly`，
+    /// 有 WhisperKit 候选时直接返回其文本用于与 Apple 端侧结果对比）
+    public static let current = "0002261218"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

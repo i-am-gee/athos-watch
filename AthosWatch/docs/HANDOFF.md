@@ -982,5 +982,6 @@ Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报�
 
 ## 14. 待办（跨阶段，供后续会话）
 - 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
+- **协作规则（2026-12-17 用户指示）**：每次完成代码改动后，按发版规矩更新版本号（`AppVersion.current` + `project.yml` `MARKETING_VERSION`，见 §9.5），运行相关回归（至少 `make promises`，改到话题/共享领域逻辑时加 `make topiccheck`），然后提交并推送到 `https://github.com/i-am-gee/athos-watch.git` 的 `main`，提交信息以当前版本号 `v<HHssyyMMdd>` 开头；不再把多轮改动累积成一次提交。
 
 ---

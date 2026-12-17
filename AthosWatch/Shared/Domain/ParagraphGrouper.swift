@@ -50,7 +50,7 @@ public struct ParagraphGrouper {
     /// 判据不靠时间，靠文本：没有句末标点就不算说完。
     public func mergeUnfinished(_ sentences: [Sentence]) -> [Sentence] {
         var merged: [Sentence] = []
-        for sentence in sentences {
+        for sentence in Self.ordered(sentences) {
             if let previous = merged.last,
                let lastChar = previous.text.last,
                !Self.sentenceEnders.contains(lastChar),
@@ -72,7 +72,7 @@ public struct ParagraphGrouper {
     /// 三个约束缺一不可：停顿到点换段、句数封顶、字数封顶。
     public func group(_ sentences: [Sentence]) -> [Sentence] {
         var paragraphs: [Sentence] = []
-        for sentence in sentences {
+        for sentence in Self.ordered(sentences) {
             guard let previous = paragraphs.last else {
                 paragraphs.append(sentence)
                 continue
@@ -132,12 +132,26 @@ public struct ParagraphGrouper {
     /// 标量，判断「这个字的最后一个字符是不是句号」时要来回转换，容易写成 bug。
     public static let sentenceEnders: Set<Character> = Set("。！？!?…；;")
 
+    /// 稳定按开始时间排序。引擎偶尔乱序返回；不排序时 `joined` 的
+    /// `second.end - first.start` 甚至可能是负数，合并后的区间就错了。
+    public static func ordered(_ sentences: [Sentence]) -> [Sentence] {
+        sentences.enumerated().sorted { left, right in
+            let a = left.element.start.isFinite ? left.element.start : 0
+            let b = right.element.start.isFinite ? right.element.start : 0
+            return a == b ? left.offset < right.offset : a < b
+        }.map(\.element)
+    }
+
     private func joined(_ first: Sentence, _ second: Sentence) -> Sentence {
         let separator = Self.needsSpace(first.text, second.text) ? " " : ""
+        // 结束时间取两者较晚者：重叠/嵌套时间戳下，second.end 可能早于 first.end，
+        // 原来用 second.end - first.start 会把段落区间缩短、丢掉尾句覆盖。
+        let start = min(first.start, second.start)
+        let end = max(first.start + first.duration, second.start + second.duration)
         return Sentence(
             text: first.text + separator + second.text,
-            start: first.start,
-            duration: second.end - first.start
+            start: start,
+            duration: max(0.05, end - start)
         )
     }
 

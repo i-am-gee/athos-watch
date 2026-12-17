@@ -1,10 +1,13 @@
 import Foundation
 
-/// 合并决策。每种结果都能在界面上讲清「为什么它被合并/为什么它要等确认」。
+/// 合并决策。每种结果都能在界面上讲清「为什么它被合并 / 为什么它被忽略」。
 enum MergeOutcome: Equatable {
     case created(Commitment)
     /// 同一条承诺的日期被更新——这是「改到下周一吧」应有的结果
     case dueUpdated(commitmentID: UUID, from: Date?, to: Date)
+    /// 又一次明确表达同一件事：不新建，但为已有承诺增加一条独立支持证据
+    case supported(commitmentID: UUID)
+    /// 兼容旧结果（v2.4.0 前的确认流程）；新语音管线不再产生
     case confirmed(commitmentID: UUID)
     case ignored(reason: String)
 
@@ -16,16 +19,21 @@ enum MergeOutcome: Equatable {
 
 /// 判断「这句话是在新建一条、修改一条、还是根本不该记」。
 ///
-/// 整个产品的正确性压在这里。四条规则按顺序生效，每一条都对应一句真实口语：
-///   1. 只是确认（「好」「就这么定」）      → 把待确认的那条转正
-///   2. 改期（「改到下周一吧」）            → 更新同一个 id 的 due，不新建
-///   3. 对方在请求我（「你有空帮我看一下吗？」）→ 记成「对方提的」，等我回应
-///   4. 征询（「要不周五发？」）            → 记成待确认，绝不直接进提醒事项
+/// 产品口径（「只记答应的事」）：
+///   - 明确本人承担 / 明确自我提醒 → 自动新建 `active`
+///   - 明确改期 → 只更新已存在的本人有效承诺
+///   - 闲聊、提问、征询、含糊、否定、假设、转述、请求他人、纯确认词 → 静默忽略（原话仍保留）
+///
+/// 不再创建 `needsConfirmation` 候选项，也不再把「好」当成激活历史条目的密码。
 struct CommitmentMerger {
 
     var parser: PromiseParser
-    /// 动作相似度阈值。低于这个值就当两件事，宁可多一条也不要错误合并。
-    var matchThreshold: Double = 0.40
+    /// 改期动作匹配阈值（设计初值 0.60；待语料校准）。
+    var rescheduleThreshold: Double = 0.60
+    /// 改期匹配要求第一名与第二名的最小差距，避免在多个近似事项间猜测。
+    var rescheduleMargin: Double = 0.15
+    /// 没有事项名的改期，只在最近这段时间内唯一的本人有效承诺上生效。
+    var recentRescheduleWindow: TimeInterval = 600
 
     init(parser: PromiseParser = PromiseParser()) {
         self.parser = parser
@@ -34,12 +42,16 @@ struct CommitmentMerger {
     /// 把一句原话切成「一个承诺一个子句」。
     ///
     /// 口语里一句话常含两件事：「礼拜五提醒我一下要跟小张见面，然后下周二
-    /// 提醒我一下要参加市政府的演讲。」只按整句合并会得到一条，第二个时间
-    /// 被整段吞掉——实测就是这样丢的。中文逗号本身不表示换事，真正换事的
-    /// 是「然后 / 另外 / 还有」这类连接词，所以切点取连接词。
+    /// 提醒我一下要参加市政府的演讲。」真正换事的是连接词，所以切点取连接词；
+    /// 没有逗号时也识别「然后 / 接着 / 另外 / 随后 / 并且」。
     static func clauses(of text: String) -> [String] {
-        // 先按句末标点切：一段话题里常有三五句，每句都可能是一件独立的事。
-        // 再按连接词切：「A，然后 B」里的 A、B 是两个承诺，不是一句。
+        let groups = sentenceClauseGroups(of: text)
+        let flattened = groups.flatMap(\.clauses)
+        return flattened.isEmpty ? [text] : flattened
+    }
+
+    /// 按「独立句 → 句内连接词子句」分组。主语继承只能在同句内发生（P1-02）。
+    static func sentenceClauseGroups(of text: String) -> [(sentence: String, clauses: [String])] {
         var sentences: [String] = []
         var current = ""
         for character in text {
@@ -52,106 +64,155 @@ struct CommitmentMerger {
         if !current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             sentences.append(current)
         }
+        if sentences.isEmpty { sentences = [text] }
 
-        let connectors = ["，然后", "，另外", "，还有", "，接着", "，之后", "，再", "，同时", "；", ";"]
-        var pieces = sentences.isEmpty ? [text] : sentences
-        for connector in connectors {
-            pieces = pieces.flatMap { $0.components(separatedBy: connector) }
+        let connectors = ["，然后", "，另外", "，还有", "，接着", "，之后", "，再", "，同时", "；", ";",
+                          "然后", "接着", "随后", "另外", "并且"]
+        var output: [(sentence: String, clauses: [String])] = []
+        for sentence in sentences {
+            let trimmedSentence = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSentence.isEmpty else { continue }
+            var pieces = [sentence]
+            for connector in connectors {
+                pieces = pieces.flatMap { piece -> [String] in
+                    let parts = piece.components(separatedBy: connector)
+                    guard parts.count > 1 else { return [piece] }
+                    let trimmed = parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    // 只有两侧都像独立子句（自带主语或动作）才切开，否则保留整句交给语义判定（P1-02）。
+                    if trimmed.allSatisfy({ PromiseParser.looksLikeIndependentClause($0) }) { return trimmed }
+                    return [piece]
+                }
+            }
+            let cleaned = pieces
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { $0.count >= 2 }
+            let final = cleaned.isEmpty ? [trimmedSentence] : cleaned
+            output.append((trimmedSentence, final))
         }
-        let cleaned = pieces
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { $0.count >= 2 }
-        return cleaned.isEmpty ? [text] : cleaned
+        return output
     }
 
-    func merge(_ utterance: Utterance, existing: [Commitment]) -> MergeOutcome {
-        let parsed = parser.parse(utterance.text, reference: utterance.recordedAt)
-
-        // 0. 打招呼、试音不是承诺。
-        // 录一段「哈喽，你能听到我吗？」就在待办里冒出两条，用户会直接不信这个功能。
-        // 判据同时要求「没有时间词」「没有对方」，避免把「跟小张说你好」也误杀。
-        let greetings = ["哈喽", "喂", "你好", "测试", "能听到", "听得见", "在吗", "听得到"]
-        if parsed.due == nil, parsed.counterparty == nil,
-           greetings.contains(where: { utterance.text.contains($0) }) {
-            return .ignored(reason: "听上去是打招呼或试音，不是承诺")
+    func merge(
+        _ utterance: Utterance,
+        existing: [Commitment],
+        inheritsMeSubject: Bool = false
+    ) -> MergeOutcome {
+        guard utterance.speaker.isMe else {
+            return .ignored(reason: "已知说话人是他人，不记成我的承诺")
+        }
+        let parsed = parser.parse(utterance.text, reference: utterance.recordedAt,
+                                  inheritsMeSubject: inheritsMeSubject)
+        if let reason = parsed.exclusionReason {
+            return .ignored(reason: reason)
         }
 
-        // 1. 纯确认
-        if parsed.isConfirmation {
-            let pending = existing
-                .filter { $0.status == .needsConfirmation }
-                .sorted { $0.updatedAt > $1.updatedAt }
-            if let target = pending.first {
-                return .confirmed(commitmentID: target.id)
-            }
-            return .ignored(reason: "听上去是确认，但没有找到待确认的条目")
-        }
+        let cutoff = utterance.recordedAt.addingTimeInterval(0.5)
 
-        // 3. 对方在请求我：这不是我的承诺，先挂在「等你回应」
-        if parsed.isRequestToMe, !utterance.speaker.isMe {
-            if let duplicate = existing.first(where: {
-                $0.status == .needsConfirmation && !$0.promisor.isMe
-                    && similarity($0.action, parsed.action) >= 0.7
-            }) {
-                return .ignored(reason: "同一条请求已经记在待确认里：\(duplicate.action)")
+        switch parsed.intent {
+        case .reschedule:
+            guard let newDue = parsed.due else {
+                return .ignored(reason: "改期里没有识别出新的日期")
             }
-            return .created(makeCommitment(from: utterance, parsed: parsed, promisor: utterance.speaker, status: .needsConfirmation))
-        }
-
-        // 2. 改期
-        if parsed.isReschedule, let newDue = parsed.due {
-            let pool = existing.filter { $0.promisor.isMe && ($0.status == .active || $0.status == .needsConfirmation) }
-            let target: Commitment?
-            if parsed.action.isEmpty {
-                // 「改到下周一吧」通常不重复事项名，取最近动过的那条
-                target = pool.sorted {
-                    if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
-                    return $0.createdAt > $1.createdAt
-                }.first
-            } else {
-                let scored = pool
-                    .map { ($0, similarity($0.action, parsed.action)) }
-                    .sorted { $0.1 > $1.1 }
-                target = scored.first(where: { $0.1 >= matchThreshold })?.0
+            guard let target = rescheduleTarget(parsed: parsed, pool: existing,
+                                                cutoff: cutoff, utterance: utterance) else {
+                return .ignored(reason: parsed.action.isEmpty
+                                ? "没有可对应的本人承诺，改期不新建"
+                                : "没有唯一匹配的本人承诺，改期不生效")
             }
-
-            guard let target else {
-                // 没找到能对上的：当成一条新承诺，但语气按原句判断
-                let status: CommitmentStatus = parsed.strength == .firm ? .active : .needsConfirmation
-                return .created(makeCommitment(from: utterance, parsed: parsed, promisor: .me, status: status))
+            // 目标在这句历史原话之后已经被改过（更新的原话 / 用户操作）：保守跳过，不回退。
+            if target.updatedAt > cutoff {
+                return .ignored(reason: "历史原话的改期早于这条承诺的最近更新，保留现状")
+            }
+            if target.due == newDue {
+                return .ignored(reason: "改期后的日期与当前相同")
             }
             return .dueUpdated(commitmentID: target.id, from: target.due, to: newDue)
-        }
 
-        // 4. 征询 / 提议：一律先进待确认
-        if parsed.isQuestion || parsed.strength == .offer {
-            if parsed.action.isEmpty {
-                return .ignored(reason: "没听出具体答应的事")
+        case .commitment, .selfReminder:
+            guard parsed.hasExecutableAction else {
+                return .ignored(reason: parsed.exclusionReason ?? "没听出具体答应的事")
             }
-            return .created(makeCommitment(from: utterance, parsed: parsed, promisor: .me, status: .needsConfirmation))
-        }
-
-        // 5. 有保留的承诺也要确认
-        if parsed.strength == .tentative {
-            if parsed.action.isEmpty {
-                return .ignored(reason: "没听出具体答应的事")
-            }
-            return .created(makeCommitment(from: utterance, parsed: parsed, promisor: .me, status: .needsConfirmation))
-        }
-
-        // 6. 明确承诺
-        if parsed.strength == .firm, !parsed.action.isEmpty {
-            if let duplicate = existing.first(where: {
-                $0.status != .dropped && $0.status != .superseded
-                    && similarity($0.action, parsed.action) >= 0.75
-                    && $0.due == parsed.due
-            }) {
-                return .ignored(reason: "同一件事、同一个时间已经记过了：\(duplicate.action)")
+            if let duplicate = activeDuplicate(for: parsed, utterance: utterance, existing: existing) {
+                return .supported(commitmentID: duplicate.id)
             }
             return .created(makeCommitment(from: utterance, parsed: parsed, promisor: .me, status: .active))
+
+        default:
+            return .ignored(reason: parsed.exclusionReason ?? "这句话里没有明确答应的行动")
+        }
+    }
+
+    // MARK: 改期匹配
+
+    private func rescheduleTarget(
+        parsed: ParsedPromise,
+        pool allCommitments: [Commitment],
+        cutoff: Date,
+        utterance: Utterance
+    ) -> Commitment? {
+        let pool = allCommitments.filter {
+            $0.promisor.isMe && $0.status == .active
+                && $0.createdAt <= cutoff && $0.updatedAt <= cutoff
+        }
+        guard !pool.isEmpty else { return nil }
+
+        if !parsed.action.isEmpty {
+            var scored: [(commitment: Commitment, score: Double)] = []
+            for commitment in pool {
+                // 双方都明确对象且不一致：不可能是同一件事
+                if let newParty = parsed.counterparty, let oldParty = commitment.promisee,
+                   newParty != oldParty { continue }
+                let lhs = normalizedAction(parsed.action)
+                let rhs = normalizedAction(commitment.action)
+                let score = lhs == rhs ? 1.0 : similarity(lhs, rhs)
+                scored.append((commitment, score))
+            }
+            scored.sort { $0.score > $1.score }
+            guard let top = scored.first, top.score >= rescheduleThreshold else { return nil }
+            if scored.count > 1, top.score - scored[1].score < rescheduleMargin { return nil }
+            return top.commitment
         }
 
-        return .ignored(reason: "这句话里没有可执行的承诺")
+        // 「改到下周一吧」不重复事项名：只在最近窗口内唯一的有效承诺上生效。
+        let windowStart = utterance.recordedAt.addingTimeInterval(-recentRescheduleWindow)
+        let recent = pool.filter { $0.updatedAt <= cutoff && $0.updatedAt >= windowStart }
+        guard recent.count == 1 else { return nil }
+        return recent.first
+    }
+
+    // MARK: 重复判断
+
+    private func activeDuplicate(
+        for parsed: ParsedPromise,
+        utterance: Utterance,
+        existing: [Commitment]
+    ) -> Commitment? {
+        existing.first { commitment in
+            guard commitment.promisor.isMe, commitment.status == .active else { return false }
+            if let newParty = parsed.counterparty, let oldParty = commitment.promisee,
+               newParty != oldParty { return false }
+            let sameAction = normalizedAction(commitment.action) == normalizedAction(parsed.action)
+                || similarity(commitment.action, parsed.action) >= 0.75
+            guard sameAction else { return false }
+            if let due = parsed.due {
+                return commitment.due == due
+            }
+            guard commitment.due == nil else { return false }
+            // 没有截止时间的重复只在较近时间内去重，避免几个月后再次提到同一动作被永久吞掉。
+            return abs(commitment.createdAt.timeIntervalSince(utterance.recordedAt)) <= 24 * 3600
+        }
+    }
+
+    /// 动作比对用的规范化：去标点空白、常见量词/口头语，统一「把」字句。
+    func normalizedAction(_ action: String) -> String {
+        var text = action.filter { !$0.isWhitespace && !"，。！!、~？?：:；;".contains($0) }
+        for filler in ["一下", "一次", "一个", "个", "这份", "那份", "这件", "那件"] {
+            text = text.replacingOccurrences(of: filler, with: "")
+        }
+        if text.hasPrefix("把") || text.hasPrefix("将") {
+            text.removeFirst()
+        }
+        return text
     }
 
     // MARK: 构造
@@ -182,6 +243,21 @@ struct CommitmentMerger {
     }
 
     // MARK: 相似度
+
+    /// 同一动作的宽松判定：规范化相同、bigram 相似或核心字重合足够高（容忍口语改写）。
+    /// 用于「同一来源的保护」与「改期匹配」，避免「把报价发出去」与「发报价」被判成两件事。
+    func isSameAction(_ lhs: String, _ rhs: String) -> Bool {
+        let a = normalizedAction(lhs)
+        let b = normalizedAction(rhs)
+        guard !a.isEmpty, !b.isEmpty else { return false }
+        if a == b { return true }
+        if similarity(a, b) >= 0.75 { return true }
+        let ignored = Set("把将给了的得地一下次个在去来")
+        let setA = Set(a.filter { !ignored.contains($0) })
+        let setB = Set(b.filter { !ignored.contains($0) })
+        guard !setA.isEmpty, !setB.isEmpty else { return false }
+        return Double(setA.intersection(setB).count) / Double(min(setA.count, setB.count)) >= 0.6
+    }
 
     /// 中文字符 bigram 的 Jaccard 系数。比编辑距离稳，也不怕语序变化。
     func similarity(_ lhs: String, _ rhs: String) -> Double {

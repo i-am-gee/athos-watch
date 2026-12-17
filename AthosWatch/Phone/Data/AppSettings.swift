@@ -2,13 +2,14 @@ import Foundation
 
 /// 手机端设置（设置页）。每个开关都真实生效，不摆装饰：
 ///
-/// - `transcriptionMode`：本机转写（iOS 26 `SpeechAnalyzer` 端侧）/ 系统转写
+/// - `transcriptionMode`：本机转写（WhisperKit large-v3 端侧，失败时回退 Apple 端侧识别）/ 系统转写
 ///   （跳过端侧长音频引擎，直接走 `SFSpeechRecognizer` 的系统服务）；`LocalTranscriber.transcribe` 读它。
 /// - `autoTranscribe`：关掉后新到的录音只落盘、不回执后自动转写，留在「待转写」；
 ///   重新打开时 `PhoneLink.transcribePending()` 会把积压的补转。
 /// - `memoryRange`：首页时间线只展示这个时段内记下的承诺与录音的活动柱
 ///   （默认全天，避免晚上的话被藏起来）；可切 08:00-18:00 / 09:00-21:00。
-/// - `writeReminders`：关掉后点「确认承诺」只改账本状态，不写系统提醒事项。
+/// - `autoSyncCommitments`：默认关闭。用户主动开启后，新记下的承诺自动写入
+///   Apple 提醒事项；已记录的历史承诺不批量写入。关闭后停止后续同步，不删已有提醒。
 @MainActor
 final class AppSettings: ObservableObject {
 
@@ -26,7 +27,7 @@ final class AppSettings: ObservableObject {
 
         var caption: String {
             self == .local
-                ? "iOS 26 端侧长音频模型，录音不离开这台手机"
+                ? "Whisper large-v3 端侧模型（首次使用下载约 620MB），录音不离开这台手机"
                 : "改用系统语音服务做识别，需要网络时由系统决定"
         }
     }
@@ -87,10 +88,16 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    @Published var writeReminders: Bool {
+    /// 自动同步答应的事（默认关闭）。旧的「确认后写入提醒事项」不再等价于同意自动导出。
+    @Published var autoSyncCommitments: Bool {
         didSet {
-            guard oldValue != writeReminders else { return }
-            defaults.set(writeReminders, forKey: Keys.reminders)
+            guard oldValue != autoSyncCommitments else { return }
+            defaults.set(autoSyncCommitments, forKey: Keys.autoSync)
+            if autoSyncCommitments {
+                ReminderSyncCoordinator.shared.enableFromUser()
+            } else {
+                ReminderSyncCoordinator.shared.stop()
+            }
         }
     }
 
@@ -98,7 +105,7 @@ final class AppSettings: ObservableObject {
         static let mode = "athos.settings.transcriptionMode"
         static let auto = "athos.settings.autoTranscribe"
         static let range = "athos.settings.memoryRange"
-        static let reminders = "athos.settings.writeReminders"
+        static let autoSync = "athos.settings.autoSyncCommitments"
     }
 
     private init(defaults: UserDefaults = .standard) {
@@ -106,6 +113,6 @@ final class AppSettings: ObservableObject {
         transcriptionMode = TranscriptionMode(rawValue: defaults.string(forKey: Keys.mode) ?? "") ?? .local
         autoTranscribe = defaults.object(forKey: Keys.auto) as? Bool ?? true
         memoryRange = MemoryRange(rawValue: defaults.string(forKey: Keys.range) ?? "") ?? .allDay
-        writeReminders = defaults.object(forKey: Keys.reminders) as? Bool ?? true
+        autoSyncCommitments = defaults.object(forKey: Keys.autoSync) as? Bool ?? false
     }
 }

@@ -11,6 +11,21 @@ import WatchConnectivity
 /// 这些都太常见了。所以发送是**幂等补发**：每次调用都扫一遍 Segments 目录，
 /// 把没发过的按时间正序补上。实时发送和开机补发共用同一条代码路径，
 /// 不存在「只有在线时录的那些才传得过去」这种半残状态。
+/// 最近一次落地回执的处理结果，只供界面表达「接收了什么、保留了原件、还是清理失败」。
+/// 不参与任何传输或删除决策——删除授权仍然只在 `handle(_:)` 的回执核验分支里。
+enum ReceiptOutcome: Equatable {
+    case landed
+    case keptLocal
+    case mismatch
+    case purgeFailed
+}
+
+struct ReceiptEvent: Equatable {
+    let outcome: ReceiptOutcome
+    let at: Date
+    let segmentID: String?
+}
+
 @MainActor
 final class WatchLink: NSObject, ObservableObject {
 
@@ -21,6 +36,8 @@ final class WatchLink: NSObject, ObservableObject {
     /// 还没送达手机的段数，底部那行小字用
     @Published private(set) var pendingCount = 0
     @Published private(set) var lastNote: String?
+    /// 最近一次落地回执结果（只读展示，v2.4.0）。
+    @Published private(set) var lastReceipt: ReceiptEvent?
     /// 每次因「手机已收下」而删除本地段，这个数就 +1。
     /// 录音列表用它触发重载——删除发生在后台回调里，视图不会自己知道。
     @Published private(set) var purgeRevision = 0
@@ -46,7 +63,8 @@ final class WatchLink: NSObject, ObservableObject {
     private let purgeKey = "athos.link.purgeLanded"
 
     /// 手机回传一段转写。在 `didReceiveUserInfo` 里同步回调。
-    var onTranscript: ((TranscriptEnvelope) -> Void)?
+    /// 返回 false 表示这段转写没能可靠落盘（账本写失败/回滚），手机收到 ok:false 后改走排队通道重发。
+    var onTranscript: ((TranscriptEnvelope) -> Bool)?
 
     /// 手机下发的动作（确认 / 放弃 / 完成）
     var onCommand: ((LinkCommand) -> Void)?
@@ -116,6 +134,14 @@ final class WatchLink: NSObject, ObservableObject {
         for url in files {
             let name = url.lastPathComponent
             guard !sent.contains(name) else { continue }
+            let eligible = SegmentSendPolicy.isEligible(
+                isWriting: SegmentFilePolicy.isActivelyWriting(url),
+                isRecovery: SegmentFilePolicy.isRecoverable(url)
+            )
+            guard eligible else {
+                LinkLog.write("同步：跳过受保护文件 \(name)")
+                continue
+            }
             // 手机端要按这个 id 建 utterance，两边对不上就永远合并不了
             guard let info = readInfo(url) else {
                 LinkLog.write("同步：跳过读不出元数据的段 \(name)")
@@ -324,9 +350,17 @@ final class WatchLink: NSObject, ObservableObject {
     @discardableResult
     func purge(_ identifier: String) -> Bool {
         let audio = SegmentInfo.directory.appendingPathComponent(identifier)
-        let sidecar = audio.deletingPathExtension().appendingPathExtension("json")
 
-        guard FileManager.default.fileExists(atPath: audio.path) else {
+        // 最终删除入口：经 `SegmentAutoPurge` 再核对写入/恢复保护（P0-01 / P0-R3-01），
+        // 音频删除成功后清理 sidecar 与 `.recovery` 标记。
+        switch SegmentAutoPurge.purge(audioURL: audio) {
+        case .blocked:
+            LinkLog.write("删除跳过 \(identifier)：文件仍在写入或待恢复")
+            return false
+        case .failed:
+            LinkLog.write("删除失败 \(identifier)")
+            return false
+        case .missing:
             // 已经删过了。回执重复到达很常见——`sendMessage` 成功之后，
             // 兜底的 `transferUserInfo` 可能还是送到了。不当成错误处理，
             // 只把 sent 里的残渣清掉，免得 pending 计数永远减不下去。
@@ -335,15 +369,9 @@ final class WatchLink: NSObject, ObservableObject {
                 recount()
             }
             return false
+        case .purged:
+            break
         }
-
-        do {
-            try FileManager.default.removeItem(at: audio)
-        } catch {
-            LinkLog.write("删除失败 \(identifier)：\(error.localizedDescription)")
-            return false
-        }
-        try? FileManager.default.removeItem(at: sidecar)
 
         sent.remove(identifier)
         sentAt.removeValue(forKey: identifier)
@@ -360,12 +388,17 @@ final class WatchLink: NSObject, ObservableObject {
     /// 把一个段推给手机。`transferFile` 不要求对端在线，
     /// 手机会在可达时收到——这正是我们要的语义，所以这里不判断 reachable。
     private func readInfo(_ url: URL) -> SegmentDescriptor? {
-        // 「正在写」占位优先级最高，先于任何时间启发式。
+        // 保护优先级最高，先于任何时间启发式：正在写的 `.writing` 与待恢复的
+        // `.recovery` 都不进入自动发送、手动批量同步（P0-01 / P0-R3-01）。
         //
         // 切片按 10 分钟收尾后，同一片会长时间开着而不被修改（会议里大段静默时
         // 根本不写盘）。下面那条「mtime 闲置 5 分钟以上就当残留补发」会因此误判：
         // 把没有 moov 的活文件发出去，手机打开失败，收到落地回执后手表还会删原件。
-        guard !FileManager.default.fileExists(atPath: url.appendingPathExtension("writing").path) else {
+        let eligible = SegmentSendPolicy.isEligible(
+            isWriting: SegmentFilePolicy.isActivelyWriting(url),
+            isRecovery: SegmentFilePolicy.isRecoverable(url)
+        )
+        guard eligible else {
             return nil
         }
 
@@ -378,7 +411,10 @@ final class WatchLink: NSObject, ObservableObject {
                 id: url.lastPathComponent,
                 startedAt: info.startedAt,
                 duration: info.duration,
-                bytes: info.bytes
+                // sidecar 的字节数可能是 0（收尾时取属性失败），发出去会让手机校验失败：
+                // 退回到此刻文件的实际大小（R05）。
+                bytes: info.bytes > 0 ? info.bytes : size,
+                digest: TranscriptFingerprint.file(at: url)
             )
         }
 
@@ -390,8 +426,10 @@ final class WatchLink: NSObject, ObservableObject {
         // 因此只有「很久没被改过」的才当作强杀残留补发。
         let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
             .contentModificationDate
-        let idleSeconds = modified.map { Date().timeIntervalSince($0) } ?? .greatestFiniteMagnitude
-        guard idleSeconds > 300 else { return nil }
+        let idleSeconds = modified.map { Date().timeIntervalSince($0) }
+        // 只有真正无保护标记的历史强杀残留（无 JSON、无 `.writing`、无 `.recovery`）
+        // 才继续按原有 300 秒策略补发（P0-R3-01）。
+        guard SegmentSendPolicy.shouldOfferLegacyResidue(idleSeconds: idleSeconds) else { return nil }
 
         // sidecar 没写出来（上一次被强杀）也不能把这段永远留在手表里：
         // 从文件名和文件本身恢复出可用的元数据，照发。
@@ -404,7 +442,8 @@ final class WatchLink: NSObject, ObservableObject {
                 id: url.lastPathComponent,
                 startedAt: started,
                 duration: 0,
-                bytes: size
+                bytes: size,
+                digest: TranscriptFingerprint.file(at: url)
             )
         }
         let rate = file.processingFormat.sampleRate
@@ -412,14 +451,25 @@ final class WatchLink: NSObject, ObservableObject {
             id: url.lastPathComponent,
             startedAt: started,
             duration: rate > 0 ? Double(file.length) / rate : 0,
-            bytes: size
+            bytes: size,
+            digest: TranscriptFingerprint.file(at: url)
         )
     }
 
     private func recount() {
+        // 正在写入（`.writing`）与待恢复（`.recovery`）的切片都还不能发送，
+        // 不计入「待发送」——与 syncPending() 的发送口径一致（P1-05 / P0-R3-01）。
         let all = ((try? FileManager.default.contentsOfDirectory(
             at: SegmentInfo.directory, includingPropertiesForKeys: nil
-        )) ?? []).filter { $0.pathExtension == "m4a" }.map(\.lastPathComponent)
+        )) ?? [])
+            .filter { $0.pathExtension == "m4a" }
+            .filter {
+                SegmentSendPolicy.isEligible(
+                    isWriting: SegmentFilePolicy.isActivelyWriting($0),
+                    isRecovery: SegmentFilePolicy.isRecoverable($0)
+                )
+            }
+            .map(\.lastPathComponent)
         pendingCount = all.filter { !sent.contains($0) }.count
     }
 
@@ -430,7 +480,15 @@ final class WatchLink: NSObject, ObservableObject {
     /// 用 `updateApplicationContext` 而不是 `sendMessage`：它只保留最新一份，
     /// 手机在后台、没解锁、没戴表都无所谓——下次激活时拿到的一定是当前状态。
     /// `sendMessage` 在对端不可达时直接失败，账本这种「只要最新」的数据没必要受那个限制。
-    func push(_ ledger: CommitmentLedger) {
+    /// `sequence` 是手表账本提交序号：成功落盘一次 +1，手机端据此忽略重复/乱序快照。
+    func push(
+        _ ledger: CommitmentLedger,
+        sequence: Int = 0,
+        ledgerID: UUID? = nil,
+        acknowledgedCommandID: UUID? = nil,
+        acknowledgedCommandIDs: [UUID] = [],
+        commandReceipts: [CommandReceipt] = []
+    ) {
         let session = WCSession.default
         guard session.activationState == .activated else {
             LinkLog.write("推送：session 未激活，快照留在本地")
@@ -440,6 +498,12 @@ final class WatchLink: NSObject, ObservableObject {
         // 顺手告诉手机「这边还压着几段」。手机界面上那句
         // 「手表上还有 3 段在排队」就是从这里来的。
         snapshot.pendingSegments = pendingCount
+        snapshot.extractionPolicyVersion = 1
+        snapshot.ledgerSequence = sequence
+        snapshot.ledgerID = ledgerID
+        snapshot.acknowledgedCommandID = acknowledgedCommandID
+        snapshot.acknowledgedCommandIDs = acknowledgedCommandIDs
+        snapshot.commandReceipts = commandReceipts
         guard let data = LinkPayload.pack(snapshot) else { return }
         // 不直接写 [payload: data]：那样会把同一上下文里的传输进度冲掉
         context[LinkKey.payload] = data
@@ -449,35 +513,77 @@ final class WatchLink: NSObject, ObservableObject {
 
     // MARK: 接收
 
-    fileprivate func handle(_ userInfo: [String: Any]) {
+    /// 返回是否处理成功。即时通道的 reply 用它当 ok：账本落盘失败时不能回 ok:true，
+    /// 否则手机把一次并未保存的修订当成已确认（N08）。
+    @discardableResult
+    fileprivate func handle(_ userInfo: [String: Any]) -> Bool {
         guard let data = userInfo[LinkKey.payload] as? Data else {
             LinkLog.write("收到一条消息，但没有 payload")
-            return
+            return false
         }
         // 同一条字典通道里跑两种消息：先试转写，再试指令。
         // 分成两条 key 也行，但那样一改协议就要动两端的 key 表，反而更容易错。
         if let transcript = LinkPayload.unpack(data, as: TranscriptEnvelope.self) {
             LinkLog.write("收到转写 \(transcript.segmentID)  \(transcript.chunks.count) 段  engine=\(transcript.engine)")
-            lastNote = "手机回了 \(transcript.chunks.count) 段"
-            onTranscript?(transcript)
-            return
+            let ok = onTranscript?(transcript) ?? false
+            lastNote = ok ? "手机回了 \(transcript.chunks.count) 段" : "转写未保存成功，等待手机重发"
+            return ok
         }
         if let receipt = LinkPayload.unpack(data, as: LandedReceipt.self) {
             LinkLog.write("收到落地回执 \(receipt.segmentID)  \(receipt.bytes / 1024)KB")
-            if autoPurgeLanded {
-                purge(receipt.segmentID)
-            } else {
+            // 回执是删除原件的唯一授权：核验逻辑统一在 `ReceiptPolicy`（纯逻辑，可测）——
+            // 正字节数、本地字节数一致、内容指纹一致（无指纹/不符一律保留，N07/F03/G02）；
+            // 字节与指纹都匹配但原件仍在写入或待恢复时也保留（P0-R3-01）。
+            let audio = SegmentInfo.directory.appendingPathComponent(receipt.segmentID)
+            let verdict = ReceiptPolicy.verdict(
+                audioURL: audio,
+                receiptBytes: receipt.bytes,
+                receiptDigest: receipt.digest,
+                autoPurge: autoPurgeLanded
+            )
+            switch verdict {
+            case .invalidBytes:
+                LinkLog.write("回执字节数无效 \(receipt.segmentID)，保留原件")
+                lastNote = "回执字节数无效，保留本地原件"
+                lastReceipt = ReceiptEvent(outcome: .mismatch, at: Date(), segmentID: receipt.segmentID)
+                return false
+            case .sizeMismatch:
+                LinkLog.write("回执字节数与本地不符 \(receipt.segmentID)，保留原件")
+                lastNote = "回执不符，保留本地原件"
+                lastReceipt = ReceiptEvent(outcome: .mismatch, at: Date(), segmentID: receipt.segmentID)
+                return false
+            case .digestMissingOrMismatch:
+                LinkLog.write("回执内容指纹缺失或不符 \(receipt.segmentID)，保留本地原件")
+                lastNote = "回执内容不符，保留本地原件"
+                lastReceipt = ReceiptEvent(outcome: .mismatch, at: Date(), segmentID: receipt.segmentID)
+                return false
+            case .protectedLocal:
+                LinkLog.write("回执已核验 \(receipt.segmentID)，但本地原件受保护（写入中或待恢复），保留原件")
+                lastNote = "回执已核验，原件受保护，保留本地"
+                lastReceipt = ReceiptEvent(outcome: .keptLocal, at: Date(), segmentID: receipt.segmentID)
+                return true
+            case .keptByPreference:
                 lastNote = "已到手机，本地保留"
+                lastReceipt = ReceiptEvent(outcome: .keptLocal, at: Date(), segmentID: receipt.segmentID)
                 LinkLog.write("落地回执收到，但自动清理已关闭")
+                return true
+            case .purgeAllowed:
+                guard purge(receipt.segmentID) else {
+                    lastNote = "清理失败，保留本地原件"
+                    lastReceipt = ReceiptEvent(outcome: .purgeFailed, at: Date(), segmentID: receipt.segmentID)
+                    return false
+                }
+                lastReceipt = ReceiptEvent(outcome: .landed, at: Date(), segmentID: receipt.segmentID)
+                return true
             }
-            return
         }
         if let command = LinkPayload.unpack(data, as: LinkCommand.self) {
             LinkLog.write("收到指令 \(command.action.rawValue)")
             onCommand?(command)
-            return
+            return true
         }
         LinkLog.write("收到 \(data.count) 字节，既不是转写也不是指令")
+        return false
     }
 }
 
@@ -516,7 +622,7 @@ extension WatchLink: WCSessionDelegate {
 
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
         let copied = userInfo
-        Task { @MainActor in self.handle(copied) }
+        Task { @MainActor in _ = self.handle(copied) }
     }
 
     /// 即时通道。手机回传转写时走这条，必须回执——
@@ -528,8 +634,8 @@ extension WatchLink: WCSessionDelegate {
     ) {
         let copied = message
         Task { @MainActor in
-            self.handle(copied)
-            replyHandler(["ok": true])
+            let ok = self.handle(copied)
+            replyHandler(["ok": ok])
         }
     }
 
@@ -588,3 +694,5 @@ extension WatchLink: WCSessionDelegate {
         }
     }
 }
+
+extension WatchLink: WatchLinkTransport {}

@@ -2,12 +2,12 @@ import Foundation
 
 /// 说这句话的人。承诺类产品的第一个问题不是「说了什么」，而是「谁说的」——
 /// 对方提的请求和我自己给的承诺，在「我答应了什么」里是完全不同的东西。
-enum Speaker: Codable, Hashable {
+public enum Speaker: Codable, Hashable {
     case me
     case other(name: String?)
     case unknown
 
-    var displayName: String {
+    public var displayName: String {
         switch self {
         case .me: return "我"
         case .other(let name): return name ?? "对方"
@@ -15,7 +15,7 @@ enum Speaker: Codable, Hashable {
         }
     }
 
-    var isMe: Bool { if case .me = self { return true }; return false }
+    public var isMe: Bool { if case .me = self { return true }; return false }
 }
 
 /// 一句原话。所有结论都必须能回到这里——这是「每句话可回听」的底座。

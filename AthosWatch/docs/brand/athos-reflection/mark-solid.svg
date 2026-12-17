@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#283B78"/>
+      <stop offset="100%" stop-color="#10172F"/>
+    </linearGradient>
+  </defs>
+  <rect width="100" height="100" fill="url(#background)"/>
+  <path id="ridge-solid" fill="#F7F9FF" d="M 14 45 C 18.8 45 23.6 36.25 28.4 32.5 Q 32.4 28.75 35.6 30 Q 39.6 30 42.8 32.5 C 46.8 33.75 51.6 27.5 56.4 22.5 Q 58.8 20 61.2 20 Q 63.6 20 66 23.75 L 80.4 41.25 Q 82.8 45 86 45 Q 89 45 89 48 Q 89 51 86 51 L 14 51 Q 11 51 11 48 Q 11 45 14 45 Z"/>
+  <path id="reflection-solid" fill="#8FA3FA" d="M 22 60 L 78 60 Q 81 60 81 63 Q 81 66 76.4 67.5 Q 71.6 68.75 66 75 Q 61.2 80 56.4 80 C 53.2 80 49.2 78.75 44.4 76.25 C 37.2 73.75 30 67.5 23.6 67.5 Q 19 66 19 63 Q 19 60 22 60 Z"/>
+</svg>

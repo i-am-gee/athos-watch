@@ -40,6 +40,8 @@ enum AudioNormalizer {
         let gainDB: Double
         /// 进入软限幅区的样点数
         let limitedFrames: Int
+        /// 从原始（未放大）样本估计的疑似语音区间，用于检查是否有漏转缺口
+        let activity: [TranscriptSpan]
     }
 
     static let sampleRate: Double = 16_000
@@ -58,6 +60,8 @@ enum AudioNormalizer {
         let samples = try readMono(file)
 
         let analysis = analyze(samples)
+        // 用放大前的样本做语音活动估计：保留原始信噪比，避免把底噪一起泵起来。
+        let activity = SpeechActivity.spans(samples: samples, sampleRate: sampleRate)
         let gain = Float(pow(10, analysis.gainDB / 20))
         var output = [Float](repeating: 0, count: samples.count)
 
@@ -88,7 +92,8 @@ enum AudioNormalizer {
             outputPeakDB: Double(20 * log10(max(Double(outputPeak), 1e-7))),
             speechRMSDB: analysis.speechRMSDB,
             gainDB: analysis.gainDB,
-            limitedFrames: limited
+            limitedFrames: limited,
+            activity: activity
         )
     }
 

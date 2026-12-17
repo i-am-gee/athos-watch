@@ -1,116 +1,116 @@
 import SwiftUI
 
-/// 录音分段的浏览与试听。
-/// 手表上原本没有任何看内容的入口，只能靠 Xcode 下载容器，
-/// 这个页面就是补上「录完之后到底录到了什么」这一环。
-struct SegmentsView: View {
-
-    @StateObject private var store = SegmentStore()
-    @StateObject private var player = SegmentPlayer()
-    @ObservedObject private var link = WatchLink.shared
+/// 本地录音列表（已降级为「同步与录音」下的核对与排障入口）。
+struct WatchLibraryContent: View {
+    let items: [LibraryItemModel]
+    let totalCount: Int
+    /// 录音进行中：正在写入的切片被有意排除在列表外，空态据此如实说明。
+    var isRecording: Bool = false
+    let onOpen: (LibraryItemModel) -> Void
 
     var body: some View {
-        List {
-            Section {
-                HStack(spacing: 4) {
-                    Text("\(store.totalCount) 段 · \(RootView.formatDuration(store.totalDuration)) · \(Self.formatBytes(store.totalBytes))")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Spacer(minLength: 2)
-                    // 与手机端共用的版本号（Shared/Domain/AppVersion.swift）
-                    Text(AppVersion.display)
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                }
-            }
+        VStack(alignment: .leading, spacing: AthosTheme.Space.button) {
+            Text("共 \(totalCount) 段")
+                .font(.footnote)
+                .foregroundStyle(AthosTheme.secondaryText)
+                .monospacedDigit()
 
-            if store.segments.isEmpty {
-                Text("还没有录音。回到首页点中央那个圆球，说话后会自动生成分段。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+            if items.isEmpty {
+                AthosEmptyState(
+                    title: isRecording ? WatchCopy.libraryEmptyRecordingTitle : WatchCopy.libraryEmptyTitle,
+                    message: isRecording ? WatchCopy.libraryEmptyRecordingMessage : WatchCopy.libraryEmptyMessage
+                )
             } else {
-                Section {
-                    ForEach(store.segments) { info in
+                VStack(spacing: AthosTheme.Space.button) {
+                    ForEach(items) { item in
                         Button {
-                            guard !info.isDamaged else { return }
-                            player.toggle(info.url)
+                            onOpen(item)
                         } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: iconName(for: info))
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(iconColor(for: info))
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(Self.timeText(info.startedAt))
-                                        .font(.system(size: 12, weight: .medium))
-                                    Text(subtitle(for: info))
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(info.isDamaged ? .orange : .secondary)
-                                }
-                            }
+                            row(item)
                         }
                         .buttonStyle(.plain)
-                        .swipeActions {
-                            Button(role: .destructive) {
-                                if player.playingURL == info.url { player.stop() }
-                                store.delete(info)
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("\(WatchCopy.timeOfDay(item.startedAt))，\(item.isDamaged ? WatchCopy.libraryDamaged : WatchCopy.clock(item.duration))")
+                        .accessibilityAddTraits(.isButton)
                     }
-                } header: {
-                    Text("最近 \(store.segments.count) 段")
                 }
+                if totalCount > items.count {
+                    Text("仅显示最近 \(items.count) 段，其余 \(totalCount - items.count) 段未在此列出。")
+                        .font(.footnote)
+                        .foregroundStyle(AthosTheme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                // 非空列表才展示脚注；空态已经有同样的自动清理说明，不重复（P2-04）。
+                Text(WatchCopy.libraryFooter)
+                    .font(.caption)
+                    .foregroundStyle(AthosTheme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
 
-                if store.totalCount > store.segments.count {
-                    Text("更早的 \(store.totalCount - store.segments.count) 段未在这里列出，请用电脑导出查看。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+    private func row(_ item: LibraryItemModel) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(WatchCopy.timeOfDay(item.startedAt))
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.white)
+                    .monospacedDigit()
+                Text(item.subtitle)
+                    .font(.footnote)
+                    .foregroundStyle(item.isDamaged ? AthosTheme.warning : AthosTheme.secondaryText)
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 4)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AthosTheme.secondaryText)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: AthosTheme.minTap, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: AthosTheme.Radius.card, style: .continuous)
+                .fill(AthosTheme.container)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: AthosTheme.Radius.card, style: .continuous))
+    }
+}
+
+/// 实时本地录音列表。
+struct WatchLibraryView: View {
+    @EnvironmentObject private var controller: RecordingController
+    @EnvironmentObject private var router: WatchRouter
+    @StateObject private var store = SegmentStore()
+    @StateObject private var link = WatchLink.shared
+
+    private var items: [LibraryItemModel] {
+        store.segments.map(WatchPresentation.libraryItem(from:))
+    }
+
+    var body: some View {
+        RecordingPage {
+            ScrollView {
+                WatchLibraryContent(items: items, totalCount: store.totalCount, isRecording: controller.isRunning) { item in
+                    if let info = store.segments.first(where: { $0.url.lastPathComponent == item.id }) {
+                        router.push(.segmentDetail(info.url))
+                    }
                 }
             }
         }
-        .navigationTitle("录音")
+        .navigationTitle(WatchCopy.library)
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear { store.reload() }
-        .onDisappear { player.stop() }
-        // 手机收下后原件会被删掉，列表必须跟着消失。
-        // 不监听这个计数的话，用户会看到一堆「点开播不了」的幽灵条目。
-        .onChange(of: link.purgeRevision) { _, _ in
-            player.stop()
+        .onChange(of: router.path) { _, _ in store.reload() }
+        .onChange(of: link.purgeRevision) { _, _ in store.reload() }
+        .onChange(of: controller.isRunning) { _, _ in
             store.reload()
         }
-    }
-
-    private func iconName(for info: SegmentInfo) -> String {
-        if info.isDamaged { return "exclamationmark.triangle.fill" }
-        return player.playingURL == info.url ? "stop.circle.fill" : "play.circle.fill"
-    }
-
-    private func iconColor(for info: SegmentInfo) -> Color {
-        if info.isDamaged { return .orange }
-        return player.playingURL == info.url ? .orange : .green
-    }
-
-    private func subtitle(for info: SegmentInfo) -> String {
-        if info.isDamaged {
-            return "未完成 · \(Self.formatBytes(info.bytes)) · 左滑删除"
+        .onChange(of: controller.segmentCount) { _, _ in
+            store.reload()
         }
-        return "\(String(format: "%.1f", info.duration))s · \(Self.formatBytes(info.bytes))"
-    }
-
-    private static let timeFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "MM-dd HH:mm:ss"
-        return formatter
-    }()
-
-    static func timeText(_ date: Date) -> String {
-        timeFormatter.string(from: date)
-    }
-
-    static func formatBytes(_ bytes: Int) -> String {
-        let kb = Double(bytes) / 1024
-        if kb < 1024 { return String(format: "%.0f KB", kb) }
-        return String(format: "%.1f MB", kb / 1024)
     }
 }

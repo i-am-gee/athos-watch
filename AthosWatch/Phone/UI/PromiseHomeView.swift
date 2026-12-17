@@ -23,20 +23,25 @@ struct PromiseHomeView: View {
 
     private enum EventFilter: String, CaseIterable {
         case all = "全部"
-        case pending = "待确认"
         case active = "进行中"
-        case closed = "已结束"
+        case closed = "已完成"
 
+        /// 所有筛选共用同一口径：只显示本人有效承诺（进行中 / 已完成）。
+        /// 待确认归档、对方请求、已移除、已被取代都不进入默认列表。
         func matches(_ commitment: Commitment) -> Bool {
+            guard commitment.promisor.isMe else { return false }
             switch self {
-            case .all: return true
-            case .pending: return commitment.status == .needsConfirmation
+            case .all: return commitment.status == .active || commitment.status == .done
             case .active: return commitment.status == .active
-            case .closed:
-                return commitment.status == .done
-                    || commitment.status == .dropped
-                    || commitment.status == .superseded
+            case .closed: return commitment.status == .done
             }
+        }
+    }
+
+    /// 手机首页统一数据源：本人有效承诺。
+    private var validCommitments: [Commitment] {
+        store.ledger.commitments.filter {
+            $0.promisor.isMe && ($0.status == .active || $0.status == .done)
         }
     }
 
@@ -54,6 +59,7 @@ struct PromiseHomeView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     topBar
                     header
+                    syncStatusRow
                     weekStrip
                     activityChart
                     eventsSection
@@ -156,6 +162,21 @@ struct PromiseHomeView: View {
             .foregroundStyle(Theme.ink.opacity(0.82))
             .background(Theme.card.opacity(0.82), in: Capsule())
         }
+    }
+
+    /// 手表链路的一句话状态：已同步 / 新记下 N 条 / 同步超时，请重试 / 这条承诺已处理。
+    private var syncStatusRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: store.syncNote.contains("超时") || store.syncNote.contains("未生效") ? "exclamationmark.circle" : "arrow.triangle.2.circlepath")
+                .font(.system(size: 10, weight: .semibold))
+            Text(store.syncNote)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(store.syncNote.contains("超时") || store.syncNote.contains("未生效") ? Theme.pending : .secondary)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("同步状态：\(store.syncNote)")
     }
 
     private func syncNow() {
@@ -311,7 +332,7 @@ struct PromiseHomeView: View {
 
     private func dayHasContent(_ day: Date) -> Bool {
         if visibleRecordingCount(on: day) > 0 { return true }
-        return !Timeline.commitments(on: day, from: store.ledger.commitments, calendar: calendar)
+        return !Timeline.commitments(on: day, from: validCommitments, calendar: calendar)
             .filter { inMemoryRange($0.createdAt) }
             .isEmpty
     }
@@ -419,7 +440,7 @@ struct PromiseHomeView: View {
     // MARK: - 当日事件
 
     private var allDayCommitments: [Commitment] {
-        Timeline.commitments(on: selected, from: store.ledger.commitments, calendar: calendar)
+        Timeline.commitments(on: selected, from: validCommitments, calendar: calendar)
             .filter { inMemoryRange($0.createdAt) }
     }
 
@@ -506,25 +527,42 @@ struct PromiseHomeView: View {
         .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
     }
 
-    private var emptyEventsTitle: String {
-        if filter != .all, !allDayCommitments.isEmpty {
-            return "没有「\(filter.rawValue)」的事件"
+    private var emptyKind: PromiseDayEmptyKind {
+        let dayItems = library.items.filter {
+            calendar.isDate($0.startedAt, inSameDayAs: selected) && inMemoryRange($0.startedAt)
         }
-        return "这一天没有记到承诺"
+        let demoRecordings = store.demoRecordings.filter {
+            calendar.isDate($0.startedAt, inSameDayAs: selected) && inMemoryRange($0.startedAt)
+        }
+        let pending = store.isDemoMode ? 0 : dayItems.filter { $0.status == .pending }.count
+        let partial = store.isDemoMode ? 0 : dayItems.filter { $0.status == .partial }.count
+        let complete = store.isDemoMode
+            ? demoRecordings.count
+            : dayItems.filter { $0.status == .transcribed }.count
+        let failed = store.isDemoMode ? 0 : dayItems.filter { $0.status == .failed }.count
+        return PromiseDayEmptyStatePolicy.kind(for: PromiseDayEmptyInput(
+            filterLabel: filter != .all && !allDayCommitments.isEmpty ? filter.rawValue : nil,
+            memoryRangeRestricted: settings.memoryRange != .allDay && allDayCommitments.isEmpty,
+            pendingAudio: pending,
+            partialAudio: partial,
+            completeAudio: complete,
+            failedAudio: failed
+        ))
+    }
+
+    private var emptyEventsTitle: String {
+        PromiseDayEmptyStatePolicy.title(for: emptyKind)
     }
 
     private var emptyEventsDetail: String {
-        if settings.memoryRange != .allDay, allDayCommitments.isEmpty {
-            return "当前记忆范围是 \(settings.memoryRange.label)，只显示这段时间里记下的事；可在设置里改。"
-        }
-        return "录音传过来、转写成文字并识别出承诺后，会按说话时间排在这里。"
+        PromiseDayEmptyStatePolicy.detail(for: emptyKind)
     }
 
-    // MARK: - 还没结束（其他日子记下的）
+    // MARK: - 还没完成（其他日子记下的）
 
     private var leftoverSection: some View {
-        let others = (store.pending + store.mine)
-            .filter { !calendar.isDate($0.createdAt, inSameDayAs: selected) }
+        let others = store.mine
+            .filter { $0.createdAt < selected }
         return Group {
             if !others.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
@@ -532,7 +570,7 @@ struct PromiseHomeView: View {
                         RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                             .fill(Theme.ink.opacity(0.25))
                             .frame(width: 3, height: 13)
-                        Text("还没结束")
+                        Text("还没完成")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundStyle(Theme.ink)
                         Spacer()
@@ -566,7 +604,7 @@ struct PromiseHomeView: View {
     private func leftoverRow(_ commitment: Commitment) -> some View {
         HStack(spacing: 10) {
             Circle()
-                .fill(commitment.status == .needsConfirmation ? Theme.pending : Theme.accent)
+                .fill(Theme.accent)
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 2) {
                 Text(store.title(for: commitment))
@@ -590,15 +628,10 @@ struct PromiseHomeView: View {
 
     private func leftoverSubline(_ commitment: Commitment) -> String {
         let day = shortDayText(commitment.createdAt)
-        switch commitment.status {
-        case .needsConfirmation:
-            return "\(day)记下 · 待你确认"
-        default:
-            if let due = commitment.due {
-                return "\(day)记下 · 截止 \(DueText.relative(due))"
-            }
-            return "\(day)记下 · 没定时间"
+        if let due = commitment.due {
+            return "\(day)记下 · 截止 \(DueText.relative(due))"
         }
+        return "\(day)记下 · 没定时间"
     }
 
     // MARK: - 版本号
@@ -625,7 +658,21 @@ struct PromiseEventRow: View {
     let commitment: Commitment
 
     @EnvironmentObject private var store: PromiseStore
-    @State private var showAudioHint = false
+    @ObservedObject private var library = AudioLibrary.shared
+    @StateObject private var audio = AudioPlayback()
+    @State private var activeAlert: RowAlert?
+
+    private enum RowAlert: Identifiable {
+        case dismiss
+        case audio(String)
+
+        var id: String {
+            switch self {
+            case .dismiss: return "dismiss"
+            case .audio(let message): return "audio-\(message)"
+            }
+        }
+    }
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -667,6 +714,50 @@ struct PromiseEventRow: View {
             leftColumn
             card
         }
+        .onDisappear { audio.stop() }
+        .alert(item: $activeAlert) { alert in
+            switch alert {
+            case .dismiss:
+                return Alert(
+                    title: Text("移除这条承诺？"),
+                    message: Text("将从承诺列表中移除，录音和原话会保留。"),
+                    primaryButton: .destructive(Text("移除")) {
+                        store.dismiss(commitment)
+                    },
+                    secondaryButton: .cancel(Text("取消"))
+                )
+            case .audio(let message):
+                return Alert(
+                    title: Text("无法播放"),
+                    message: Text(message),
+                    dismissButton: .default(Text("知道了"))
+                )
+            }
+        }
+    }
+
+    /// 真实播放：用 Inbox 里的音频副本定位到对应录音段；不可用时给出明确说明。
+    private func play(_ utterance: Utterance) {
+        guard let item = library.items.first(where: { $0.id == utterance.segmentFile }) else {
+            let message = store.isDemoMode
+                ? "演示数据没有音频文件。"
+                : "这段录音的音频不在手机上，可能尚未同步或已被清理。"
+            activeAlert = .audio(message)
+            return
+        }
+        let target = max(0, utterance.offsetInSegment.isFinite ? utterance.offsetInSegment : 0)
+        let isCurrent = audio.playingURL == item.url
+        let ok = audio.toggle(item.url, from: isCurrent ? 0 : target)
+        if !ok {
+            activeAlert = .audio(audio.lastError ?? "音频文件无法播放。")
+        }
+    }
+
+    /// 只有非空 URL 且确实正在播这一句时才显示停止图标（P2-03）。
+    private func isPlaying(_ utterance: Utterance) -> Bool {
+        guard let playing = audio.playingURL,
+              let item = library.items.first(where: { $0.id == utterance.segmentFile }) else { return false }
+        return playing == item.url
     }
 
     private var leftColumn: some View {
@@ -773,21 +864,22 @@ struct PromiseEventRow: View {
 
     private var badges: [(text: String, color: Color)] {
         var list: [(String, Color)] = []
+        if store.isSyncing(commitment.id) {
+            list.append(("正在同步", Theme.pending))
+        }
         switch commitment.status {
-        case .needsConfirmation: list.append(("待确认", Theme.pending))
         case .done: list.append(("已完成", .green))
-        case .dropped: list.append(("已放弃", Theme.done))
-        case .superseded: list.append(("已被取代", Theme.done))
-        case .active: break
+        case .needsConfirmation, .dropped, .superseded: break
+        case .active: list.append(("进行中", Theme.accent))
         }
         if commitment.wasRescheduled {
-            list.append(("改期 \(commitment.rescheduleCount)", Theme.rescheduled))
+            list.append(("已改期", Theme.rescheduled))
         }
-        if !commitment.promisor.isMe {
-            list.append(("对方提的", Theme.done))
+        if commitment.status == .active && commitment.due == nil {
+            list.append(("没定时间", Theme.pending))
         }
-        if let state = store.reminderState[commitment.id] {
-            list.append((state, state.contains("已写入") ? .green : .red))
+        if let state = ReminderSyncCoordinator.shared.status(for: commitment.id) {
+            list.append((state, state.contains("失败") || state.contains("未获得") || state.contains("修改") ? .red : .green))
         }
         return list
     }
@@ -823,10 +915,10 @@ struct PromiseEventRow: View {
             Spacer(minLength: 0)
 
             HStack(spacing: 3) {
-                ForEach(0..<min(commitment.revisions.count, 4), id: \.self) { _ in
+                ForEach(0..<min(utterances.count, 4), id: \.self) { _ in
                     Circle().fill(Theme.accent.opacity(0.35)).frame(width: 4, height: 4)
                 }
-                Text("\(commitment.revisions.count) 句原话")
+                Text("\(utterances.count) 句原话")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
             }
@@ -862,13 +954,14 @@ struct PromiseEventRow: View {
                                 .foregroundStyle(.tertiary)
                             Spacer(minLength: 0)
                             Button {
-                                showAudioHint = true
+                                play(utterance)
                             } label: {
-                                Image(systemName: "play.circle.fill")
+                                Image(systemName: isPlaying(utterance) ? "stop.circle.fill" : "play.circle.fill")
                                     .font(.system(size: 17))
                                     .foregroundStyle(Theme.accent.opacity(0.85))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(isPlaying(utterance) ? "停止回听" : "回听这句话")
                         }
                         Text("「\(utterance.text)」")
                             .font(.footnote)
@@ -892,38 +985,42 @@ struct PromiseEventRow: View {
     @ViewBuilder
     private var actionRow: some View {
         switch commitment.status {
-        case .needsConfirmation:
-            HStack(spacing: 10) {
-                Button {
-                    store.dismiss(commitment)
-                } label: {
-                    Text("不是承诺")
+        case .active:
+            if store.isSyncing(commitment.id) {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在同步")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 8)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.vertical, 6)
+                .accessibilityLabel("正在同步")
+            } else {
+                HStack(spacing: 10) {
+                    Button {
+                        activeAlert = .dismiss
+                    } label: {
+                        Text("不是我答应的")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("不是我答应的，移除这条承诺")
 
-                Spacer(minLength: 4)
+                    Spacer(minLength: 4)
 
-                Button {
-                    store.confirm(commitment)
-                } label: {
-                    outlinedLabel("确认承诺", systemImage: "checkmark", tint: Theme.accent)
+                    Button {
+                        store.complete(commitment)
+                    } label: {
+                        outlinedLabel("标记完成", systemImage: "checkmark.circle", tint: Theme.ink.opacity(0.82))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-            }
-        case .active:
-            HStack {
-                Spacer(minLength: 4)
-                Button {
-                    store.complete(commitment)
-                } label: {
-                    outlinedLabel("标记完成", systemImage: "checkmark.circle", tint: Theme.ink.opacity(0.82))
-                }
-                .buttonStyle(.plain)
             }
         default:
             EmptyView()

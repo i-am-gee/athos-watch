@@ -24,10 +24,28 @@ final class RecordingController: ObservableObject {
     /// 上一轮停下来的结果，用来告诉用户「这轮是录到了，还是一个片段都没产生」
     @Published private(set) var lastSessionSeconds: Double = 0
     @Published private(set) var lastSessionProducedSegments = true
+    /// 本轮是否发生过写盘失败（P1-03）：为 true 时不得显示「录音已保存」。
+    @Published private(set) var lastSessionSaveFailed = false
+    /// 被来电/其他应用抢占后采集是否处于中断未恢复状态（P1-09）。
+    @Published private(set) var isInterrupted = false
     @Published private(set) var segmentCount: Int = 0
     @Published private(set) var droppedBuffers: Int = 0
     @Published private(set) var estimatedPctPerHour: Double = 0
-    @Published var errorMessage: String?
+    /// 当前展示的错误/反馈。清空（用户确认或界面关闭）时一并清掉临时提示源与结构化标题。
+    @Published var errorMessage: String? {
+        didSet {
+            if errorMessage == nil {
+                transientMessage = nil
+                errorTitle = nil
+            }
+        }
+    }
+    /// 结构化错误标题（P1-R4-01）：保存结算问题由 `SegmentSaveIssuePolicy.title` 直接给出，
+    /// 界面不再靠中文关键词猜测标题；nil 时界面回退到过程提示的标题映射。
+    @Published private(set) var errorTitle: String?
+    /// 中断、权限、引擎启动、过程中保存失败等过程提示（P1-R3-03）。
+    /// 与停止时的整轮保存结算分开管理：最终结算问题会覆盖它，不会被它遮蔽。
+    private var transientMessage: String?
 
     /// 开场阈值相对噪声底的偏移。调低更灵敏但更费电、更容易录进噪声。
     /// 界面上没有入口（46mm 屏留给状态表达），用启动参数调：
@@ -49,6 +67,8 @@ final class RecordingController: ObservableObject {
     private var ledger = PowerLedger()
     private var ticker: Timer?
     private var interruptionObserver: NSObjectProtocol?
+    /// 本轮采集期间是否收到过保存类错误。
+    private var saveFailureThisSession = false
 
     init() {
         bind()
@@ -95,12 +115,14 @@ final class RecordingController: ObservableObject {
         }
         // init 阶段给存储属性赋值不会触发 didSet，需要手动推一次。
         pushConfig()
+        #if DEBUG
         if args.contains("-sensitivity") || args.contains("-closeDwell") {
             AudioCaptureEngine.trace(
                 String(format: "launch overrides: open=floor+%.1fdB closeDwell=%.2fs absGate=%.1fdB",
                        sensitivityOffsetDB, closeDwellSeconds, config.absoluteGateDBFS)
             )
         }
+        #endif
     }
 
     private static func doubleValue(after flag: String, in args: [String]) -> Double? {
@@ -156,6 +178,13 @@ final class RecordingController: ObservableObject {
     }
     #endif
 
+    /// 设置一条过程提示（中断/权限/启动/过程中写入失败）。
+    private func setTransientError(_ message: String) {
+        transientMessage = message
+        errorTitle = nil
+        errorMessage = message
+    }
+
     #if DEBUG
     /// 模拟器验证通路：合成音频不经过麦克风，因此不弹权限框。
     /// 目的是把「门控 → 切段 → AAC 写盘」这条链路单独跑通，不让权限对话框卡住自动化。
@@ -169,12 +198,19 @@ final class RecordingController: ObservableObject {
         recordedSeconds = 0
         segmentCount = 0
         droppedBuffers = 0
+        isInterrupted = false
+        lastSessionSaveFailed = false
+        saveFailureThisSession = false
+        errorMessage = nil
         isRunning = true
         startTicker()
+        // 合成信号跑完自动走与用户按停止相同的收尾路径，便于回归保存结果与失败反馈。
+        capture.onSyntheticFinished = { [weak self] in self?.stop() }
         try? await Task.sleep(nanoseconds: 300_000_000)
         // 默认 12 秒够验证门控与切段，但验证「后台心跳」需要跨过 30 秒那个阈值，
         // 所以给一个可调的时长：-syntheticSeconds 45。
         let seconds = Self.doubleValue(after: "-syntheticSeconds", in: ProcessInfo.processInfo.arguments) ?? 12
+        capture.beginSession()
         capture.runSyntheticPass(totalSeconds: seconds)
     }
     #endif
@@ -198,7 +234,7 @@ final class RecordingController: ObservableObject {
     func start() async {
         guard !isRunning else { return }
         guard await requestMicrophonePermission() else {
-            errorMessage = "麦克风权限被拒绝，请到「设置 → 隐私 → 麦克风」中允许 Athos。"
+            setTransientError("麦克风权限被拒绝，请到「设置 → 隐私 → 麦克风」中允许 Athos。")
             return
         }
 
@@ -206,7 +242,7 @@ final class RecordingController: ObservableObject {
         do {
             try capture.start()
         } catch {
-            errorMessage = error.localizedDescription
+            setTransientError(error.localizedDescription)
             return
         }
 
@@ -215,6 +251,10 @@ final class RecordingController: ObservableObject {
         segmentCount = 0
         droppedBuffers = 0
         sessionSeconds = 0
+        isInterrupted = false
+        lastSessionSaveFailed = false
+        saveFailureThisSession = false
+        errorMessage = nil
         isRunning = true
         #if os(watchOS)
         // 先申请后台保活再开表盘计时，否则手腕一放音频就断。
@@ -228,18 +268,32 @@ final class RecordingController: ObservableObject {
         // 收片改成按 10 分钟 + 手动停止两处触发后，「用户按停止」就是最常见的
         // 收片时机。引擎同步返回最后一片的元数据，这里当场记账，界面才能立刻
         // 回答「这一轮录到了没有」，也才能立刻把它发出去。
-        let flushed = capture.stop()
+        let result = capture.stop()
         stopTicker()
-        if let flushed {
-            ledger.noteSegment(duration: flushed.duration)
-            recordedSeconds = ledger.recordedSeconds
-            segmentCount = ledger.segmentCount
-        }
+        // 引擎同步返回整轮会话的权威结算（含此前已轮换的片段），以此覆盖本轮的
+        // 累计值，避免跨切片停止时依赖仍在排队的主线程回调（P1-R2-01）。
+        ledger.syncSegments(result.segments.map(\.duration))
+        recordedSeconds = ledger.recordedSeconds
+        segmentCount = ledger.segmentCount
         // 停之前先把这轮的账结掉：引擎在 stop() 里会把样本数清零，
         // 读晚了就只剩 0，界面也就没法回答「刚才到底录到没有」。
         lastSessionSeconds = sessionSeconds
-        lastSessionProducedSegments = segmentCount > 0
+        lastSessionSaveFailed = result.saveFailed || saveFailureThisSession
+        lastSessionProducedSegments = !result.segments.isEmpty && !lastSessionSaveFailed
+        // 最终反馈以整轮结算为准（P1-R3-03）：有保存问题时覆盖中断、创建失败等
+        // 过程提示，保证用户看到的是这轮真实的最终保存结果。
+        if let issue = result.issue {
+            transientMessage = nil
+            let finalMessage = SessionFeedbackPolicy.finalMessage(
+                issue: issue,
+                producedCount: result.segments.count,
+                existing: errorMessage
+            )
+            errorTitle = SegmentSaveIssuePolicy.title(issue, producedCount: result.segments.count)
+            errorMessage = finalMessage
+        }
         isRunning = false
+        isInterrupted = false
         gateState = .idle
         dutyCycle = 0
         segmentSeconds = 0
@@ -282,7 +336,10 @@ final class RecordingController: ObservableObject {
         }
 
         capture.onError = { [weak self] message in
-            self?.errorMessage = message
+            guard let self else { return }
+            // 采集层上报的错误都是文件/写入失败：标记本轮保存失败，首页不得再显示保存成功。
+            self.saveFailureThisSession = true
+            self.setTransientError(message)
         }
     }
 
@@ -347,17 +404,25 @@ final class RecordingController: ObservableObject {
 
         switch type {
         case .began:
-            // 来电或他人抢麦：录音已经物理中断，如实标记而不是假装还在录
+            // 来电或他人抢麦：录音已经物理中断，如实标记而不是假装还在录（P1-09）
+            guard isRunning else { return }
+            isInterrupted = true
             gateState = .idle
-            errorMessage = "录音被来电或其他应用中断，已保留中断前的内容。"
+            setTransientError("录音被来电或其他应用中断，已保留中断前的内容。")
         case .ended:
             guard isRunning else { return }
             let options = (info[AVAudioSessionInterruptionOptionKey] as? UInt).map {
                 AVAudioSession.InterruptionOptions(rawValue: $0)
             }
-            if options?.contains(.shouldResume) ?? true {
-                capture.resumeAfterInterruption()
+            let shouldResume = options?.contains(.shouldResume) ?? true
+            if shouldResume, capture.resumeAfterInterruption() {
+                // 确认采集引擎真正恢复后才切回监听/录音。
+                isInterrupted = false
                 errorMessage = nil
+            } else {
+                // 未能恢复：保持「录音已中断」，页面保留停止操作。
+                isInterrupted = true
+                setTransientError("录音未能自动恢复，请停止后重新开始。")
             }
         @unknown default:
             break

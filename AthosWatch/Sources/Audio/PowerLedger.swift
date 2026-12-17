@@ -62,6 +62,12 @@ public struct PowerLedger: Sendable {
         segmentCount += 1
     }
 
+    /// 以本轮会话的完整片段列表为准重设累计值（P1-R2-01 停止结算）。
+    public mutating func syncSegments(_ durations: [Double]) {
+        recordedSeconds = durations.reduce(0) { $0 + max(0, $1) }
+        segmentCount = durations.count
+    }
+
     public func sessionSeconds(now: Date = Date()) -> Double {
         guard let startedAt else { return 0 }
         return max(0, now.timeIntervalSince(startedAt))

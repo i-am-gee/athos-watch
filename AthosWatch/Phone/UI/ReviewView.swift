@@ -57,6 +57,18 @@ struct ReviewView: View {
     private var metricGrid: some View {
         LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
             MetricTile(
+                title: "本周答应",
+                value: "\(review.metrics.created)",
+                caption: "只算本人有效的承诺",
+                color: Theme.accent
+            )
+            MetricTile(
+                title: "本周完成",
+                value: "\(review.metrics.done)",
+                caption: "含没有定时间的承诺",
+                color: Theme.done
+            )
+            MetricTile(
                 title: "答应时没定时间",
                 value: "\(review.metrics.createdWithoutDue)",
                 caption: review.metrics.created == 0 ? "本周没有承诺" : "占本周 \(Int(review.metrics.noDueRate * 100))%",
@@ -69,18 +81,6 @@ struct ReviewView: View {
                     ? "没有可比数据"
                     : "没定时间的 \(review.metrics.createdWithoutDue) 条里，\(Int(review.metrics.churnAfterNoDue * 100))% 改过",
                 color: Theme.rescheduled
-            )
-            MetricTile(
-                title: "还等你确认",
-                value: "\(review.metrics.awaitingConfirmation)",
-                caption: "没点头就不进待办",
-                color: Theme.accent
-            )
-            MetricTile(
-                title: "对方在等你回应",
-                value: "\(review.metrics.awaitingMyReply)",
-                caption: "这些不是你答应的",
-                color: Theme.done
             )
         }
     }
@@ -105,12 +105,17 @@ struct ReviewView: View {
         VStack(alignment: .leading, spacing: 10) {
             SectionHeader(title: "这周的原话", detail: "每个数字都能点回来说过的某一句")
 
-            let lines = store.ledger.utterances
-                .filter { $0.recordedAt >= review.weekStart && $0.recordedAt < review.weekEnd }
+            // 原话清单与指标共用范围：只取本人有效承诺关联的原话，不含归档候选/请求。
+            let validUtteranceIDs = Set(store.validCommitments.flatMap { $0.revisions.compactMap(\.utteranceID) })
+            let lines = store.validUtterances
+                .filter {
+                    validUtteranceIDs.contains($0.id)
+                        && $0.recordedAt >= review.weekStart && $0.recordedAt < review.weekEnd
+                }
                 .sorted { $0.recordedAt > $1.recordedAt }
 
             if lines.isEmpty {
-                EmptyHint(text: "这一周还没有录音。")
+                EmptyHint(text: "本周暂无相关承诺原话。")
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(lines.enumerated()), id: \.element.id) { index, utterance in

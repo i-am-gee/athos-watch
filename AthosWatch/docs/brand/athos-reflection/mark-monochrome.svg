@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 20 100 60" fill="none" stroke="#000000" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+  <path id="ridge" d="M 5 46 C 11 46 17 39 23 36 Q 28 33 32 34 Q 37 34 41 36 C 46 37 52 32 58 28 Q 61 26 64 26 Q 67 26 70 29 L 88 43 Q 91 46 95 46"/>
+  <path id="reflection" d="M 17 64 C 25 64 34 69 43 71 C 49 73 54 74 58 74 Q 64 74 70 70 Q 77 65 83 64"/>
+</svg>

@@ -131,6 +131,16 @@ public final class SonicGate {
         recordingSeconds = 0
     }
 
+    /// 中断恢复时的温和重置（P1-R2-03）：只清「连续帧判定」状态，保留当前切片的
+    /// 墙钟进度 `chunkSeconds` 与整轮会话统计，避免中断把 10 分钟切片边界清零、
+    /// 导致同一切片被无限拉长。噪声底也保留，恢复后不必重新适应环境。
+    public func resetForResume() {
+        state = .idle
+        aboveSeconds = 0
+        belowSeconds = 0
+        segmentSeconds = 0
+    }
+
     /// 送入一帧采样，返回本帧产生的事件。帧长建议 20ms。
     public func process(frame samples: [Float], sampleRate: Double) -> GateEvent {
         guard !samples.isEmpty, sampleRate > 0 else {

@@ -13,6 +13,27 @@ struct CommitmentLedger {
         let at: Date
     }
 
+    /// 一次 `ingest` 中每一条原话/子句的处理记录，供跨端统计与修订对账使用。
+    struct IngestRecord: Equatable {
+        let utteranceID: UUID
+        let start: Double
+        let end: Double
+        let outcome: MergeOutcome
+    }
+
+    /// 一次 `ingest` 的完整结果。一句多事时不能只拿最后一个 outcome 当总数。
+    struct IngestResult: Equatable {
+        var outcomes: [MergeOutcome] = []
+        var records: [IngestRecord] = []
+        var createdIDs: [UUID] = []
+        var updatedIDs: [UUID] = []
+        var ignoredCount: Int = 0
+
+        var lastOutcome: MergeOutcome? { outcomes.last }
+        var createdCount: Int { createdIDs.count }
+        var updatedCount: Int { updatedIDs.count }
+    }
+
     private(set) var commitments: [Commitment] = []
     private(set) var utterances: [Utterance] = []
     private(set) var decisions: [Decision] = []
@@ -25,40 +46,140 @@ struct CommitmentLedger {
 
     // MARK: 写入
 
-    /// 喂一句原话，返回这次判定的结果。所有后续状态都由这个结果推导。
+    /// 喂一句原话，返回这次判定的最后一个结果（兼容入口）。
     @discardableResult
     mutating func ingest(_ utterance: Utterance) -> MergeOutcome {
-        utterances.append(utterance)
-        // 一句里可能有两件事：逐子句判定，各自建各自的条目。
-        // 仍然只把原句记一条 utterance，子句共享同一段音频与同一个时间点。
-        let pieces = CommitmentMerger.clauses(of: utterance.text)
-        if pieces.count > 1 {
-            var last: MergeOutcome = .ignored(reason: "子句都没有产生条目")
-            for piece in pieces {
-                let one = Utterance(
-                    segmentFile: utterance.segmentFile,
-                    offsetInSegment: utterance.offsetInSegment,
-                    duration: utterance.duration,
-                    recordedAt: utterance.recordedAt,
-                    speaker: utterance.speaker,
-                    text: piece
-                )
-                utterances.append(one)
-                let outcome = merger.merge(one, existing: commitments)
-                apply(outcome, to: one)
-                decisions.append(Decision(utterance: one, outcome: outcome, at: one.recordedAt))
-                last = outcome
-            }
-            return last
-        }
-
-        let outcome = merger.merge(utterance, existing: commitments)
-        apply(outcome, to: utterance)
-        decisions.append(Decision(utterance: utterance, outcome: outcome, at: utterance.recordedAt))
-        return outcome
+        ingestDetailed(utterance).lastOutcome ?? .ignored(reason: "子句都没有产生条目")
     }
 
-    /// 把一个判定结果落到账本上。抽出来是因为一句多任务的路径也要用它。
+    /// 喂一句原话，返回全部子句的判定、新增与更新 ID 及原话时间区间。
+    @discardableResult
+    mutating func ingestDetailed(_ utterance: Utterance) -> IngestResult {
+        var result = IngestResult()
+        let groups = CommitmentMerger.sentenceClauseGroups(of: utterance.text)
+        let pieces = groups.flatMap(\.clauses)
+        let derived = Self.clausePlacements(in: utterance.text, offset: utterance.offsetInSegment,
+                                            duration: utterance.duration)
+
+        // 独立句之间不继承主语；假设/转述/疑问的作用域覆盖同一句里的全部子句（P1-02）。
+        if pieces.count > 1, derived.count == pieces.count {
+            var cursor = 0
+            for group in groups {
+                let scopeReason = PromiseParser.scopeExclusion(for: group.sentence)
+                var canInheritSubject = false
+                for _ in group.clauses {
+                    let placement = derived[cursor]
+                    cursor += 1
+                    let one = Utterance(
+                        segmentFile: utterance.segmentFile,
+                        offsetInSegment: placement.offset,
+                        duration: placement.duration,
+                        recordedAt: utterance.recordedAt.addingTimeInterval(placement.offset - utterance.offsetInSegment),
+                        speaker: utterance.speaker,
+                        text: placement.text
+                    )
+                    utterances.append(one)
+                    let parsed = merger.parser.parse(one.text, reference: one.recordedAt,
+                                                     inheritsMeSubject: canInheritSubject)
+                    let outcome: MergeOutcome
+                    if let scopeReason {
+                        outcome = .ignored(reason: scopeReason)
+                    } else if Self.suppressesResolvedSource(parsed: parsed, utterance: one,
+                                                            commitments: commitments, utterances: utterances) {
+                        outcome = .ignored(reason: "用户已处理过的同一来源，不因重转恢复")
+                    } else {
+                        outcome = merger.merge(one, existing: commitments, inheritsMeSubject: canInheritSubject)
+                    }
+                    apply(outcome, to: one)
+                    decisions.append(Decision(utterance: one, outcome: outcome, at: one.recordedAt))
+                    Self.record(outcome, utterance: one, into: &result)
+                    if scopeReason == nil {
+                        canInheritSubject = Self.suppliesSubjectContext(parsed)
+                    }
+                }
+            }
+            return result
+        }
+
+        utterances.append(utterance)
+        let parsed = merger.parser.parse(utterance.text, reference: utterance.recordedAt)
+        let outcome: MergeOutcome
+        if let scopeReason = PromiseParser.scopeExclusion(for: utterance.text) {
+            outcome = .ignored(reason: scopeReason)
+        } else if Self.suppressesResolvedSource(parsed: parsed, utterance: utterance,
+                                                commitments: commitments, utterances: utterances) {
+            outcome = .ignored(reason: "用户已处理过的同一来源，不因重转恢复")
+        } else {
+            outcome = merger.merge(utterance, existing: commitments, inheritsMeSubject: false)
+        }
+        apply(outcome, to: utterance)
+        decisions.append(Decision(utterance: utterance, outcome: outcome, at: utterance.recordedAt))
+        Self.record(outcome, utterance: utterance, into: &result)
+        return result
+    }
+
+    /// 用户亲手处理（完成/移除）过的承诺，其同一来源再次转出同一动作时不恢复；
+    /// 只限制同一录音段且时间区间重叠的同一原话，之后在其他录音重新明确答应仍可新建。
+    private static func suppressesResolvedSource(
+        parsed: ParsedPromise,
+        utterance: Utterance,
+        commitments: [Commitment],
+        utterances: [Utterance]
+    ) -> Bool {
+        guard parsed.exclusionReason == nil else { return false }
+        guard parsed.intent == .commitment || parsed.intent == .selfReminder else { return false }
+        let resolved = commitments.filter {
+            $0.promisor.isMe && ($0.status == .dropped || $0.status == .done)
+        }
+        guard !resolved.isEmpty else { return false }
+        let merger = CommitmentMerger()
+        let incoming = merger.normalizedAction(parsed.action)
+        let incomingStart = utterance.offsetInSegment
+        let incomingEnd = incomingStart + max(0.05, utterance.duration)
+        return resolved.contains { commitment in
+            let sameSource = commitment.revisions.contains { revision in
+                guard let utteranceID = revision.utteranceID,
+                      let source = utterances.first(where: { $0.id == utteranceID }),
+                      source.segmentFile == utterance.segmentFile else { return false }
+                let sourceStart = source.offsetInSegment
+                let sourceEnd = sourceStart + max(0.05, source.duration)
+                let overlap = max(0, min(sourceEnd, incomingEnd) - max(sourceStart, incomingStart))
+                let shorter = min(sourceEnd - sourceStart, incomingEnd - incomingStart)
+                return shorter > 0 && overlap / shorter >= 0.5
+            }
+            guard sameSource else { return false }
+            let old = merger.normalizedAction(commitment.action)
+            return old == incoming || merger.similarity(old, incoming) >= 0.75
+        }
+    }
+
+    private static func suppliesSubjectContext(_ parsed: ParsedPromise) -> Bool {
+        guard parsed.exclusionReason == nil else { return false }
+        guard parsed.intent == .commitment || parsed.intent == .selfReminder else { return false }
+        return parsed.hasExplicitMeSubject || parsed.subjectEvidence == .inheritedMe || parsed.subjectEvidence == .selfReminder
+    }
+
+    private static func record(_ outcome: MergeOutcome, utterance: Utterance, into result: inout IngestResult) {
+        result.outcomes.append(outcome)
+        let start = utterance.offsetInSegment.isFinite ? max(0, utterance.offsetInSegment) : 0
+        let duration = utterance.duration.isFinite && utterance.duration > 0 ? utterance.duration : 0.05
+        result.records.append(IngestRecord(utteranceID: utterance.id, start: start,
+                                           end: start + duration, outcome: outcome))
+        switch outcome {
+        case .created(let commitment):
+            result.createdIDs.append(commitment.id)
+        case .dueUpdated(let id, _, _):
+            result.updatedIDs.append(id)
+        case .confirmed(let id):
+            result.updatedIDs.append(id)
+        case .supported:
+            break
+        case .ignored:
+            result.ignoredCount += 1
+        }
+    }
+
+    /// 把一个判定结果落到账本上。
     private mutating func apply(_ outcome: MergeOutcome, to utterance: Utterance) {
         switch outcome {
         case .created(let commitment):
@@ -74,6 +195,7 @@ struct CommitmentLedger {
             }
 
         case .confirmed(let id):
+            // 兼容读取旧行为；新规则不再产生该结果。
             if let index = commitments.firstIndex(where: { $0.id == id }) {
                 commitments[index].apply(
                     .confirmed(by: .restated),
@@ -82,22 +204,101 @@ struct CommitmentLedger {
                 )
             }
 
-        case .ignored:
+        case .supported, .ignored:
             break
         }
     }
 
-    /// 用户手点「确认」。这一步之后才允许写入提醒事项。
-    mutating func confirm(_ id: UUID, at time: Date = Date()) {
-        guard let index = commitments.firstIndex(where: { $0.id == id }) else { return }
-        commitments[index].apply(.confirmed(by: .user), at: time, utteranceID: nil)
+    /// 状态流转：只有本人有效的 `.active` 能被用户完成为 `.done`、移除为 `.dropped` 或被修订取代。
+    /// 旧 `.needsConfirmation` 保持历史原状，不参与任何业务操作（不回退、不误激活）。
+    @discardableResult
+    mutating func setStatus(_ id: UUID, to status: CommitmentStatus, at time: Date = Date()) -> Bool {
+        guard let index = commitments.firstIndex(where: { $0.id == id }) else { return false }
+        let current = commitments[index].status
+        guard current != status else { return false }
+        guard commitments[index].promisor.isMe else { return false }
+        switch (current, status) {
+        case (.active, .done), (.active, .dropped), (.active, .superseded):
+            break
+        default:
+            return false
+        }
+        commitments[index].apply(.statusChanged(from: current, to: status), at: time, utteranceID: nil)
+        return true
     }
 
-    mutating func setStatus(_ id: UUID, to status: CommitmentStatus, at time: Date = Date()) {
-        guard let index = commitments.firstIndex(where: { $0.id == id }) else { return }
-        let from = commitments[index].status
-        guard from != status else { return }
-        commitments[index].apply(.statusChanged(from: from, to: status), at: time, utteranceID: nil)
+    /// 修订对账专用：同一动作日期被转写纠正时，保留原承诺 UUID 更新到期时间，
+    /// 并移除本次修订误新建的重复条目。只用于本人有效承诺。
+    @discardableResult
+    mutating func correctDue(
+        of id: UUID,
+        to newDue: Date?,
+        at time: Date,
+        utteranceID: UUID,
+        replacing newID: UUID
+    ) -> Bool {
+        guard let index = commitments.firstIndex(where: { $0.id == id }),
+              let newIndex = commitments.firstIndex(where: { $0.id == newID }) else { return false }
+        guard commitments[index].promisor.isMe, commitments[index].status == .active else { return false }
+        let from = commitments[index].due
+        guard from != newDue else { return false }
+        commitments[index].apply(.dueCorrected(from: from, to: newDue), at: time, utteranceID: utteranceID)
+        commitments.remove(at: newIndex)
+        return true
+    }
+
+    /// 修订稿又把原话改回明确承诺时，恢复此前被修订取代的本人承诺（保留原 UUID）。
+    /// 本次修订可能先被合并器当成新承诺创建了重复条目，一并移除并把来源指回原 UUID（FIX24）。
+    @discardableResult
+    mutating func restoreSuperseded(
+        of id: UUID,
+        at time: Date,
+        utteranceID: UUID?,
+        replacing newID: UUID? = nil
+    ) -> Bool {
+        guard let index = commitments.firstIndex(where: { $0.id == id }) else { return false }
+        guard commitments[index].promisor.isMe, commitments[index].status == .superseded else { return false }
+        commitments[index].apply(.statusChanged(from: .superseded, to: .active), at: time, utteranceID: utteranceID)
+        if let newID, newID != id, let duplicate = commitments.firstIndex(where: { $0.id == newID }) {
+            let created = commitments[duplicate]
+            if created.promisor.isMe, created.status == .active,
+               CommitmentMerger().normalizedAction(created.action) == CommitmentMerger().normalizedAction(commitments[index].action) {
+                commitments.remove(at: duplicate)
+            }
+        }
+        return true
+    }
+
+    /// 真实改期证据被完整修订推翻时，仅在仍为本人有效承诺时恢复上一个日期。
+    /// 被推翻的 `.dueChanged` 标记失效，不再计入改期次数与复盘（P1-05）。
+    @discardableResult
+    mutating func restoreDue(
+        of id: UUID,
+        to oldDue: Date?,
+        at time: Date,
+        utteranceID: UUID
+    ) -> Bool {
+        guard let index = commitments.firstIndex(where: { $0.id == id }) else { return false }
+        guard commitments[index].promisor.isMe, commitments[index].status == .active else { return false }
+        let current = commitments[index].due
+        guard current != oldDue else { return false }
+        commitments[index].apply(.dueCorrected(from: current, to: oldDue), at: time, utteranceID: utteranceID)
+        let revisions = commitments[index].revisions
+        if let revisionIndex = revisions.indices.last(where: { revisionBoxMatches(revisions[$0], utteranceID: utteranceID) }) {
+            commitments[index].revisions[revisionIndex].isReversed = true
+        }
+        return true
+    }
+
+    private func revisionBoxMatches(_ revision: Revision, utteranceID: UUID) -> Bool {
+        guard revision.utteranceID == utteranceID, revision.isReversed != true,
+              case .dueChanged = revision.change else { return false }
+        return true
+    }
+
+    /// 修订对账/来源保护判定为不恢复的原话：保留证据文本，但不产生新结论。
+    mutating func appendIgnoredUtterance(_ utterance: Utterance) {
+        utterances.append(utterance)
     }
 
     // MARK: 读取
@@ -112,32 +313,30 @@ struct CommitmentLedger {
 
     /// 某条承诺的所有原话，按时间正序。界面上的「两句原话都能回听」就是它。
     func utterances(for commitment: Commitment) -> [Utterance] {
-        commitment.revisions
+        var seen = Set<UUID>()
+        return commitment.revisions
             .sorted { $0.at < $1.at }
-            .compactMap { revision in revision.utteranceID.flatMap(utterance(id:)) }
+            .compactMap { revision -> Utterance? in
+                guard let utteranceID = revision.utteranceID,
+                      seen.insert(utteranceID).inserted else { return nil }
+                return utterance(id: utteranceID)
+            }
     }
 
-    /// 「我答应了什么」的默认视图：我的、还活着的
+    /// 「我答应了什么」的默认视图：我的、正在进行中的
     var myOpen: [Commitment] {
         commitments
             .filter(\.isOpenMine)
             .sorted { ($0.due ?? .distantFuture) < ($1.due ?? .distantFuture) }
     }
 
-    /// 对方提的、我还没回应
-    var awaitingMyReply: [Commitment] {
-        commitments.filter { !$0.promisor.isMe && $0.status == .needsConfirmation }
-    }
-
-    /// 我含糊说过的，等我点头
-    var needsConfirmation: [Commitment] {
-        commitments
-            .filter(\.awaitingMyConfirmation)
-            .sorted { $0.createdAt > $1.createdAt }
+    /// 旧版本里等待用户确认的条目。只用于历史回看/诊断，不进入业务列表，也不可被激活。
+    var historicalPending: [Commitment] {
+        commitments.filter { $0.status == .needsConfirmation }
     }
 
     var completed: [Commitment] {
-        commitments.filter { $0.status == .done }
+        commitments.filter { $0.promisor.isMe && $0.status == .done }
     }
 }
 
@@ -148,13 +347,92 @@ extension CommitmentLedger {
     /// 手表算完，手机照着画。带上 utterances 是因为首页点开一条承诺要能回听原话——
     /// 只传结论的话，手机上那些播放键会全部变成空的。
     var snapshot: LedgerSnapshot {
-        LedgerSnapshot(commitments: commitments, utterances: utterances, generatedAt: Date())
+        LedgerSnapshot(commitments: commitments, utterances: utterances, generatedAt: Date(),
+                       pendingSegments: nil, extractionPolicyVersion: 1, ledgerSequence: nil)
     }
 
     init(snapshot: LedgerSnapshot) {
         self.init()
         self.commitments = snapshot.commitments
-        self.utterances = snapshot.utterances
+        self.utterances = Self.normalizedDerivedClauses(snapshot.utterances)
+    }
+
+    /// 旧版账本里，一句多任务拆出来的派生子句和整段原话共用同一段
+    /// (segmentFile, offset, duration)。读盘时把这类子句按字数分摊回真实区间，
+    /// 否则下一次修订去重仍会拿整段时长去比较（R02）。只修改能确认是
+    /// 同一句切出来的子句；原话本身不动。
+    private static func normalizedDerivedClauses(_ list: [Utterance]) -> [Utterance] {
+        struct SpanKey: Hashable {
+            let file: String
+            let offset: Double
+            let duration: Double
+        }
+        var output = list
+        var groups: [SpanKey: [Int]] = [:]
+        for (index, item) in output.enumerated() {
+            groups[SpanKey(file: item.segmentFile, offset: item.offsetInSegment, duration: item.duration), default: []]
+                .append(index)
+        }
+        for indices in groups.values where indices.count > 1 {
+            guard let parentIndex = indices.max(by: { output[$0].text.count < output[$1].text.count }) else { continue }
+            let parent = output[parentIndex]
+            let pieces = CommitmentMerger.clauses(of: parent.text)
+            guard pieces.count > 1 else { continue }
+            let placements = Self.clausePlacements(in: parent.text, offset: parent.offsetInSegment, duration: parent.duration)
+            var used: [String: Int] = [:]
+            for index in indices where index != parentIndex {
+                let child = output[index]
+                // 相同文本的子句可能重复出现：按出现顺序逐个消费对应位置（R02）。
+                let occurrence = used[child.text] ?? 0
+                used[child.text] = occurrence + 1
+                let matching = placements.filter { $0.text == child.text }
+                guard occurrence < matching.count else { continue }
+                let placement = matching[occurrence]
+                output[index] = Utterance(
+                    id: child.id,
+                    segmentFile: child.segmentFile,
+                    offsetInSegment: placement.offset,
+                    duration: placement.duration,
+                    recordedAt: parent.recordedAt.addingTimeInterval(placement.offset - parent.offsetInSegment),
+                    speaker: child.speaker,
+                    text: child.text
+                )
+            }
+        }
+        return output
+    }
+
+    /// 把一句多任务按子句在原文中的字符位置映射回时间区间。
+    static func clausePlacements(
+        in text: String,
+        offset: Double,
+        duration: Double
+    ) -> [(text: String, offset: Double, duration: Double)] {
+        let pieces = CommitmentMerger.clauses(of: text)
+        let totalChars = max(1, text.count)
+        let safeDuration = duration.isFinite && duration > 0 ? duration : 0.2
+        let safeOffset = offset.isFinite ? max(0, offset) : 0
+        var output: [(text: String, offset: Double, duration: Double)] = []
+        var searchStart = text.startIndex
+        var fallbackCursor = 0
+        for piece in pieces {
+            let range = text.range(of: piece, range: searchStart..<text.endIndex)
+            let lowerChars: Int
+            let upperChars: Int
+            if let range {
+                lowerChars = text.distance(from: text.startIndex, to: range.lowerBound)
+                upperChars = text.distance(from: text.startIndex, to: range.upperBound)
+                searchStart = range.upperBound
+            } else {
+                lowerChars = fallbackCursor
+                upperChars = min(totalChars, fallbackCursor + piece.count)
+            }
+            fallbackCursor = upperChars
+            let start = safeOffset + safeDuration * Double(lowerChars) / Double(totalChars)
+            let length = max(0.05, safeDuration * Double(max(0, upperChars - lowerChars)) / Double(totalChars))
+            output.append((piece, start, length))
+        }
+        return output
     }
 
     /// 已处理过的转写。手机重复回传同一段时用来挡掉，

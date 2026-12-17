@@ -30,9 +30,12 @@ final class SegmentStore: ObservableObject {
         // 以音频文件本身为准，而不是以 sidecar 为准。
         // 反面教材：App 被强杀时最后一段的 json 根本没写出来，只读 json 会让这段
         // 29KB 的残废文件在界面上完全消失——用户既看不到也删不掉，只能等它占空间。
-        let audioFiles = files
-            .filter { $0.pathExtension == "m4a" }
-            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        // 正在写入的切片（旁边有 .writing 占位）不进列表：它还没有 moov，
+        // 会被误判成损坏文件，用户可能把本次仍在采集的录音删掉（P0-01）。
+        let audioFiles = SegmentFilePolicy.visibleAudioFiles(
+            files.filter { $0.pathExtension == "m4a" }
+        )
+        .sorted { $0.lastPathComponent > $1.lastPathComponent }
 
         let decoder = LinkPayload.decoder
         var entries: [SegmentInfo] = []
@@ -85,20 +88,23 @@ final class SegmentStore: ObservableObject {
         segments.filter(\.isDamaged).count
     }
 
-    /// 删除一段：音频和 sidecar 一起清掉，避免列表与磁盘不一致
-    func delete(_ info: SegmentInfo) {
-        try? FileManager.default.removeItem(at: info.url)
-        let sidecar = info.url.deletingPathExtension().appendingPathExtension("json")
-        try? FileManager.default.removeItem(at: sidecar)
+    /// 删除一段：先复查写入标记，再删音频；只有音频确实删除成功后才清 sidecar。
+    /// 返回是否确实删掉了（文件本来就不存在且没有写入标记视为已删除）。
+    /// 失败时保留列表与元数据，以实际文件为准（P0-01）。
+    @discardableResult
+    func delete(_ info: SegmentInfo) -> Bool {
+        // 统一走 `SegmentFileDeletion`：与详情页、自动清理共用同一套保护与顺序语义。
+        let outcome = SegmentFileDeletion.delete(audioURL: info.url)
         reload()
+        return outcome.succeeded
     }
 
     func deleteDamaged() {
-        for info in segments where info.isDamaged { delete(info) }
+        for info in segments where info.isDamaged { _ = delete(info) }
     }
 
     func deleteAll() {
-        for info in segments { delete(info) }
+        for info in segments { _ = delete(info) }
     }
 }
 
@@ -109,27 +115,46 @@ final class SegmentPlayer: NSObject, ObservableObject {
     @Published private(set) var playingURL: URL?
 
     private var player: AVAudioPlayer?
+    /// 只有本播放器确实激活过音频会话，才有资格在停止时释放它（P1-04）。
+    private var ownsAudioSession = false
 
-    func toggle(_ url: URL) {
+    /// 试听 / 停止。返回 false 表示这段临时无法播放（文件损坏或音频会话不可用）。
+    @discardableResult
+    func toggle(_ url: URL) -> Bool {
         if playingURL == url {
             stop()
-            return
+            return true
         }
         stop()
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio, options: [])
-        try? session.setActive(true)
-        guard let created = try? AVAudioPlayer(contentsOf: url) else { return }
+        do {
+            try session.setActive(true)
+        } catch {
+            return false
+        }
+        ownsAudioSession = true
+        guard let created = try? AVAudioPlayer(contentsOf: url) else {
+            stop()
+            return false
+        }
         created.delegate = self
-        created.play()
+        guard created.play() else {
+            stop()
+            return false
+        }
         player = created
         playingURL = url
+        return true
     }
 
     func stop() {
         player?.stop()
         player = nil
         playingURL = nil
+        // 没有播放行为时安全返回：绝不把录音采集正在使用的共享音频会话停掉。
+        guard ownsAudioSession else { return }
+        ownsAudioSession = false
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 

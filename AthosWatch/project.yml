@@ -13,8 +13,8 @@ settings:
     # 双端共用的版本号。界面展示读 Shared/Domain/AppVersion.swift 的 current，
     # 系统层面（Info.plist 的 CFBundleShortVersionString）由这里经 $(MARKETING_VERSION)
     # 注入两端；两处必须同一个字符串，`make promises` 会断言它们相等。
-    MARKETING_VERSION: "2.2.6"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1900261217"
+    CURRENT_PROJECT_VERSION: "2"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     # Xcode 27 的 explicit modules 在调 SwiftUI 的 @State 宏时会让
     # swift-plugin-server 返回 malformed response，关掉后正常。
@@ -28,6 +28,24 @@ settings:
     # 由 tools/set-team.sh 自动填写，也可手动替换成你的 10 位 Team ID
     DEVELOPMENT_TEAM: "UAXGUNTFU8"
     CODE_SIGN_STYLE: Automatic
+
+packages:
+  WhisperKit:
+    url: https://github.com/argmaxinc/argmax-oss-swift.git
+    from: "1.1.1"
+  # 端侧语义整理（Qwen3-4B / MLX），只给手机端用，不依赖 Apple Intelligence。
+  mlx-swift-lm:
+    url: https://github.com/ml-explore/mlx-swift-lm.git
+    from: "3.33.0"
+  # 模型下载/缓存（HubClient、HubCache）。不接入 MLXHuggingFace 宏，避免引入
+  # FoundationModels 适配（iOS 27+）与 swift-syntax 宏编译；下载器与分词加载在
+  # Phone/Services/LocalTopicModelClient.swift 里直接实现同名桥接。
+  swift-huggingface:
+    url: https://github.com/huggingface/swift-huggingface.git
+    from: "0.9.0"
+  swift-transformers:
+    url: https://github.com/huggingface/swift-transformers.git
+    from: "1.3.0"
 
 targets:
 
@@ -43,6 +61,21 @@ targets:
     # 没有配对对象，WCSession 永远激活不了。
     dependencies:
       - target: AthosWatch
+      - package: WhisperKit
+        product: WhisperKit
+      # 端侧 LLM：MLX 推理 + Hugging Face 下载/缓存 + 分词器
+      - package: mlx-swift-lm
+        product: MLXLLM
+      - package: mlx-swift-lm
+        product: MLXLMCommon
+      # 约束解码（XGrammar）：把模型输出强制限制在话题整理 JSON Schema 内，
+      # 避免 4B 小模型在多话题长输出时漏括号/缺字段。
+      - package: mlx-swift-lm
+        product: MLXGuidedGeneration
+      - package: swift-huggingface
+        product: HuggingFace
+      - package: swift-transformers
+        product: Tokenizers
     info:
       path: Support/Info-Phone.plist
       properties:
@@ -52,7 +85,7 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-        NSRemindersFullAccessUsageDescription: "Athos 只在你亲手确认之后，把那条承诺写进提醒事项。没有确认的一律不写。"
+        NSRemindersFullAccessUsageDescription: "Athos 只在你开启「自动同步答应的事」后，把新记下的明确承诺写进提醒事项。已记录的历史不会批量写入。"
         NSMicrophoneUsageDescription: "Athos 需要麦克风来录下你答应的那些话。"
         NSSpeechRecognitionUsageDescription: "Athos 把录音转成文字，才能知道你答应了什么。识别在本机完成，音频和文字都不上传。"
     settings:

@@ -72,8 +72,13 @@ struct AudioLibraryView: View {
                 }
             }
             .sheet(item: $detail) { item in
-                AudioDetailSheet(item: item, library: library)
-                    .presentationDetents([.medium, .large])
+                // 用当前库里的版本而不是弹窗时的值拷贝：补转/重转保存后，
+                // 详情里的「完整转写」和缺口提示要立刻跟着刷新。
+                AudioDetailSheet(
+                    item: library.items.first { $0.id == item.id } ?? item,
+                    library: library
+                )
+                .presentationDetents([.medium, .large])
             }
             .onAppear {
                 library.reload()
@@ -277,9 +282,13 @@ struct SyncStatusCard: View {
                 metric("\(library.items.count)", "段", Theme.accent)
                 divider
                 metric("\(library.transcribedCount)", "已转写", .green)
+            if library.partialCount > 0 {
                 divider
-                metric("\(library.pendingCount)", "待转写", Theme.pending)
-                if library.failedCount > 0 {
+                metric("\(library.partialCount)", "部分", .orange)
+            }
+            divider
+            metric("\(library.pendingCount)", "待转写", Theme.pending)
+            if library.failedCount > 0 {
                     divider
                     metric("\(library.failedCount)", "失败", .red)
                 }
@@ -289,6 +298,14 @@ struct SyncStatusCard: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            // 保存失败（记录/失败原因/删除墓碑写盘失败）必须持续可见，不能只写日志（R10）。
+            if let saveError = library.lastSaveError {
+                Label("有状态未能保存：\(saveError)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
@@ -336,6 +353,9 @@ struct SyncStatusCard: View {
         parts.append("\(library.items.count) 段已安全存在这台手机上")
         if library.failedCount > 0 {
             parts.append("\(library.failedCount) 段没转出文字，点开能看到原因")
+        }
+        if library.partialCount > 0 {
+            parts.append("\(library.partialCount) 段只转出部分内容，点开能看到缺口位置")
         }
         if let last = library.items.first?.startedAt {
             parts.append("最近一段录于 \(DueText.stamp(last))")
@@ -533,6 +553,7 @@ struct AudioRow: View {
         case .pending: return "已到手机，正在排队转写"
         case .failed: return item.failure ?? "转写失败"
         case .transcribed: return "这段没有识别出文字"
+        case .partial: return "只转出了部分内容，点开查看缺口"
         }
     }
 }
@@ -552,6 +573,7 @@ struct StatusBadge: View {
     private var color: Color {
         switch status {
         case .transcribed: return .green
+        case .partial: return .orange
         case .pending: return Theme.pending
         case .failed: return .red
         }
@@ -657,15 +679,68 @@ struct AudioDetailSheet: View {
 
     private var transcriptBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("转写成的话")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline) {
+                // 只有明确核对过完整（complete == true）的稿才叫「完整转写」；
+                // 旧版记录没有 complete，显示「旧版未核对」，不能默认宣称完整（R07）。
+                Text(item.complete == true && item.status == .transcribed
+                     ? "完整转写"
+                     : (item.status == .partial
+                        ? "部分转写"
+                        : (item.revision > 0 ? "转写内容" : "转写内容 · 旧版未核对")))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let engine = AudioLibrary.engineLabel(item.engine) {
+                    // 旧版记录没有版本号（revision == 0），不要伪装成「第 1 版」
+                    Text(item.revision > 0 ? "第 \(item.revision) 版 · \(engine)" : "旧版记录 · \(engine)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            // 已有旧稿时最近一次重转/保存失败的原因（旧稿仍保留）
+            if let failure = item.failure, item.status == .transcribed || item.status == .partial {
+                Text("最近一次转写未保存：\(failure)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if item.status == .partial {
+                VStack(alignment: .leading, spacing: 5) {
+                    if item.gaps.isEmpty {
+                        Label("部分转写 · 完整度未能核对", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.orange)
+                        Text("识别出了文字，但没能用语音活动核对整段是否转全。原音已安全存在这台手机上，点下方「重新转写整段」再试一次。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Label("部分转写 · 还有 \(item.gaps.count) 处疑似有人声没有转出文字", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.orange)
+                        ForEach(Array(item.gaps.enumerated()), id: \.offset) { _, gap in
+                            Text("\(Self.clock(gap.start))–\(Self.clock(gap.end)) · 约 \(String(format: "%.0f", gap.duration)) 秒")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("原音已安全存在这台手机上。点下方「重新转写整段」会着重补这些区间。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            }
 
             if item.text.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(item.status == .failed
                          ? (item.failure ?? "这段没转写成功")
-                         : "还没转出文字。")
+                         : (item.status == .partial ? "只识别出很少的内容。" : "还没转出文字。"))
                         .font(.system(size: 14))
                     if item.status != .failed {
                         Text("音频已经安全存在这台手机上，转写会在识别服务可用时继续。")
@@ -687,25 +762,25 @@ struct AudioDetailSheet: View {
 
     private var actions: some View {
         VStack(spacing: 10) {
-            if item.status != .transcribed {
-                Button {
-                    PhoneLink.shared.retranscribe(item.id)
-                    playback.stop()
-                    // 详情里的 item 是值拷贝，转写状态不会自己更新。
-                    // 关掉回到列表，用户能看到状态从「转写失败」变成「待转写」。
-                    dismiss()
-                } label: {
-                    HStack {
-                        Image(systemName: "arrow.clockwise")
-                        Text("重新转写")
-                    }
-                    .font(.system(size: 15, weight: .medium))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(Theme.pending.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+            // 待转写（自动转写关闭时留下的）、失败、已转写、部分转写都允许手动重转；
+            // 已在队列里的重复点击由 PhoneLink 的 inFlight 拦住。
+            Button {
+                PhoneLink.shared.retranscribe(item.id)
+                playback.stop()
+                // 详情里的 item 是值拷贝，转写状态不会自己更新。
+                // 关掉回到列表，用户能看到状态从「转写失败」变成「待转写」。
+                dismiss()
+            } label: {
+                HStack {
+                    Image(systemName: "arrow.clockwise")
+                    Text(item.status == .transcribed || item.status == .partial ? "重新转写整段" : "重新转写")
                 }
-                .buttonStyle(.plain)
+                .font(.system(size: 15, weight: .medium))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(Theme.pending.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
             }
+            .buttonStyle(.plain)
 
             Button {
                 Task { await writeReminder() }
@@ -797,33 +872,53 @@ final class AudioPlayback: NSObject, ObservableObject {
     @Published private(set) var playingURL: URL?
     @Published private(set) var currentTime: Double = 0
     @Published private(set) var duration: Double = 0
+    /// 最近一次播放失败的原因：文件损坏/不可解码时界面必须给出反馈（P2-03）。
+    @Published private(set) var lastError: String?
 
     private var player: AVAudioPlayer?
     private var ticker: Timer?
 
     var isPlaying: Bool { playingURL != nil }
 
-    func toggle(_ url: URL) {
+    /// 播放/停止。`from` 用于定位到这句原话在录音段内的起点；返回是否成功开始/停止。
+    @discardableResult
+    func toggle(_ url: URL, from time: Double = 0) -> Bool {
         if playingURL == url {
             stop()
-            return
+            return true
         }
         stop()
+        lastError = nil
 
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .spokenAudio)
         try? session.setActive(true)
 
-        guard let created = try? AVAudioPlayer(contentsOf: url) else { return }
+        let created: AVAudioPlayer
+        do {
+            created = try AVAudioPlayer(contentsOf: url)
+        } catch {
+            lastError = "音频文件无法解码：\(error.localizedDescription)"
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            return false
+        }
         created.delegate = self
         created.prepareToPlay()
-        created.play()
+        let start = max(0, min(time, max(0, created.duration - 0.05)))
+        if start > 0 { created.currentTime = start }
+        let started = created.play()
+        guard started else {
+            lastError = "音频播放器未能开始播放。"
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            return false
+        }
 
         player = created
         playingURL = url
         duration = created.duration
         currentTime = created.currentTime
         startTicker()
+        return true
     }
 
     func seek(_ time: Double) {

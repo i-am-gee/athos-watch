@@ -1,0 +1,27 @@
+=== AOD 非活跃：DimmedRecordingContent(phase: .idle, seconds: 0) ===
+AXIsProcessTrusted: true
+- role=AXWindow title="AX Probe"
+  - role=AXGroup
+    - role=AXStaticText value="未录音" enabled=true
+  - role=AXStaticText value="AX Probe" enabled=true
+=== AOD 活跃：DimmedRecordingContent(phase: .recording, seconds: 328) ===
+AXIsProcessTrusted: true
+- role=AXWindow title="AX Probe"
+  - role=AXGroup
+    - role=AXStaticText value="正在录音，5 分钟" enabled=true
+  - role=AXStaticText value="AX Probe" enabled=true
+=== 装饰图形单独渲染：AthosMarkView(width: 40, color: .white, lineWidth: 2.2) ===
+AXIsProcessTrusted: true
+- role=AXWindow title="AX Probe"
+  - role=AXGroup
+  - role=AXStaticText value="AX Probe" enabled=true
+=== 手机设置页品牌卡：实际组件 SettingsBrandCard()（含 Athos 文字、版本徽标、说明、本机处理与装饰 Logo） ===
+AXIsProcessTrusted: true
+- role=AXWindow title="AX Probe"
+  - role=AXGroup
+    - role=AXStaticText value="Athos" enabled=true
+    - role=AXStaticText value="v2.4.0" enabled=true
+    - role=AXImage label="Padlock In A Shield" enabled=true
+    - role=AXStaticText value="录音在手表上采集，文字在这台手机上转写" enabled=true
+    - role=AXStaticText value="本机处理" enabled=true
+  - role=AXStaticText value="AX Probe" enabled=true

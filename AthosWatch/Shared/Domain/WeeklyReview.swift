@@ -2,23 +2,22 @@ import Foundation
 
 /// 每周复盘。核心原则：只统计能回到原话的事实，不做情绪化总结。
 ///
-/// 用户要的那句话——「本周有 3 条任务在答应时没确认交付时间，其中 2 条后来改期」——
-/// 就是把两个可数的量放在一起说。它之所以有说服力，是因为每个数字都能点开看到原句。
+/// 统一统计范围：只统计**本人**、**有效**（进行中或已完成）的承诺。
+/// 历史待确认、对方请求、已移除、被修订取代的条目都不进入任何指标或原话清单。
 struct WeeklyReview {
 
     struct Metrics {
+        /// 本周答应（本周创建的有效本人承诺）
         var created: Int = 0
         /// 答应时就没有截止时间的（originDue == nil）
         var createdWithoutDue: Int = 0
-        /// 后来改过期的条数
+        /// 本周创建、后来真实改过日期的承诺数（按 `.dueChanged` 修订时间统计）
         var rescheduled: Int = 0
         /// 其中「一开始就没定时间」的
         var rescheduledFromNoDue: Int = 0
-        /// 还躺在待确认里的
-        var awaitingConfirmation: Int = 0
-        /// 对方提的、我还没回应
-        var awaitingMyReply: Int = 0
+        /// 本周完成的有效本人承诺（含没有截止时间的）
         var done: Int = 0
+        /// 其中超过截止时间才完成的
         var doneLate: Int = 0
         var topCounterparty: (name: String, count: Int)?
 
@@ -55,14 +54,12 @@ struct WeeklyReview {
         var metrics = Metrics()
         var counterparties: [String: Int] = [:]
 
-        for commitment in commitments {
-            // 对方提的请求不算我答应的事，但它要单独计数——那是「等我回应」的积压
-            if commitment.status == .needsConfirmation && !commitment.promisor.isMe {
-                metrics.awaitingMyReply += 1
-                continue
-            }
-            guard commitment.promisor.isMe else { continue }
+        // 所有指标共用同一范围：本人、有效（active / done）。
+        let validMine = commitments.filter {
+            $0.promisor.isMe && ($0.status == .active || $0.status == .done)
+        }
 
+        for commitment in validMine {
             let createdInWeek = commitment.createdAt >= start && commitment.createdAt < end
             if createdInWeek {
                 metrics.created += 1
@@ -70,20 +67,20 @@ struct WeeklyReview {
                 if let name = commitment.promisee {
                     counterparties[name, default: 0] += 1
                 }
+                // 真实改期看修订记录，不看 updatedAt（完成等操作也会改 updatedAt）。
+                let realReschedulesInWeek = commitment.revisions.contains { revision in
+                    guard case .dueChanged = revision.change, revision.isReversed != true else { return false }
+                    return revision.at >= start && revision.at < end
+                }
+                if realReschedulesInWeek {
+                    metrics.rescheduled += 1
+                    if !commitment.hadDueAtCreation { metrics.rescheduledFromNoDue += 1 }
+                }
             }
 
-            if commitment.wasRescheduled && commitment.updatedAt >= start && commitment.updatedAt < end {
-                metrics.rescheduled += 1
-                if !commitment.hadDueAtCreation { metrics.rescheduledFromNoDue += 1 }
-            }
-
-            if commitment.status == .needsConfirmation {
-                metrics.awaitingConfirmation += 1
-            }
-
-            if commitment.status == .done, let due = commitment.due, commitment.updatedAt >= start, commitment.updatedAt < end {
+            if commitment.status == .done, commitment.updatedAt >= start, commitment.updatedAt < end {
                 metrics.done += 1
-                if commitment.updatedAt > due { metrics.doneLate += 1 }
+                if let due = commitment.due, commitment.updatedAt > due { metrics.doneLate += 1 }
             }
         }
 
@@ -94,31 +91,26 @@ struct WeeklyReview {
 
     /// 一句话结论。数字为零时也要说实话，不要为了好看编一句。
     var headline: String {
-        guard metrics.created > 0 else {
-            return "本周还没有记到承诺。"
-        }
-        var text = "本周 \(metrics.created) 条承诺"
-        if metrics.createdWithoutDue > 0 {
-            text += "，其中 \(metrics.createdWithoutDue) 条在答应时没确认交付时间"
-            if metrics.rescheduledFromNoDue > 0 {
-                text += "，\(metrics.rescheduledFromNoDue) 条后来改期"
+        if metrics.created > 0 {
+            var text = "本周答应了 \(metrics.created) 件事，完成了 \(metrics.done) 件。"
+            if metrics.createdWithoutDue > 0 {
+                text += "其中 \(metrics.createdWithoutDue) 件答应时没定时间"
+                if metrics.rescheduledFromNoDue > 0 {
+                    text += "，后来有 \(metrics.rescheduledFromNoDue) 件改了日期"
+                }
+                text += "。"
             }
-            text += "。"
-        } else {
-            text += "，全部当场定了时间。"
+            return text
         }
-        return text
+        if metrics.done > 0 {
+            return "本周完成了 \(metrics.done) 件以前答应的事。"
+        }
+        return "本周还没有记到明确承诺。"
     }
 
-    /// 基于数据的建议，只在数据足够时才说
+    /// 基于数据的建议，只在数据足够时才说。
     var advice: String? {
-        if metrics.createdWithoutDue == 0 { return nil }
-        if metrics.churnAfterNoDue >= 0.5 {
-            return "没定时间的承诺里，\(Int(metrics.churnAfterNoDue * 100))% 后来都改了。当场把日子定下来，比事后改期省一次沟通。"
-        }
-        if metrics.awaitingConfirmation > 0 {
-            return "还有 \(metrics.awaitingConfirmation) 条停在「待确认」，确认之后才会进提醒事项。"
-        }
-        return nil
+        guard metrics.createdWithoutDue > 0 else { return nil }
+        return "下次答应时，可以顺手说清交付时间。"
     }
 }

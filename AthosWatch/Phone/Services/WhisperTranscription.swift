@@ -1,0 +1,522 @@
+import Foundation
+import WhisperKit
+
+/// 本机长录音转写引擎（V2 第一稿）：WhisperKit + Whisper large-v3（Core ML 端侧）。
+///
+/// 为什么替换 Apple Speech：
+///   - Apple `SpeechTranscriber` 的中文转写下笔经常不符合语义、断句也不按话题；
+///   - Whisper large-v3 在中文口语和标点还原上更完整（当前只在模拟器 TTS 上验证过，
+///     真实人声与准确率仍需人工对照，不能把审计覆盖率当成文字准确率）。
+///
+/// 模型首次使用需要从 Hugging Face 下载约 620MB（`argmaxinc/whisperkit-coreml`），
+/// 之后缓存在 Application Support/WhisperKit，离线可用；下载、缓存损坏或加载失败时由
+/// `LocalTranscriber` 回退到 Apple 端侧识别，不会让转写流程直接卡死。
+@MainActor
+enum WhisperTranscription {
+
+    static let engineLabel = "whisperkit-large-v3"
+    static let modelVariant = "large-v3-v20240930_626MB"
+    static let modelRepo = "argmaxinc/whisperkit-coreml"
+
+    /// 模型必需文件（相对模型文件夹）；缺任何一项都视为缓存不完整。
+    static let requiredRelativeFiles = [
+        "AudioEncoder.mlmodelc/model.mil",
+        "AudioEncoder.mlmodelc/weights/weight.bin",
+        "AudioEncoder.mlmodelc/coremldata.bin",
+        "MelSpectrogram.mlmodelc/model.mil",
+        "MelSpectrogram.mlmodelc/weights/weight.bin",
+        "MelSpectrogram.mlmodelc/coremldata.bin",
+        "TextDecoder.mlmodelc/model.mil",
+        "TextDecoder.mlmodelc/weights/weight.bin",
+        "TextDecoder.mlmodelc/coremldata.bin",
+        "config.json"
+    ]
+    private static let manifestName = "athos-model-manifest.json"
+
+    private static var loaded: WhisperKit?
+    private static var loadingTask: Task<Void, Error>?
+    /// 隔离失败且 marker 写不进去的坏目录：本次进程内直接排除，避免下一次重试又选中它（X09）。
+    private static var excludedFolders = Set<String>()
+    private static let requiredFileSet = Set(requiredRelativeFiles)
+
+    /// 一次转写的完整结果：句子 + 词级审计区间 + 质量标记。
+    struct TranscriptResult {
+        let sentences: [ParagraphGrouper.Sentence]
+        /// 仅来自有效词级时间的覆盖区间（不补 0.05 秒、不拿整段 segment 冒充覆盖）
+        let spans: [TranscriptSpan]
+        let hasWordTiming: Bool
+        let wordCount: Int
+        let invalidWordTimes: Int
+        let lowConfidenceWords: Int
+        /// 独立质量信息（R09）：低置信度/乱序/越界会要求补核或候选比较
+        let quality: RecognitionQuality
+    }
+
+    /// 模型缓存文件清单：可验证的「下载/写入完成」标记（R10）。
+    private struct ModelManifest: Codable {
+        let variant: String
+        let repo: String
+        let files: [ManifestFile]
+        let createdAt: Date
+    }
+
+    private struct ManifestFile: Codable {
+        let path: String
+        let size: Int64
+    }
+
+    /// 模型缓存根目录（Application Support/WhisperKit）。
+    private static var modelBase: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WhisperKit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base
+    }
+
+    // MARK: - 转写
+
+    /// 转写整段音频（传入已归一化的 16k 单声道 WAV）。
+    /// 返回按时间排序的句子与词级审计区间；没有识别出内容时句子为空。
+    static func transcribe(url: URL, language: String, audioDuration: Double) async throws -> TranscriptResult {
+        let whisper = try await loadModel()
+        let options = DecodingOptions(
+            task: .transcribe,
+            language: language,
+            temperature: 0,
+            usePrefillPrompt: true,
+            detectLanguage: false,
+            skipSpecialTokens: true,
+            withoutTimestamps: false,
+            wordTimestamps: true
+        )
+        // 注意：不要用 promptTokens 强行要求简体——预填提示会破坏 Whisper 的时间戳 token 预测
+        // （实测 8.5s 音频的词时间被压到 2.4s，整段完整度审计失真）。简体与中文标点由
+        // 下方的 normalizedChinese 在结果层规整。
+        let input = AudioInputOptions(audioLoadingMode: .incremental)
+        let results = try await whisper.transcribe(
+            audioPath: url.path,
+            audioInputOptions: input,
+            decodeOptions: options
+        )
+
+        let allSegments = results.flatMap { $0.segments }
+        let allWords = allSegments.flatMap { $0.words ?? [] }
+        LinkLog.write(String(
+            format: "手机：WhisperKit 原始输出 results=%d segments=%d words=%d 首段 %.2f-%.2f 末词 %.2f-%.2f",
+            results.count, allSegments.count, allWords.count,
+            allSegments.first?.start ?? -1, allSegments.first?.end ?? -1,
+            allWords.last?.start ?? -1, allWords.last?.end ?? -1
+        ))
+
+        let upperBound = (audioDuration.isFinite && audioDuration > 0) ? audioDuration + 0.25 : Double.infinity
+        var invalidTimes = 0
+        var sentences: [ParagraphGrouper.Sentence] = []
+        for result in results {
+            for segment in result.segments {
+                let rawText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = language == "zh" ? Self.normalizedChinese(rawText) : rawText
+                guard !text.isEmpty, text.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+                let start = Double(segment.start)
+                let end = Double(segment.end)
+                // R09-D：用于展示/回听的句子时间必须落在音频边界内
+                guard start.isFinite, end.isFinite, start >= 0, end > start, end <= upperBound else {
+                    invalidTimes += 1
+                    continue
+                }
+                sentences.append(ParagraphGrouper.Sentence(
+                    text: text,
+                    start: start,
+                    duration: end - start
+                ))
+            }
+        }
+
+        // 词级审计区间（R09）：逐词校验有限性、顺序、非负、不超出音频边界；
+        // 无效词与乱序词都不进入覆盖证明（R09-B 真正剔除），低置信度词计数供质量比较。
+        var wordSpans: [TranscriptSpan] = []
+        var lowConfidence = 0
+        var outOfOrder = 0
+        for word in allWords {
+            let token = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !token.isEmpty else { continue }
+            let start = Double(word.start)
+            let end = Double(word.end)
+            let probability = Double(word.probability)
+            guard start.isFinite, end.isFinite, probability.isFinite,
+                  start >= 0, end > start, end <= upperBound else {
+                invalidTimes += 1
+                continue
+            }
+            let lastEnd = wordSpans.last?.end ?? -Double.infinity
+            if start < lastEnd - 0.001 {
+                // 乱序词：不加入审计区间，也不作为后续顺序基准
+                outOfOrder += 1
+                continue
+            }
+            if probability < 0.35 { lowConfidence += 1 }
+            wordSpans.append(TranscriptSpan(start: start, end: end))
+        }
+        let hasWordTiming = !wordSpans.isEmpty
+        let validWordCount = max(1, wordSpans.count)
+        let lowRatio = Double(lowConfidence) / Double(validWordCount)
+        let reliableTiming = hasWordTiming && invalidTimes == 0 && outOfOrder == 0
+        let requiresSecondary = !reliableTiming || lowRatio > 0.4
+        let quality = RecognitionQuality(
+            hasReliableWordTiming: reliableTiming,
+            invalidWordCount: invalidTimes,
+            outOfOrderWordCount: outOfOrder,
+            lowConfidenceRatio: lowRatio,
+            requiresSecondaryRecognition: requiresSecondary
+        )
+        if invalidTimes > 0 || outOfOrder > 0 || lowRatio > 0.4 {
+            LinkLog.write(String(
+                format: "手机：WhisperKit 质量 无效时间 %d 个 · 乱序 %d 个（已剔除，不证明覆盖）· 低置信度 %.0f%% · 需补核=%@",
+                invalidTimes, outOfOrder, lowRatio * 100, requiresSecondary ? "是" : "否"
+            ))
+        }
+        return TranscriptResult(
+            sentences: sentences,
+            spans: wordSpans,
+            hasWordTiming: hasWordTiming,
+            wordCount: allWords.count,
+            invalidWordTimes: invalidTimes,
+            lowConfidenceWords: lowConfidence,
+            quality: quality
+        )
+    }
+
+    /// 中文结果兜底规整：繁转简 + 半角逗号/分号换成全角（仅处理中文语境，英文不受影响）。
+    static func normalizedChinese(_ text: String) -> String {
+        var result = text
+        if let simplified = result.applyingTransform(StringTransform(rawValue: "Traditional-Simplified"), reverse: false) {
+            result = simplified
+        }
+        for (ascii, fullWidth) in [(",", "，"), (";", "；"), ("?", "？"), ("!", "！"),
+                                   ("﹔", "；"), ("﹖", "？"), ("﹗", "！")] {
+            result = result.replacingOccurrences(of: ascii, with: fullWidth)
+        }
+        return result
+    }
+
+    // MARK: - 模型加载、缓存校验与下载
+
+    private enum CacheState: Equatable {
+        case missing
+        case valid
+        /// 必需文件缺失/零字节（下载未完成或从未完整下载）
+        case incompleteDownload
+        /// 清单存在但解码失败/字段不符（不能当旧缓存迁移）
+        case manifestCorrupt
+        /// 文件大小与清单不符，或带隔离失败标记（已确认损坏）
+        case damaged
+    }
+
+    private static let damagedMarkerName = "athos-cache-damaged.marker"
+    private static let stagingOverrideKey = "athos.whisper.stagingModelPath"
+    private static var activeFolder: URL?
+
+    private static func loadModel() async throws -> WhisperKit {
+        if let loaded { return loaded }
+        if loadingTask == nil {
+            loadingTask = Task { @MainActor in
+                do {
+                    let kit = try await createModelWithRecovery()
+                    loaded = kit
+                } catch {
+                    loadingTask = nil
+                    throw error
+                }
+                loadingTask = nil
+            }
+        }
+        try await loadingTask?.value
+        guard let loaded else {
+            throw NSError(domain: "Athos.WhisperKit", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "WhisperKit 模型加载后不可用"])
+        }
+        return loaded
+    }
+
+    /// 首次创建；只有确认是缓存损坏类错误才隔离缓存并重下一次（R10）：
+    /// 内存压力/中断/超时等临时错误不隔离，避免无谓重下 620MB。
+    private static func createModelWithRecovery() async throws -> WhisperKit {
+        do {
+            return try await createModel()
+        } catch {
+            guard isLikelyCacheDamage(error) else {
+                LinkLog.write("手机：WhisperKit 模型加载遇到临时错误（\(error.localizedDescription)），不隔离缓存")
+                throw error
+            }
+            guard let bad = activeFolder ?? activeOverrideFolder() ?? cachedModelFolder(quarantineInvalid: false) else {
+                throw error
+            }
+            LinkLog.write("手机：WhisperKit 模型加载失败（\(error.localizedDescription)），确认缓存损坏，隔离并重试一次")
+            quarantine(bad)
+            if activeOverrideFolder() == bad {
+                UserDefaults.standard.removeObject(forKey: stagingOverrideKey)
+            }
+            activeFolder = nil
+            return try await createModel()
+        }
+    }
+
+    /// 只有明确的损坏/不兼容错误才隔离；临时资源错误返回 false。
+    private static func isLikelyCacheDamage(_ error: Error) -> Bool {
+        let ns = error as NSError
+        if ns.domain == NSPOSIXErrorDomain, [12, 35, 60].contains(ns.code) { return false }
+        let text = (error.localizedDescription + " " + String(describing: error)).lowercased()
+        for transient in ["memory", "out of memory", "interrupt", "cancel", "timeout", "timed out", "busy", "resource temporarily", "not enough"] {
+            if text.contains(transient) { return false }
+        }
+        for damaged in ["corrupt", "invalid model", "failed to load", "error loading", "no such file", "decoding", "compile", "mlmodel", "model file", "unsupported", "version"] {
+            if text.contains(damaged) { return true }
+        }
+        return false
+    }
+
+    private static func createModel() async throws -> WhisperKit {
+        let folder: URL
+        if let cached = cachedModelFolder() {
+            folder = cached
+        } else {
+            folder = try await downloadModel()
+        }
+        activeFolder = folder
+        let config = WhisperKitConfig(
+            model: modelVariant,
+            downloadBase: modelBase,
+            modelRepo: modelRepo,
+            modelFolder: folder.path,
+            tokenizerFolder: modelBase,
+            verbose: false,
+            logLevel: .none,
+            prewarm: false,
+            load: true,
+            download: false
+        )
+        let kit = try await WhisperKit(config)
+        LinkLog.write("手机：WhisperKit 模型已加载 \(modelVariant) ← \(folder.path)")
+        return kit
+    }
+
+    private static func repoDirectory() -> URL {
+        HubApiWrapper(downloadBase: modelBase)
+            .localRepoLocation(HubApiWrapper.Repo(id: modelRepo))
+    }
+
+    private static func activeOverrideFolder() -> URL? {
+        guard let path = UserDefaults.standard.string(forKey: stagingOverrideKey) else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: true)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    /// 校验单个缓存目录：必需文件必须是**非空常规文件**，清单存在时必须可解码且字段/文件大小一致；
+    /// 清单缺失才是「旧缓存迁移」，清单存在但损坏一律判为损坏（R10）。
+    private static func cacheState(of folder: URL) -> CacheState {
+        let fm = FileManager.default
+        if excludedFolders.contains(folder.standardizedFileURL.path) { return .damaged }
+        if fm.fileExists(atPath: folder.appendingPathComponent(damagedMarkerName).path) { return .damaged }
+        // 暂存区里的缺文件是下载未完成；规范仓库目录里缺必需文件视为损坏（X09）。
+        let missingState: CacheState = folder.path.contains("/Staging-") ? .incompleteDownload : .damaged
+        for relative in requiredRelativeFiles {
+            let url = folder.appendingPathComponent(relative)
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize, size > 0 else {
+                return missingState
+            }
+        }
+        let manifestURL = folder.appendingPathComponent(manifestName)
+        if fm.fileExists(atPath: manifestURL.path) {
+            guard let data = try? Data(contentsOf: manifestURL),
+                  let manifest = try? JSONDecoder().decode(ModelManifest.self, from: data) else {
+                return .manifestCorrupt
+            }
+            guard manifest.variant == modelVariant, manifest.repo == modelRepo, !manifest.files.isEmpty else {
+                return .manifestCorrupt
+            }
+            let manifestPaths = Set(manifest.files.map(\.path))
+            // 清单必须覆盖全部必需文件，缺项清单不能当有效缓存（X09）
+            guard requiredFileSet.isSubset(of: manifestPaths) else { return .damaged }
+            for file in manifest.files {
+                guard file.size > 0 else { return .damaged }
+                let url = folder.appendingPathComponent(file.path)
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let size = values.fileSize, Int64(size) == file.size else {
+                    return .damaged
+                }
+            }
+            return .valid
+        }
+        // 没有清单：只有必需文件全部非空（含权重文件）才认作旧缓存并补写清单
+        writeManifest(for: folder)
+        return fm.fileExists(atPath: manifestURL.path) ? .valid : .incompleteDownload
+    }
+
+    /// 在缓存目录里找已下载且通过完整性校验的当前模型文件夹。
+    /// 直接枚举仓库目录的一级子目录（不依赖 AudioEncoder.mlmodelc 存在，编码器缺失也能识别损坏）。
+    private static func cachedModelFolder(quarantineInvalid: Bool = true) -> URL? {
+        if let override = activeOverrideFolder(), cacheState(of: override) == .valid {
+            return override
+        }
+        let fm = FileManager.default
+        let repoDir = repoDirectory()
+        let children = (try? fm.contentsOfDirectory(
+            at: repoDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let candidates = children.filter { url in
+            let name = url.lastPathComponent
+            return name.hasSuffix(modelVariant) && !name.hasPrefix(".")
+                && !url.pathComponents.contains(".cache")
+                && !excludedFolders.contains(url.standardizedFileURL.path)
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for folder in candidates {
+            switch cacheState(of: folder) {
+            case .valid:
+                return folder
+            case .manifestCorrupt, .damaged:
+                LinkLog.write("手机：WhisperKit 缓存 \(folder.lastPathComponent) 已损坏，隔离并重新下载")
+                if quarantineInvalid { quarantine(folder) }
+            case .incompleteDownload, .missing:
+                LinkLog.write("手机：WhisperKit 缓存 \(folder.lastPathComponent) 不完整（下载未完成或文件缺失），忽略")
+            }
+        }
+        return nil
+    }
+
+    /// 缓存完整性（供测试/外部检查）：只读校验，不写清单、不把损坏清单当旧缓存。
+    static func isCompleteCache(_ folder: URL) -> Bool {
+        let manifestURL = folder.appendingPathComponent(manifestName)
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else { return false }
+        return cacheState(of: folder) == .valid
+    }
+
+    /// 枚举模型文件写入完成标记。写不进去时不影响本次加载，但下次会重新核对。
+    private static func writeManifest(for folder: URL) {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var files: [ManifestFile] = []
+        let prefix = folder.standardizedFileURL.path + "/"
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize else { continue }
+            let path = url.standardizedFileURL.path
+            guard path.hasPrefix(prefix) else { continue }
+            let relative = String(path.dropFirst(prefix.count))
+            if relative == manifestName { continue }
+            files.append(ManifestFile(path: relative, size: Int64(size)))
+        }
+        guard !files.isEmpty else { return }
+        let manifest = ModelManifest(
+            variant: modelVariant,
+            repo: modelRepo,
+            files: files.sorted { $0.path < $1.path },
+            createdAt: Date()
+        )
+        guard let data = try? JSONEncoder().encode(manifest) else { return }
+        try? data.write(to: folder.appendingPathComponent(manifestName), options: .atomic)
+    }
+
+    /// 隔离损坏缓存：优先移到 Quarantine；移不走时写入损坏标记**显式排除原缓存**
+    /// （只删清单会让它下次被当旧缓存重新认证，R10）。
+    private static func quarantine(_ folder: URL) {
+        let fm = FileManager.default
+        let quarantineDir = modelBase.appendingPathComponent("Quarantine", isDirectory: true)
+        try? fm.createDirectory(at: quarantineDir, withIntermediateDirectories: true)
+        let stamp = Int(Date().timeIntervalSince1970)
+        let destination = quarantineDir.appendingPathComponent("\(folder.lastPathComponent)-\(stamp)")
+        do {
+            try fm.moveItem(at: folder, to: destination)
+            LinkLog.write("手机：WhisperKit 已隔离损坏模型缓存到 \(destination.lastPathComponent)")
+            return
+        } catch {
+            LinkLog.write("手机：WhisperKit 隔离缓存失败（\(error.localizedDescription)），写损坏标记排除原缓存")
+        }
+        let marker = folder.appendingPathComponent(damagedMarkerName)
+        do {
+            try Data("damaged at \(stamp)".utf8).write(to: marker, options: .atomic)
+        } catch {
+            // 隔离与 marker 都失败：至少在本进程内排除该目录，避免反复选中坏缓存（X09）
+            excludedFolders.insert(folder.standardizedFileURL.path)
+            LinkLog.write("手机：WhisperKit 损坏标记写入失败（\(error.localizedDescription)），已临时排除该目录并改用独立目录加载新模型")
+        }
+    }
+
+    /// 下载到独立暂存目录 → 校验必需文件非空完整 → 写清单并再次校验 → 再切换为生效目录；
+    /// 规范目录被损坏缓存占用且隔离失败时，直接使用独立目录并在下次启动继续使用（R10）。
+    private static func downloadModel() async throws -> URL {
+        LinkLog.write("手机：WhisperKit 首次使用，开始下载模型 \(modelVariant)（约 620MB，来自 \(modelRepo)）")
+        let logger = DownloadProgressLogger()
+        let stagingBase = modelBase.appendingPathComponent("Staging-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: stagingBase, withIntermediateDirectories: true)
+        let downloaded = try await WhisperKit.download(
+            variant: modelVariant,
+            downloadBase: stagingBase,
+            from: modelRepo
+        ) { progress in
+            logger.update(progress)
+        }
+        LinkLog.write("手机：WhisperKit 模型下载完成 \(downloaded.lastPathComponent)，校验完整性")
+        guard cacheState(of: downloaded) == .valid else {
+            throw NSError(domain: "Athos.WhisperKit", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "WhisperKit 模型下载后完整性校验失败"])
+        }
+        let fm = FileManager.default
+        let canonicalParent = repoDirectory()
+        try? fm.createDirectory(at: canonicalParent, withIntermediateDirectories: true)
+        // 规范目录里同名目标已存在（损坏且隔离失败）：不覆盖，改用独立目录加载
+        let canonical = canonicalParent.appendingPathComponent(downloaded.lastPathComponent, isDirectory: true)
+        let destination: URL
+        if fm.fileExists(atPath: canonical.path) {
+            let altName = "recovered-\(Int(Date().timeIntervalSince1970))-\(modelVariant)"
+            let alt = canonicalParent.appendingPathComponent(altName, isDirectory: true)
+            do {
+                try fm.moveItem(at: downloaded, to: alt)
+                destination = alt
+            } catch {
+                destination = downloaded
+            }
+        } else {
+            do {
+                try fm.moveItem(at: downloaded, to: canonical)
+                destination = canonical
+            } catch {
+                destination = downloaded
+            }
+        }
+        // 若无法放入规范仓库目录（保留在 Staging），记录覆盖路径供下次启动直接使用
+        if !destination.path.hasPrefix(canonicalParent.standardizedFileURL.path) {
+            UserDefaults.standard.set(destination.path, forKey: stagingOverrideKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: stagingOverrideKey)
+        }
+        guard cacheState(of: destination) == .valid else {
+            throw NSError(domain: "Athos.WhisperKit", code: 3,
+                          userInfo: [NSLocalizedDescriptionKey: "WhisperKit 模型切换后校验失败"])
+        }
+        return destination
+    }
+}
+
+/// 下载进度只按 10% 记日志，避免刷爆 link.log。
+private final class DownloadProgressLogger: @unchecked Sendable {
+    private var lastStep = -1
+    private let lock = NSLock()
+
+    func update(_ progress: Progress) {
+        let step = Int((progress.fractionCompleted * 10).rounded(.down))
+        lock.lock()
+        defer { lock.unlock() }
+        guard step > lastStep else { return }
+        lastStep = step
+        LinkLog.write("手机：WhisperKit 模型下载 \(min(step * 10, 100))%")
+    }
+}

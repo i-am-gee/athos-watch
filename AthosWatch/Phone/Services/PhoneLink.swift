@@ -1,4 +1,5 @@
 import AVFoundation
+import Darwin
 import Foundation
 import WatchConnectivity
 
@@ -19,6 +20,24 @@ final class PhoneLink: NSObject, ObservableObject {
     @Published private(set) var receivedCount = 0
     @Published private(set) var lastNote: String?
     @Published private(set) var log: [String] = []
+    /// 最近一次 sidecar 元数据保存失败原因（R01-C：写盘失败要可见，不能静默继续回执）
+    @Published private(set) var lastSidecarError: String?
+
+    /// 合并并保存 sidecar；返回是否成功。失败时记录原因，调用方不应发送落地回执（手表保留原文件）。 
+    private func persistSidecar(_ descriptor: SegmentDescriptor, at url: URL) -> Bool {
+        let merged = AudioLibrary.mergeSidecar(
+            existing: AudioLibrary.readSidecar(for: url),
+            incoming: descriptor
+        )
+        if let error = AudioLibrary.writeSidecar(merged, for: url) {
+            lastSidecarError = error
+            LinkLog.write("手机：\(descriptor.id) 元数据保存失败：\(error)，暂不发落地回执")
+            appendLog("元数据保存失败：\(error)")
+            return false
+        }
+        lastSidecarError = nil
+        return true
+    }
 
     // MARK: 链路状态
     //
@@ -98,11 +117,22 @@ final class PhoneLink: NSObject, ObservableObject {
     var onSnapshot: ((LedgerSnapshot) -> Void)?
 
     private var pipeline: Task<Void, Never> = Task {}
-    /// 已经转写过的段。重复收到同一段（重连时很常见）不必再识别一遍——
-    /// 一次识别要几秒 CPU，而且结果和上次一模一样。
-    private var transcribed: Set<String> = []
+    /// 每段当前「有效的排队/转写任务」：令牌 + 收下时的文件身份。
+    /// 删除或同 ID 新文件重投会作废旧任务：旧任务醒来后令牌对不上，不会写回；
+    /// 新文件有自己的令牌与身份，不会被旧任务或旧状态挡住（R04）。
+    private struct ActiveTask {
+        let token: UUID
+        let identity: AudioIdentity?
+    }
+    private var activeTasks: [String: ActiveTask] = [:]
     /// 注入模式是否已触发过，防止每收到一段就重放一遍
     private var injected = false
+
+    /// 音频被删除时调用：作废该段正在排队/转写的任务，清掉在途状态。
+    /// 之后同 ID 重投会当作全新的段接收、刷新列表并重新转写（R04）。
+    func didDeleteAudio(_ identifier: String) {
+        activeTasks.removeValue(forKey: identifier)
+    }
 
     /// 是否用已知台词代替识别。
     ///
@@ -177,29 +207,11 @@ final class PhoneLink: NSObject, ObservableObject {
         #endif
     }
 
+    /// 同目录原子换名用的互斥锁：字典通道（MainActor）与文件通道（nonisolated 回调）
+    /// 可能同时装同一个目标文件，校验 + 替换必须串行。
+    private static let installLock = NSLock()
+
     // MARK: 收文件 → 转写 → 回传
-
-    private func handle(file: WCSessionFile) {
-        touch()
-        let metadata = file.metadata ?? [:]
-        guard let raw = metadata[LinkKey.payload] as? Data,
-              let descriptor = LinkPayload.unpack(raw, as: SegmentDescriptor.self) else {
-            LinkLog.write("手机：收到文件但解不出段信息 \(file.fileURL.lastPathComponent)")
-            return
-        }
-
-        // WCSession 传过来的文件放在临时目录，系统随时会清。
-        // 先原样搬进自己的 Inbox，再在 Inbox 上转写——转写失败也能重来。
-        let destination = inbox.appendingPathComponent(descriptor.id)
-        try? FileManager.default.removeItem(at: destination)
-        do {
-            try FileManager.default.copyItem(at: file.fileURL, to: destination)
-        } catch {
-            diagnose("拷贝失败", descriptor.id, error, source: file.fileURL, destination: destination)
-            return
-        }
-        accept(descriptor: descriptor, at: destination)
-    }
 
     /// 小段走的是字典通道，音频是 Data 而不是文件 URL。
     /// 落盘之后再走同一条处理路径——两条通道不应该有第二套逻辑。
@@ -213,16 +225,86 @@ final class PhoneLink: NSObject, ObservableObject {
             return false
         }
         let destination = inbox.appendingPathComponent(descriptor.id)
-        try? FileManager.default.removeItem(at: destination)
+        // 重复投递：本地已有完整可读原文件就原样保留，绝不先删旧文件再覆盖——
+        // 覆盖失败时旧录音会一起没掉。只有本地缺失/损坏时才装新文件。
+        let localDigest = TranscriptFingerprint.file(at: destination)
+        let sameContent = descriptor.digest == nil ? true : (localDigest != nil && localDigest == descriptor.digest)
+        if Self.isUsableAudio(destination, expectedBytes: descriptor.bytes, expectedDuration: descriptor.duration), sameContent {
+            LinkLog.write("手机：字典通道收到 \(descriptor.id)（本地已有同一份音频，保留原件）")
+            return accept(descriptor: descriptor, at: destination)
+        }
+        let temp = inbox.appendingPathComponent(descriptor.id + ".part-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
         do {
-            try audio.write(to: destination, options: .atomic)
+            try audio.write(to: temp, options: .atomic)
         } catch {
             diagnose("写入失败", descriptor.id, error, source: nil, destination: destination)
             return false
         }
-        LinkLog.write("手机：字典通道收到 \(descriptor.id)  \(audio.count / 1024)KB")
-        accept(descriptor: descriptor, at: destination)
+        guard Self.isUsableAudio(temp, expectedBytes: descriptor.bytes, expectedDuration: descriptor.duration) else {
+            LinkLog.write("手机：字典通道收到 \(descriptor.id) 但写入后无法解码或长度不符，拒收回执")
+            return false
+        }
+        guard let failure = Self.installAtomically(temp: temp, to: destination) else {
+            LinkLog.write("手机：字典通道收到 \(descriptor.id)  \(audio.count / 1024)KB")
+            // 即时通道的 ok 必须如实反映元数据是否保存成功（X03）
+            return accept(descriptor: descriptor, at: destination)
+        }
+        LinkLog.write("手机：字典通道安装 \(descriptor.id) 失败 → \(failure)")
+        return false
+    }
+
+    /// 文件存在、非空、可建立 `AVAudioFile` 且至少有一帧；给了期望值还要求
+    /// 字节数与时长对得上（防止「能打开但内容不全」的文件挡掉完整重发）。
+    nonisolated static func isUsableAudio(
+        _ url: URL,
+        expectedBytes: Int? = nil,
+        expectedDuration: Double? = nil
+    ) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize, size > 0 else { return false }
+        if let expectedBytes, expectedBytes > 0, size != expectedBytes { return false }
+        guard let file = try? AVAudioFile(forReading: url) else { return false }
+        let rate = file.processingFormat.sampleRate
+        guard file.length > 0, rate > 0 else { return false }
+        if let expectedDuration, expectedDuration > 0.5 {
+            let duration = Double(file.length) / rate
+            // 允许少量封装差异；差得太多说明文件不完整或不是同一段
+            let tolerance = max(1.5, expectedDuration * 0.1)
+            if abs(duration - expectedDuration) > tolerance { return false }
+        }
         return true
+    }
+
+    /// 把已经校验过的临时文件原子换到目标位置（同目录 `rename(2)`）：
+    /// 目标要么是旧的完整文件、要么是新的完整文件，不存在「已删除还没移入」的窗口。
+    /// 返回 nil 表示成功，否则是失败原因。
+    nonisolated static func installAtomically(temp: URL, to target: URL) -> String? {
+        installLock.lock()
+        defer { installLock.unlock() }
+        if rename(temp.path, target.path) == 0 { return nil }
+        return String(cString: strerror(errno))
+    }
+
+    /// 文件通道：先把系统临时文件复制到同目录 `.part-*`、校验通过再原子换名。
+    /// 返回 nil 表示成功。
+    nonisolated static func installCopy(
+        from source: URL,
+        to target: URL,
+        descriptor: SegmentDescriptor
+    ) -> String? {
+        let temp = target.deletingLastPathComponent()
+            .appendingPathComponent(target.lastPathComponent + ".part-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        do {
+            try FileManager.default.copyItem(at: source, to: temp)
+        } catch {
+            return error.localizedDescription
+        }
+        guard isUsableAudio(temp, expectedBytes: descriptor.bytes, expectedDuration: descriptor.duration) else {
+            return "音频文件无法解码或长度不符"
+        }
+        return installAtomically(temp: temp, to: target)
     }
 
     /// 落盘失败的现场取证。
@@ -245,14 +327,71 @@ final class PhoneLink: NSObject, ObservableObject {
         """)
     }
 
-    /// 文件已经在 Inbox 里了，接下来是排进转写队列
-    private func accept(descriptor: SegmentDescriptor, at destination: URL, force: Bool = false) {
-        guard force || !transcribed.contains(descriptor.id) else {
-            // 这段早转写过了，说明它又被重发了一次——多半是上次的落地回执
-            // 没到手表，那边就一直不敢删。补发一次回执，别再转一遍。
+    /// 文件已经在 Inbox 里了，接下来是排进转写队列。
+    /// - `force`: 用户手动重转，允许越过「已转写过」。
+    /// - `sendReceipt`: 是否告诉手表「可以删原件」。手动重转/调试重放传 false——
+    ///   不要因为重转一段手机上的旧文件又给手表发一次删除授权。
+    /// 目标音频文件此刻是否仍是可用的那一个。accept 的每个分支与发删除授权之前
+    /// 都必须重新确认，避免「确认完、等 MainActor 调度期间用户把录音删了」仍给手表发删除授权（N07）。
+    private func targetStillUsable(_ descriptor: SegmentDescriptor, at destination: URL) -> Bool {
+        Self.isUsableAudio(destination, expectedBytes: descriptor.bytes, expectedDuration: descriptor.duration)
+    }
+
+    @discardableResult
+    private func accept(
+        descriptor: SegmentDescriptor,
+        at destination: URL,
+        force: Bool = false,
+        sendReceipt: Bool = true
+    ) -> Bool {
+        // 文件回调在非隔离上下文装好文件后，要等 MainActor 调度才进到这里；
+        // 这期间用户可能已删除该录音。进任何分支（包括提前返回）前先重新校验目标。
+        guard targetStillUsable(descriptor, at: destination) else {
+            LinkLog.write("手机：\(descriptor.id) 要收下时音频已不可用，不收下也不发删除回执")
+            return false
+        }
+        // 同 ID 的文件还在排队/转写：先按「文件身份」判断来的到底是不是同一份。
+        //   - 同一个文件：重复投递 → 补发回执，不排第二遍；
+        //   - 不同文件（删除后同 ID 重投 / 被替换）：旧任务立即作废，新文件照常接收转写（R04）。
+        let incomingIdentity = AudioIdentity(url: destination)
+        var supersedesOldTask = false
+        if let active = activeTasks[descriptor.id] {
+            if let incomingIdentity, active.identity == incomingIdentity {
+                LinkLog.write("手机：\(descriptor.id) 同一文件仍在转写队列中，跳过重复排队")
+                // R01-A：重复投递可能补齐 V2 元数据；确认同一音频内容身份后仍先更新 sidecar 再返回
+                if !persistSidecar(descriptor, at: destination) { return false }
+                AudioLibrary.shared.reload()
+                if sendReceipt { sendLanded(descriptor) }
+                return true
+            }
+            supersedesOldTask = true
+            // 立即作废旧令牌，不等它自己结束：哪怕本次因为自动转写关闭直接返回，
+            // 旧任务也不会再写回或占着在途状态（R04）。
+            activeTasks.removeValue(forKey: descriptor.id)
+            LinkLog.write("手机：\(descriptor.id) 同 ID 新文件到达，作废旧任务并重新排队")
+        }
+        // 已转写只看「落盘记录是否还在」且记录的源文件摘要与这次收到的一致：
+        // 删除录音会删记录；同 ID 但内容不同的新文件不能被旧记录跳过（R04/F03）。
+        let existingRecord = AudioLibrary.shared.record(for: descriptor.id)
+        let already: Bool
+        if let existingRecord, !supersedesOldTask {
+            if let storedDigest = existingRecord.sourceDigest, let incomingIdentity {
+                already = storedDigest == incomingIdentity.digest
+            } else {
+                // 旧记录没有源文件摘要：不能一律当作已处理，交给本次重转核验（G03）。
+                already = false
+            }
+        } else {
+            already = false
+        }
+        if !force, already {
             LinkLog.write("手机：\(descriptor.id) 已转写过，补发落地回执")
-            sendLanded(descriptor)
-            return
+            // R01-A/X03：重复投递补齐元数据在提前返回之前处理；保存后必须刷新录音库，
+            // 否则磁盘 sidecar 已变而内存条目/话题摘要仍是旧值；失败不发回执并返回未接受。
+            if !persistSidecar(descriptor, at: destination) { return false }
+            AudioLibrary.shared.reload()
+            if sendReceipt { sendLanded(descriptor) }
+            return true
         }
         receivedCount += 1
         LinkLog.write(String(
@@ -263,16 +402,24 @@ final class PhoneLink: NSObject, ObservableObject {
 
         // 元数据落到 sidecar。不写的话，下次冷启动只能靠文件名猜时间与时长，
         // 而「按日期看录音」这个功能完全依赖 startedAt 准确。
-        AudioLibrary.writeSidecar(descriptor, for: destination)
+        // 合并已有 sidecar：同 ID 重复投递/重转时新消息可能缺少 V2 字段，不能抹掉旧映射（R01）。
+        let sidecarSaved = persistSidecar(descriptor, at: destination)
         AudioLibrary.shared.reload()
+        guard sidecarSaved else {
+            // 音频已保留；元数据未保存成功时先用当前消息内字段继续（若开启自动转写），
+            // 但不回执、也不在即时通道报告已接受，让手表保留原件，之后重投可补齐元数据。
+            appendLog("收到 \(descriptor.id)（元数据保存失败）")
+            return false
+        }
 
         // 立刻回执。此刻音频已经完整躺在 Inbox 里，手表那份可以删了——
         // 不等转写，是因为转写失败率比传输失败率高得多，等它会把
         // 识别不出的段永久卡在手表上。
-        sendLanded(descriptor)
+        if sendReceipt { sendLanded(descriptor) }
 
         // 注入模式：等整批音频到齐再一次放出去，而不是启动后定时器空转等。
         // 触发点放在「段落地之后」，就不会出现「定时器跑完了文件还没来」。
+        #if DEBUG
         if wantsInjection, !injected {
             let ready = ((try? FileManager.default.contentsOfDirectory(
                 at: inbox, includingPropertiesForKeys: nil
@@ -285,60 +432,167 @@ final class PhoneLink: NSObject, ObservableObject {
                 }
             }
         }
+        #endif
 
         // 设置里关掉「自动转写新录音」后，新到的段只落盘、不留进转写队列；
         // 手动「重新转写」（force = true）与之后重新打开开关时的补转都不受这条限制。
         guard AppSettings.shared.autoTranscribe || force else {
             LinkLog.write("手机：自动转写已关闭，\(descriptor.id) 留作待转写")
             appendLog("收到 \(descriptor.id)（待转写）")
-            return
+            return true
         }
 
         // 串行排队：SFSpeechRecognizer 并发跑多段会互相抢资源，
         // 而且顺序错了还会让「先答应后改期」的判断颠倒。
+        // 令牌绑定这一次接收；文件身份在收下时定好，排队期间发生替换也能识别（R04）。
+        let token = UUID()
+        let identity = incomingIdentity
+        activeTasks[descriptor.id] = ActiveTask(token: token, identity: identity)
         let previous = pipeline
         pipeline = Task { [weak self] in
             await previous.value
             guard let self else { return }
-            await self.transcribeAndReply(descriptor: descriptor, at: destination)
+            guard self.activeTasks[descriptor.id]?.token == token else { return }
+            await self.transcribeAndReply(
+                descriptor: descriptor,
+                at: destination,
+                identity: identity,
+                token: token
+            )
+        }
+        return true
+    }
+
+    /// 文件身份（大小 + 修改时间 + 内容摘要）。删除后又同 ID 重投的新文件身份不同，
+    /// 旧任务醒来时不能把结果写到新文件对应的条目上（R11：同大小同修改时间也能区分）。
+    private struct AudioIdentity: Equatable {
+        let size: Int
+        let modified: Date?
+        let digest: String
+
+        init?(url: URL) {
+            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = values.fileSize,
+                  let digest = TranscriptFingerprint.file(at: url) else { return nil }
+            self.size = size
+            self.modified = values.contentModificationDate
+            self.digest = digest
         }
     }
 
-    private func transcribeAndReply(descriptor: SegmentDescriptor, at url: URL) async {
+    /// 这次任务是否仍然有效：令牌未被替换、文件身份未变（删除/替换都会让它失效）。
+    private func taskIsCurrent(
+        descriptor: SegmentDescriptor,
+        at url: URL,
+        identity: AudioIdentity?,
+        token: UUID
+    ) -> Bool {
+        guard activeTasks[descriptor.id]?.token == token, let identity else { return false }
+        return AudioIdentity(url: url) == identity
+    }
+
+    private func transcribeAndReply(
+        descriptor: SegmentDescriptor,
+        at url: URL,
+        identity: AudioIdentity?,
+        token: UUID
+    ) async {
+        defer {
+            // 只清理属于自己的令牌：已被新任务替换时不能把新任务的登记删掉。
+            if activeTasks[descriptor.id]?.token == token {
+                activeTasks.removeValue(forKey: descriptor.id)
+            }
+        }
         do {
             let outcome = try await LocalTranscriber.transcribe(url: url)
+            // 转写跨多个 await（归一化、长音频分析）。期间用户可能已经在列表里删除了这段
+            // 录音（甚至又收到同 ID 的新文件）：令牌、文件身份或条目对不上就丢弃结果。
+            guard taskIsCurrent(descriptor: descriptor, at: url, identity: identity, token: token),
+                  AudioLibrary.shared.items.contains(where: { $0.id == descriptor.id }) else {
+                LinkLog.write("手机：\(descriptor.id) 转写完成前已被删除/替换，丢弃本次结果")
+                appendLog("转写完成前录音已删除，结果已丢弃")
+                return
+            }
             let chunks = outcome.sentences.map {
                 TranscriptChunk(start: $0.start, duration: $0.duration, text: $0.text)
             }
+            let audit = outcome.audit
+            LinkLog.write(String(
+                format: "手机：转写完成 %@ → %d 段 [%@] 片长 %.1fs 完整度=%@ 覆盖 %.1f%% 缺口 %d 处",
+                descriptor.id, chunks.count, outcome.engine, descriptor.duration,
+                audit.completeness.rawValue, audit.speechCoverage * 100, audit.gaps.count
+            ))
+            // 完整度三态：true 完整 / false 有缺口 / nil 无法核对（活动检测与识别结果矛盾）。
+            // R09：低置信度/无效词时间/乱序词导致「需二次补核」但补核不可用时，不宣称完整（记 nil）。
+            let complete: Bool?
+            if outcome.requiresSecondaryRecognition {
+                complete = nil
+                LinkLog.write("手机：\(descriptor.id) 结果仍需二次补核（Apple 端侧不可用），不标记为完整")
+            } else {
+                switch audit.completeness {
+                case .complete, .silent: complete = true
+                case .partial: complete = false
+                case .unverified: complete = nil
+                }
+            }
+
+            // 先落盘，再回传手表：写盘失败时不能告诉手表「这版可以用了」。
+            let saved = AudioLibrary.shared.markTranscribed(
+                descriptor.id,
+                chunks: chunks,
+                engine: outcome.engine,
+                gaps: audit.gaps,
+                complete: complete,
+                sourceDigest: identity?.digest
+            )
+            let record: AudioLibrary.TranscriptRecord
+            switch saved {
+            case .saved(let value):
+                record = value
+                // 转写有更新：刷新话题页句子；模型可用时自动重新整理这一天的话题。
+                TopicStore.shared.transcriptionDidChange(for: descriptor.startedAt)
+            case .kept(let old):
+                LinkLog.write("手机：\(descriptor.id) 保留旧稿 rev\(old.revision ?? 0)，不回传本次较差结果")
+                appendLog("保留旧稿（新转写更差）")
+                return
+            case .failed(let reason):
+                LinkLog.write("手机：\(descriptor.id) 转写保存失败 → \(reason)，不向手表回传")
+                appendLog("转写保存失败：\(reason)")
+                return
+            }
+
             let envelope = TranscriptEnvelope(
                 segmentID: descriptor.id,
                 startedAt: descriptor.startedAt,
-                chunks: chunks,
-                engine: outcome.engine,
-                finishedAt: Date()
+                chunks: record.chunks,
+                engine: record.engine,
+                finishedAt: Date(),
+                revision: record.revision ?? 1,
+                complete: record.complete,
+                gaps: record.gaps ?? audit.gaps
             )
-            guard let payload = LinkPayload.envelope(envelope) else {
+            if let payload = LinkPayload.envelope(envelope) {
+                send(payload, for: descriptor.id)
+            } else {
                 LinkLog.write("手机：转写结果编码失败")
+            }
+
+            // 落盘/回传/日志共用同一个最终完整度（R09：需二次补核但不可用时不宣称完整）
+            switch complete {
+            case .some(true):
+                appendLog("转写完整 \(chunks.count) 段 · \(outcome.engine)")
+            case .some(false):
+                appendLog("部分转写 \(chunks.count) 段 · 缺口 \(audit.gaps.count) 处")
+            case .none:
+                appendLog("已转写 \(chunks.count) 段（完整度未核对）· \(outcome.engine)")
+            }
+        } catch {
+            // 删除/替换后迟到的异常同样不能写成失败记录（否则会留下幽灵失败条目）
+            guard taskIsCurrent(descriptor: descriptor, at: url, identity: identity, token: token),
+                  AudioLibrary.shared.items.contains(where: { $0.id == descriptor.id }) else {
+                LinkLog.write("手机：\(descriptor.id) 转写异常前录音已被删除/替换，忽略本次失败")
                 return
             }
-            send(payload, for: descriptor.id)
-
-            transcribed.insert(descriptor.id)
-            AudioLibrary.shared.markTranscribed(descriptor.id, chunks: chunks, engine: outcome.engine)
-            LinkLog.write("手机：转写完成 \(descriptor.id) → \(chunks.count) 段 [\(outcome.engine)]  片长 \(String(format: "%.1f", descriptor.duration))s")
-            // 长音频识别有被系统截断的风险：只识别了开头就返回「完成」。
-            // 用「最后一句的结束时间 / 片长」当覆盖率，低于 0.8 就记一条，
-            // 否则用户只会看到「前两分钟有任务、后面全没有」，查不出原因。
-            if let lastEnd = chunks.map({ $0.start + $0.duration }).max(),
-               descriptor.duration > 60,
-               lastEnd < descriptor.duration * 0.8 {
-                LinkLog.write("手机：注意 转写覆盖只到 \(String(format: "%.1f", lastEnd))s / \(String(format: "%.1f", descriptor.duration))s，可能被截断")
-            }
-            for chunk in chunks {
-                LinkLog.write(String(format: "    %5.2fs  %@", chunk.start, chunk.text))
-            }
-            appendLog("转写 \(chunks.count) 段 · \(outcome.engine)")
-        } catch {
             LinkLog.write("手机：转写失败 \(descriptor.id) → \(error.localizedDescription)")
             appendLog("转写失败：\(error.localizedDescription)")
             AudioLibrary.shared.markFailed(descriptor.id, reason: error.localizedDescription)
@@ -349,20 +603,56 @@ final class PhoneLink: NSObject, ObservableObject {
     ///
     /// 必须真的送到：它触发的是一次不可逆的删除，所以宁可走排队通道多等一会儿，
     /// 也不能用一条可能立刻丢掉的即时消息打发过去。
+    /// 发删除授权前最后确认一次：目标文件此刻必须仍是可用的那一个。
     private func sendLanded(_ descriptor: SegmentDescriptor) {
-        let receipt = LandedReceipt(segmentID: descriptor.id, at: Date(), bytes: descriptor.bytes)
+        let target = inbox.appendingPathComponent(descriptor.id)
+        guard targetStillUsable(descriptor, at: target) else {
+            LinkLog.write("手机：\(descriptor.id) 发删除授权前发现音频已不可用，不发表地回执")
+            return
+        }
+        // 回执里的字节数必须是实际核验过的正数：0 字节的回执不能成为删除授权（R05）。
+        let verifiedBytes = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard verifiedBytes > 0, verifiedBytes == descriptor.bytes,
+              let verifiedIdentity = AudioIdentity(url: target) else {
+            LinkLog.write("手机：\(descriptor.id) 核验到的字节数/内容不对，不发表地回执")
+            return
+        }
+        // 回执带内容摘要：手表会拿它和本地原件比对，同 ID/同大小但内容不同时
+        // 绝不授权删除（F03）。
+        let receipt = LandedReceipt(
+            segmentID: descriptor.id,
+            at: Date(),
+            bytes: verifiedBytes,
+            digest: verifiedIdentity.digest
+        )
         guard let payload = LinkPayload.envelope(receipt) else { return }
 
-        if WCSession.default.isReachable {
-            WCSession.default.sendMessage(payload, replyHandler: { _ in
-                LinkLog.write("手机：落地回执已确认 \(descriptor.id)")
-            }, errorHandler: { error in
-                LinkLog.write("手机：落地回执未确认 → \(error.localizedDescription)，改排队")
-                WCSession.default.transferUserInfo(payload)
-            })
-        } else {
+        // 任何一条重新提交删除授权的路径（含即时失败后的排队兜底）都必须再确认一次
+        // 文件仍在且仍是那一份，不能把已经删除/替换的文件授权删掉（R05）。
+        let sendFallback: () -> Void = { [weak self] in
+            guard let self,
+                  self.targetStillUsable(descriptor, at: target),
+                  AudioIdentity(url: target)?.digest == verifiedIdentity.digest else {
+                LinkLog.write("手机：\(descriptor.id) 排队重发前音频已不可用或内容已变，不再发删除授权")
+                return
+            }
             WCSession.default.transferUserInfo(payload)
             LinkLog.write("手机：落地回执排队 \(descriptor.id)")
+        }
+
+        if WCSession.default.isReachable {
+            WCSession.default.sendMessage(payload, replyHandler: { reply in
+                if let ok = reply["ok"] as? Bool, ok == false {
+                    LinkLog.write("手机：落地回执被手表拒绝 \(descriptor.id)（回执与本地原件不符），保留原件")
+                } else {
+                    LinkLog.write("手机：落地回执已确认 \(descriptor.id)")
+                }
+            }, errorHandler: { error in
+                LinkLog.write("手机：落地回执未确认 → \(error.localizedDescription)，改排队")
+                Task { @MainActor in sendFallback() }
+            })
+        } else {
+            sendFallback()
         }
     }
 
@@ -373,8 +663,15 @@ final class PhoneLink: NSObject, ObservableObject {
     /// 那条通道保证送达，只是要等手表下次活跃。
     private func send(_ payload: [String: Any], for identifier: String) {
         if WCSession.default.isReachable {
-            WCSession.default.sendMessage(payload, replyHandler: { _ in
-                LinkLog.write("手机：回传已确认 \(identifier)")
+            WCSession.default.sendMessage(payload, replyHandler: { reply in
+                // 手表回 ok:false 表示这次修订没能可靠落盘（例如账本写入失败已回滚）：
+                // 不能当已确认，改走排队通道让它下次激活时重收（N08）。
+                if let ok = reply["ok"] as? Bool, ok == false {
+                    LinkLog.write("手机：回传未被手表保存 \(identifier)，改走排队通道")
+                    WCSession.default.transferUserInfo(payload)
+                } else {
+                    LinkLog.write("手机：回传已确认 \(identifier)")
+                }
             }, errorHandler: { error in
                 LinkLog.write("手机：回传未确认 → \(error.localizedDescription)，改排队")
                 WCSession.default.transferUserInfo(payload)
@@ -397,6 +694,10 @@ final class PhoneLink: NSObject, ObservableObject {
             LinkLog.write("手机：重转失败，Inbox 里没有 \(identifier)")
             return
         }
+        guard PhoneLink.isUsableAudio(url) else {
+            LinkLog.write("手机：重转失败，\(identifier) 不是可解码的音频（不收下也不发生删除授权）")
+            return
+        }
         guard let started = SegmentStamp.date(from: identifier) else {
             LinkLog.write("手机：重转失败，文件名解不出时间 \(identifier)")
             return
@@ -408,17 +709,24 @@ final class PhoneLink: NSObject, ObservableObject {
             duration = rate > 0 ? Double(file.length) / rate : 0
         }
         AudioLibrary.shared.clearFailure(identifier)
-        transcribed.remove(identifier)
         LinkLog.write("手机：重转 \(identifier)")
+        // 重转必须沿用 sidecar 里的会话归属与时间映射：本地重建的 descriptor 只有基础字段，
+        // 直接写回会把精确时间映射抹成 nil（R01）。
+        let incoming = SegmentDescriptor(
+            id: identifier,
+            startedAt: started,
+            duration: duration,
+            bytes: size
+        )
+        let preserved = AudioLibrary.mergeSidecar(
+            existing: AudioLibrary.readSidecar(for: url),
+            incoming: incoming
+        )
         accept(
-            descriptor: SegmentDescriptor(
-                id: identifier,
-                startedAt: started,
-                duration: duration,
-                bytes: size
-            ),
+            descriptor: preserved,
             at: url,
-            force: true
+            force: true,
+            sendReceipt: false
         )
     }
 
@@ -461,7 +769,8 @@ final class PhoneLink: NSObject, ObservableObject {
                     bytes: size
                 ),
                 at: url,
-                force: true
+                force: true,
+                sendReceipt: false
             )
         }
     }
@@ -591,12 +900,22 @@ extension PhoneLink: WCSessionDelegate {
 
         var copyError: NSError?
         let target = PhoneStorage.received.appendingPathComponent(identifier)
-        if descriptor != nil {
-            do {
-                try? FileManager.default.removeItem(at: target)
-                try FileManager.default.copyItem(at: source, to: target)
-            } catch {
-                copyError = error as NSError
+        var needInstall = true
+        if let descriptor {
+            let usable = PhoneLink.isUsableAudio(target, expectedBytes: descriptor.bytes, expectedDuration: descriptor.duration)
+            // 已有可用且「内容摘要一致」才跳过安装；同 ID/同大小但内容不同必须装入新文件（G02）。
+            if usable, descriptor.digest == nil {
+                needInstall = false
+            } else if usable, let expected = descriptor.digest,
+                      let actual = TranscriptFingerprint.file(at: target), actual == expected {
+                needInstall = false
+            }
+        }
+        if let descriptor, needInstall {
+            // 先复制到同目录临时文件、校验字节/时长/可解码，再原子换名——
+            // 不再「先删旧文件再复制」，也不在失败时丢掉已有可读文件。
+            if let failure = PhoneLink.installCopy(from: source, to: target, descriptor: descriptor) {
+                copyError = NSError(domain: "Athos.Audio", code: 1, userInfo: [NSLocalizedDescriptionKey: failure])
             }
         }
 

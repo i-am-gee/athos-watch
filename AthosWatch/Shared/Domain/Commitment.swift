@@ -49,9 +49,91 @@ enum ConfirmationSource: String, Codable {
 enum RevisionChange: Codable, Equatable {
     case created(due: Date?, strength: CommitmentStrength)
     case dueChanged(from: Date?, to: Date?)
+    /// 转写识别日期被完整稿纠正，不是用户/对话里的真实改期（不计改期次数与周复盘）
+    case dueCorrected(from: Date?, to: Date?)
     case strengthChanged(from: CommitmentStrength, to: CommitmentStrength)
     case confirmed(by: ConfirmationSource)
     case statusChanged(from: CommitmentStatus, to: CommitmentStatus)
+
+    private enum CodingKeys: String, CodingKey {
+        case created, dueChanged, strengthChanged, confirmed, statusChanged
+    }
+
+    private enum DueKeys: String, CodingKey {
+        case from, to, corrected
+    }
+
+    private struct DueKeyed: Codable {
+        let from: Date?
+        let to: Date?
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        if container.contains(.created) {
+            let payload = try container.decode(CreatedKeyed.self, forKey: .created)
+            self = .created(due: payload.due, strength: payload.strength)
+        } else if container.contains(.dueChanged) {
+            // 兼容旧端：旧模型只认识 dueChanged(from:to:)，会忽略额外的 corrected 字段。
+            let payload = try container.nestedContainer(keyedBy: DueKeys.self, forKey: .dueChanged)
+            let corrected = try payload.decodeIfPresent(Bool.self, forKey: .corrected) ?? false
+            let from = try payload.decodeIfPresent(Date.self, forKey: .from)
+            let to = try payload.decodeIfPresent(Date.self, forKey: .to)
+            self = corrected ? .dueCorrected(from: from, to: to) : .dueChanged(from: from, to: to)
+        } else if container.contains(.strengthChanged) {
+            let payload = try container.decode(StrengthKeyed.self, forKey: .strengthChanged)
+            self = .strengthChanged(from: payload.from, to: payload.to)
+        } else if container.contains(.confirmed) {
+            let payload = try container.decode(ConfirmedKeyed.self, forKey: .confirmed)
+            self = .confirmed(by: payload.by)
+        } else if container.contains(.statusChanged) {
+            let payload = try container.decode(StatusKeyed.self, forKey: .statusChanged)
+            self = .statusChanged(from: payload.from, to: payload.to)
+        } else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "未知修订类型"))
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .created(let due, let strength):
+            try container.encode(CreatedKeyed(due: due, strength: strength), forKey: .created)
+        case .dueChanged(let from, let to):
+            try container.encode(DueKeyed(from: from, to: to), forKey: .dueChanged)
+        case .dueCorrected(let from, let to):
+            // 线上编码成旧端已知的 dueChanged + 可选纠正标记，旧手机才可解码整份快照。
+            var payload = container.nestedContainer(keyedBy: DueKeys.self, forKey: .dueChanged)
+            try payload.encodeIfPresent(from, forKey: .from)
+            try payload.encodeIfPresent(to, forKey: .to)
+            try payload.encode(true, forKey: .corrected)
+        case .strengthChanged(let from, let to):
+            try container.encode(StrengthKeyed(from: from, to: to), forKey: .strengthChanged)
+        case .confirmed(let by):
+            try container.encode(ConfirmedKeyed(by: by), forKey: .confirmed)
+        case .statusChanged(let from, let to):
+            try container.encode(StatusKeyed(from: from, to: to), forKey: .statusChanged)
+        }
+    }
+
+    private struct CreatedKeyed: Codable {
+        let due: Date?
+        let strength: CommitmentStrength
+    }
+
+    private struct StrengthKeyed: Codable {
+        let from: CommitmentStrength
+        let to: CommitmentStrength
+    }
+
+    private struct ConfirmedKeyed: Codable {
+        let by: ConfirmationSource
+    }
+
+    private struct StatusKeyed: Codable {
+        let from: CommitmentStatus
+        let to: CommitmentStatus
+    }
 }
 
 /// 一次变更，永远挂着它的来源原句。首页点开一条承诺，看到的就是这些。
@@ -61,12 +143,15 @@ struct Revision: Identifiable, Codable, Equatable {
     /// 触发这次变更的原话。用户手点确认时为 nil（那一次没有说话）
     let utteranceID: UUID?
     let change: RevisionChange
+    /// 该次改期后来被完整修订推翻（仅内部统计用；旧端忽略，编码为 nil 时不出现在线上）。
+    var isReversed: Bool?
 
-    init(id: UUID = UUID(), at: Date, utteranceID: UUID?, change: RevisionChange) {
+    init(id: UUID = UUID(), at: Date, utteranceID: UUID?, change: RevisionChange, isReversed: Bool? = nil) {
         self.id = id
         self.at = at
         self.utteranceID = utteranceID
         self.change = change
+        self.isReversed = isReversed
     }
 
     /// 一句话说清这次改了什么，给时间线用
@@ -79,6 +164,10 @@ struct Revision: Identifiable, Codable, Equatable {
             let a = from.map(Self.day.string(from:)) ?? "未定"
             let b = to.map(Self.day.string(from:)) ?? "未定"
             return "改期：\(a) → \(b)"
+        case .dueCorrected(let from, let to):
+            let a = from.map(Self.day.string(from:)) ?? "未定"
+            let b = to.map(Self.day.string(from:)) ?? "未定"
+            return "日期更正：\(a) → \(b)"
         case .strengthChanged(let from, let to):
             return "语气变化：\(from.label) → \(to.label)"
         case .confirmed(let by):
@@ -111,6 +200,8 @@ struct Commitment: Identifiable, Codable, Equatable {
     var revisions: [Revision]
     var createdAt: Date
     var updatedAt: Date
+    /// 业务修改版本：每次状态/日期/语气变更递增，即使两次变更落在同一录音时间也能被锚点识别。
+    var businessVersion: Int?
 
     init(
         id: UUID = UUID(),
@@ -122,7 +213,8 @@ struct Commitment: Identifiable, Codable, Equatable {
         status: CommitmentStatus,
         revisions: [Revision],
         createdAt: Date,
-        updatedAt: Date
+        updatedAt: Date,
+        businessVersion: Int? = nil
     ) {
         self.id = id
         self.action = action
@@ -134,7 +226,11 @@ struct Commitment: Identifiable, Codable, Equatable {
         self.revisions = revisions
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.businessVersion = businessVersion
     }
+
+    /// 当前业务版本（旧数据视为 0）。
+    var mutationVersion: Int { businessVersion ?? 0 }
 
     /// 答复时说的截止时间。复盘里「答应时没确认交付时间」的判定口径，
     /// 看的是这个而不是当前 due——当前 due 可能已经被改过三次了。
@@ -149,8 +245,9 @@ struct Commitment: Identifiable, Codable, Equatable {
 
     var rescheduleCount: Int {
         revisions.reduce(0) { count, revision in
-            if case .dueChanged = revision.change { return count + 1 }
-            return count
+            guard case .dueChanged = revision.change else { return count }
+            if revision.isReversed == true { return count }
+            return count + 1
         }
     }
 
@@ -175,12 +272,20 @@ struct Commitment: Identifiable, Codable, Equatable {
 
     mutating func apply(_ change: RevisionChange, at time: Date, utteranceID: UUID?) {
         revisions.append(Revision(at: time, utteranceID: utteranceID, change: change))
-        updatedAt = time
+        // 业务修改必须严格前进：历史补转/同录音修订可能带着相同或更早的 recordedAt，
+        // 若 `updatedAt` 不前进，旧详情锚点与过期指令会误判为仍然有效（P1-05/P1-07）。
+        if time > updatedAt {
+            updatedAt = time
+        } else if time == updatedAt {
+            // 同一录音时间的二次变更仍需让旧版时间锚点失效；更早的补转原话不回退也不提前。
+            updatedAt = updatedAt.addingTimeInterval(0.001)
+        }
+        businessVersion = mutationVersion + 1
         switch change {
         case .created(let due, let strength):
             self.due = due
             self.strength = strength
-        case .dueChanged(_, let to):
+        case .dueChanged(_, let to), .dueCorrected(_, let to):
             self.due = to
         case .strengthChanged(_, let to):
             self.strength = to

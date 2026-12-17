@@ -37,10 +37,24 @@ enum LinkKey {
 /// 手表沙盒路径重装就变，文件名（含毫秒时间戳）不会。
 struct SegmentDescriptor: Codable, Hashable, Identifiable {
     /// `seg-20261117-152430-318.m4a`
-    let id: String
-    let startedAt: Date
-    let duration: Double
-    let bytes: Int
+    var id: String
+    var startedAt: Date
+    var duration: Double
+    var bytes: Int
+    /// 发送端核验过的文件内容指纹（可选；旧版消息缺失时走旧逻辑）
+    var digest: String? = nil
+    /// 同一场连续录音的会话标识（新协议可选；旧手表不带时为 nil）
+    var sessionID: UUID? = nil
+    /// 会话内切片序号，从 0 开始（600 秒墙上时间切片后递增）
+    var sequence: Int? = nil
+    /// 该片实际结束写入的现实时间（可选）
+    var wallEndedAt: Date? = nil
+    /// 媒体时间→现实时间映射（静默暂停写盘时不会把静默算进时间线）
+    var timelineSpans: [MediaTimeSpan]? = nil
+    /// 录制设备时区，用于相对日期（「下周三」）的解释
+    var timeZoneID: String? = nil
+    /// 协议版本（新字段为 2；旧端省略）
+    var schemaVersion: Int? = nil
 }
 
 /// 转写出来的一句话，带它在音频里的真实位置。
@@ -57,13 +71,39 @@ struct TranscriptEnvelope: Codable {
     let segmentID: String
     let startedAt: Date
     let chunks: [TranscriptChunk]
-    /// 实际用了哪个引擎（"on-device" / "server"），排查识别质量时要用
+    /// 实际用了哪个引擎（"on-device" / "server" / "speech-analyzer"），排查识别质量时要用
     let engine: String
     let finishedAt: Date
+
+    // v2.3.0 新增（可选，旧版 JSON 缺失时解码为 nil，旧端也能忽略）：
+    /// 同一段录音的第几版转写，从 1 开始；补转/重转会递增。
+    /// 手表只接受比已应用版本更新的稿，并只补入新出现的句子。
+    var revision: Int? = nil
+    /// 是否未检出可疑缺口（`TranscriptAudit.isComplete`）。nil 视为旧稿、不宣称完整。
+    var complete: Bool? = nil
+    /// 疑似有人声但尚未转出文字的区间；补转后可能缩短。
+    var gaps: [TranscriptGap]? = nil
 
     var plainText: String {
         chunks.map(\.text).joined(separator: " ")
     }
+}
+
+/// 一条手机指令对手表的明确处理结果（P2-04）：区分成功、过期、已处理、只读、目标不存在与保存失败。
+struct CommandReceipt: Codable, Equatable {
+    enum Outcome: String, Codable {
+        case success
+        case expired
+        case alreadyHandled
+        case notFound
+        case readOnly
+        case saveFailed
+        case rejected
+    }
+
+    let commandID: UUID
+    let commitmentID: UUID
+    let outcome: Outcome
 }
 
 /// 手表端账本的完整快照。手机拿到它就能画出和手表一模一样的首页。
@@ -76,16 +116,221 @@ struct LedgerSnapshot: Codable {
     /// 手机端唯一看不到的就是这件事——它只能知道自己收到了什么，
     /// 不知道那边还压着多少。可选类型保证旧版本推送的快照仍能解码。
     var pendingSegments: Int?
+    /// 新提取策略版本（v2.5.0 起为 1：只记明确答应的事）。旧端快照没有该字段。
+    var extractionPolicyVersion: Int?
+    /// 手表账本提交序号：成功落盘一次 +1，用于手机忽略重复/乱序快照。
+    var ledgerSequence: Int?
+    /// 账本实例标识：重装/换表/恢复另一份历史账本后 UUID 空间不再相同。
+    var ledgerID: UUID?
+    /// 本次快照回执的手机指令标识（成功执行或明确拒绝都回执，手机据此结束「正在同步」）。
+    var acknowledgedCommandID: UUID?
+    /// 最近若干条已处理指令标识（兼容并发多指令，旧端只读 acknowledgedCommandID）。
+    var acknowledgedCommandIDs: [UUID]?
+    /// 每条已处理指令的明确结果（手机据此给出准确反馈）。
+    var commandReceipts: [CommandReceipt]?
+
+    init(
+        commitments: [Commitment],
+        utterances: [Utterance],
+        generatedAt: Date,
+        pendingSegments: Int? = nil,
+        extractionPolicyVersion: Int? = nil,
+        ledgerSequence: Int? = nil,
+        ledgerID: UUID? = nil,
+        acknowledgedCommandID: UUID? = nil,
+        acknowledgedCommandIDs: [UUID]? = nil,
+        commandReceipts: [CommandReceipt]? = nil
+    ) {
+        self.commitments = commitments
+        self.utterances = utterances
+        self.generatedAt = generatedAt
+        self.pendingSegments = pendingSegments
+        self.extractionPolicyVersion = extractionPolicyVersion
+        self.ledgerSequence = ledgerSequence
+        self.ledgerID = ledgerID
+        self.acknowledgedCommandID = acknowledgedCommandID
+        self.acknowledgedCommandIDs = acknowledgedCommandIDs
+        self.commandReceipts = commandReceipts
+    }
+}
+
+/// 手机端快照顺序判断（C12）：重复/乱序快照不得让手机状态倒退。
+enum SnapshotSequencePolicy {
+    static func shouldApply(
+        incomingSequence: Int?,
+        incomingGeneratedAt: Date,
+        lastSequence: Int?,
+        lastGeneratedAt: Date?
+    ) -> Bool {
+        if let incomingSequence {
+            guard let lastSequence else { return true }
+            return incomingSequence > lastSequence
+        }
+        // 旧端没有提交序号：退回生成时间单调性判断。
+        guard let lastGeneratedAt else { return true }
+        return incomingGeneratedAt > lastGeneratedAt
+    }
+}
+
+/// 手机端已应用快照游标（持久化到 UserDefaults，重启后仍拒绝回退）。
+struct SnapshotCursor: Equatable {
+    var lastSequence: Int?
+    var lastGeneratedAt: Date?
+    var lastLedgerID: UUID?
+    /// 已退役的旧账本实例：延迟到达的旧实例快照不得重新覆盖当前账本（P0-R06）。
+    var retiredLedgerIDs: [UUID]
+    /// 旧协议（无 ledgerID）快照独立游标，不与新协议混用。
+    var legacyLastSequence: Int?
+    var legacyLastGeneratedAt: Date?
+
+    init(
+        lastSequence: Int? = nil,
+        lastGeneratedAt: Date? = nil,
+        lastLedgerID: UUID? = nil,
+        retiredLedgerIDs: [UUID] = [],
+        legacyLastSequence: Int? = nil,
+        legacyLastGeneratedAt: Date? = nil
+    ) {
+        self.lastSequence = lastSequence
+        self.lastGeneratedAt = lastGeneratedAt
+        self.lastLedgerID = lastLedgerID
+        self.retiredLedgerIDs = retiredLedgerIDs
+        self.legacyLastSequence = legacyLastSequence
+        self.legacyLastGeneratedAt = legacyLastGeneratedAt
+    }
+}
+
+enum SnapshotApplyDecision: Equatable {
+    /// 应用业务账本；`ledgerChanged` 表示首次接入未知的新账本实例。
+    case applyBusiness(ledgerChanged: Bool)
+    /// 只消费指令回执：不替换业务账本、不推进/回退序号（低序号/同序号回执，P0-R06）。
+    case applyReceiptOnly
+    /// 手机内存账本为空（重启未恢复）时，允许用同实例同序号快照恢复初始账本。
+    case restoreInitial
+    case ignore
+}
+
+/// 手机快照入口的纯决策（P1-07 / P0-R05 / P0-R06）：序列、账本实例、旧协议与指令回执。
+enum SnapshotApplyGate {
+
+    struct PendingCommand: Equatable {
+        let commandID: UUID
+        let commitmentID: UUID
+        let expectedUpdatedAt: Date
+        let sentAt: Date
+    }
+
+    static func acknowledgedPendingIDs(
+        snapshot: LedgerSnapshot,
+        pending: [PendingCommand]
+    ) -> Set<UUID> {
+        var acknowledged = Set<UUID>()
+        if let single = snapshot.acknowledgedCommandID { acknowledged.insert(single) }
+        if let list = snapshot.acknowledgedCommandIDs { acknowledged.formUnion(list) }
+        if let receipts = snapshot.commandReceipts { acknowledged.formUnion(receipts.map(\.commandID)) }
+        let pendingIDs = Set(pending.map(\.commandID))
+        return acknowledged.intersection(pendingIDs)
+    }
+
+    static func receipt(for commandID: UUID, in snapshot: LedgerSnapshot) -> CommandReceipt? {
+        snapshot.commandReceipts?.last { $0.commandID == commandID }
+    }
+
+    static func decide(
+        snapshot: LedgerSnapshot,
+        cursor: SnapshotCursor,
+        pending: [PendingCommand],
+        hasLedger: Bool = true
+    ) -> SnapshotApplyDecision {
+        let hasAck = !acknowledgedPendingIDs(snapshot: snapshot, pending: pending).isEmpty
+
+        guard let ledgerID = snapshot.ledgerID else {
+            // 旧协议快照：已有新账本游标时绝不覆盖现代账本，只允许处理回执（P0-R06 场景三）。
+            if cursor.lastLedgerID != nil {
+                return hasAck ? .applyReceiptOnly : .ignore
+            }
+            if let sequence = snapshot.ledgerSequence {
+                guard let last = cursor.legacyLastSequence else {
+                    return .applyBusiness(ledgerChanged: false)
+                }
+                if sequence > last { return .applyBusiness(ledgerChanged: false) }
+                if sequence == last, !hasLedger { return .restoreInitial }
+                return hasAck ? .applyReceiptOnly : .ignore
+            }
+            if let lastGenerated = cursor.legacyLastGeneratedAt {
+                if snapshot.generatedAt > lastGenerated { return .applyBusiness(ledgerChanged: false) }
+                return hasAck ? .applyReceiptOnly : .ignore
+            }
+            return .applyBusiness(ledgerChanged: false)
+        }
+
+        if let current = cursor.lastLedgerID {
+            if current == ledgerID {
+                if let sequence = snapshot.ledgerSequence {
+                    if let last = cursor.lastSequence {
+                        if sequence > last { return .applyBusiness(ledgerChanged: false) }
+                        if sequence == last {
+                            if !hasLedger { return .restoreInitial }
+                            return hasAck ? .applyReceiptOnly : .ignore
+                        }
+                        // 低序号永远不能替换业务账本，只能消费回执。
+                        return hasAck ? .applyReceiptOnly : .ignore
+                    }
+                    return .applyBusiness(ledgerChanged: false)
+                }
+                guard let lastGenerated = cursor.lastGeneratedAt else {
+                    return .applyBusiness(ledgerChanged: false)
+                }
+                if snapshot.generatedAt > lastGenerated { return .applyBusiness(ledgerChanged: false) }
+                if snapshot.generatedAt == lastGenerated, !hasLedger { return .restoreInitial }
+                return hasAck ? .applyReceiptOnly : .ignore
+            }
+            // 旧账本实例：已退役的一律拒绝，只能消费回执。
+            if cursor.retiredLedgerIDs.contains(ledgerID) {
+                return hasAck ? .applyReceiptOnly : .ignore
+            }
+            // 未知的新实例（换表/重装）：接受切换并退役旧实例。
+            return .applyBusiness(ledgerChanged: true)
+        }
+
+        // 尚未绑定任何账本实例：首份现代快照直接作为当前账本。
+        return .applyBusiness(ledgerChanged: false)
+    }
+
+    /// 应用后的新游标：换实例时先退役旧实例并清旧序号；旧协议只更新独立旧游标。
+    static func nextCursor(
+        after snapshot: LedgerSnapshot,
+        previous: SnapshotCursor,
+        ledgerChanged: Bool
+    ) -> SnapshotCursor {
+        var next = previous
+        guard let ledgerID = snapshot.ledgerID else {
+            if let sequence = snapshot.ledgerSequence { next.legacyLastSequence = sequence }
+            next.legacyLastGeneratedAt = snapshot.generatedAt
+            return next
+        }
+        if ledgerChanged {
+            if let old = previous.lastLedgerID, !next.retiredLedgerIDs.contains(old) {
+                next.retiredLedgerIDs.append(old)
+            }
+            next.lastSequence = nil
+        }
+        if let sequence = snapshot.ledgerSequence { next.lastSequence = sequence }
+        next.lastGeneratedAt = snapshot.generatedAt
+        next.lastLedgerID = ledgerID
+        return next
+    }
 }
 
 /// 手机 → 手表的动作指令。
 ///
 /// 为什么必须有这条反向通道：判断的真相在手表，手机只是镜像。
-/// 用户在手机首页点了「确认」，如果只改手机本地，手表下一次推快照就会
-/// 把它盖回「待确认」——同一个动作在两个地方都发生，就必须有一个地方说了算。
+/// 用户在手机首页点了「完成」或「不是我答应的」，如果只改手机本地，
+/// 手表下一次推快照就会把它盖回去——同一个动作在两个地方都发生，就必须有一个地方说了算。
 /// 这里让手表说了算，手机负责把动作送过去。
 struct LinkCommand: Codable {
     enum Action: String, Codable {
+        /// 旧版本审批流遗留：可解码但新手表拒绝执行，绝不激活历史待确认条目。
         case confirm
         case drop
         case complete
@@ -94,6 +339,28 @@ struct LinkCommand: Codable {
     let action: Action
     let commitmentID: UUID
     let at: Date
+    /// 发起操作时看到的承诺 updatedAt；手表端不一致时拒绝，避免过期操作覆盖新状态。
+    var expectedUpdatedAt: Date?
+    /// 发起操作时看到的业务修改版本：同一录音时间的日期纠正也能识别过期（P1-07）。
+    var expectedBusinessVersion: Int?
+    /// 操作幂等标识（客户端生成，用于回执精确对应）
+    var commandID: UUID?
+
+    init(
+        action: Action,
+        commitmentID: UUID,
+        at: Date,
+        expectedUpdatedAt: Date? = nil,
+        expectedBusinessVersion: Int? = nil,
+        commandID: UUID? = nil
+    ) {
+        self.action = action
+        self.commitmentID = commitmentID
+        self.at = at
+        self.expectedUpdatedAt = expectedUpdatedAt
+        self.expectedBusinessVersion = expectedBusinessVersion
+        self.commandID = commandID
+    }
 }
 
 /// 手机收下音频后的回执。手表凭它删除本地原件。
@@ -108,6 +375,8 @@ struct LandedReceipt: Codable {
     let at: Date
     /// 手机写下去的实际字节数，用来核对是否完整
     let bytes: Int
+    /// 手机核验过的文件内容摘要（可选；旧版消息没有时手表端不能仅凭 ID/字节数删原件）
+    var digest: String? = nil
 }
 
 /// 手表 → 手机：某一段音频此刻传到哪了。

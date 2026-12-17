@@ -2,7 +2,7 @@
 
 > 写给接手继续开发的 agent / 开发者。目标：读完这一份就能改代码，不重复踩已经踩过的坑。
 >
-> 当前基线：**v2.2.6**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.2.6`；见 §9.5 版本号规矩）。
+> 当前基线：**v2.3.0**（`AppVersion.current` = `project.yml` 的 `MARKETING_VERSION` = `2.3.0`；见 §9.5 版本号规矩）。
 > 本文只写**已经用命令或设备验证过**的事实；凡是推不出来的一律标注「未验证」。
 > `README.md` 里那份「当前状态」表停在 v1.x，**多行已作废**，见文末「文档地图」。
 
@@ -70,8 +70,9 @@
 
 ```
 Sources/          watchOS App（含判断中枢）
-  App/RootView.swift                主屏：纯黑底 + AthosMark（待机 Tap to start recording / 录音中发光 + Recording...）
-  App/AthosWatchApp.swift           入口
+  App/RootView.swift                v2.4.0 首页：AthosMark + 状态/计时 + 唯一开始/停止按钮 + 答应了什么/本周复盘/同步与录音入口（见 §5.13）
+  App/AthosWatchApp.swift           入口：LiveWatchRoot（唯一 RecordingController + WatchRouter）/ DEBUG 场景分支
+  App/WatchRouter.swift             统一导航路径（WatchRoute）与 popToRoot
   Audio/SonicGate.swift             纯状态机的静音门控（可编译到 macOS 跑测试）
   Audio/AudioCaptureEngine.swift    采集、预录、写盘、切片的编排
   Audio/SegmentWriter.swift         单个 m4a 的编码与收尾（含 .writing 占位）
@@ -82,16 +83,29 @@ Sources/          watchOS App（含判断中枢）
   Audio/Transcriber.swift           手表侧调用手机转写的封装（仅探针用）
   Session/RecordingController.swift 状态中枢 + 启动参数 + 后台会话保活
   Link/WatchLink.swift              WCSession：发文件、收发字典、回执、重发
-  Link/WatchLedger.swift            把回传的段落灌进承诺账本，快照推回手机
-  UI/SonicOrbView.swift             那个圆球（呼吸、进度弧、电平）
-  UI/PromisesView.swift             手表上的承诺列表
-  UI/SegmentsView.swift             手表上的录音列表 + 就地播放
+  Link/WatchLedger.swift            把回传的段落灌进承诺账本，快照推回手机；按 revision 接收补转修订
+  UI/AthosTheme.swift               色板 / 间距 / 胶囊按钮 / 状态点 / 导航行（v2.4.0）
+  UI/WatchCopy.swift                简体中文文案、截止时间/时长/周区间格式化
+  UI/WatchPresentation.swift        纯展示模型与派生（录音/承诺/复盘/同步/本地录音）
+  UI/WatchPolicy.swift              纯逻辑策略：承诺操作许可 / 写入中与待恢复保护（`.writing`+`.recovery`）/ 回执裁决 `ReceiptPolicy` / 自动清理 `SegmentAutoPurge` / 保存问题分类与严重度 / 会话结算 / 删除确认与返回模型
+  UI/RecordingPage.swift            子页容器：录音中统一在顶部显示状态条（点击回到首页）
+  UI/RecordingControlView.swift     首页主体 HomeContent（纯展示）
+  UI/DimmedRecordingView.swift      AOD 精简状态 + 子页录音状态条 + 首次录音说明
+  UI/PromisesView.swift             答应了什么（待确认 / 等我回应 / 接下来 + 空态 + 只读提示）
+  UI/PromiseRowView.swift           承诺卡片与常显操作按钮
+  UI/PromiseDetailView.swift        承诺详情（原话、截止时间、确认/完成/否定）
+  UI/WeeklyReviewView.swift         本周复盘（共享 WeeklyReview 口径）
+  UI/SyncStatusView.swift           同步与录音（连接/待发送/立即同步/本地录音入口/版本号）
+  UI/SegmentsView.swift             手表上的录音列表（WatchLibraryView，排障入口）
+  UI/SegmentDetailView.swift        录音详情（试听/损坏/二次确认删除）
+  Debug/WatchPreviewScenario.swift  DEBUG 场景数据与 -uiScenario 截图入口（Release 不参与编译）
 
 Phone/            iPhone App
   Services/PhoneLink.swift          收文件、转写、回执、诊断日志
-  Services/LocalTranscriber.swift   SFSpeechRecognizer 封装 + 分句
+  Services/LocalTranscriber.swift   两条识别引擎封装 + 缺口审计 + 局部补转 + 结果合并
+  Services/AudioNormalizer.swift    归一化（16k 单声道 WAV + 放大）+ 疑似语音区间估计
   Services/ReminderWriter.swift     写 Apple 提醒事项（需用户确认后才写）
-  Data/AudioLibrary.swift           录音库 + 转写结果 + 播放
+  Data/AudioLibrary.swift           录音库 + 转写记录（版本/缺口/降级保护）+ 播放
   Data/PromiseStore.swift           承诺镜像与指令回传
   UI/AudioLibraryView.swift         录音页（同步状态 / 月历 / 回放 / 写成提醒）
   UI/PromiseHomeView.swift          首页：「时光」时间线（见 §5.11）
@@ -106,7 +120,8 @@ Shared/           两端共用（也编译进 macOS 命令行测试）
   Domain/ChineseDueParser.swift     中文时间说法 → Date
   Domain/CommitmentMerger.swift     改期 / 确认 / 忽略 的合并规则 + 子句拆分
   Domain/CommitmentLedger.swift     账本：按子句逐条判定
-  Domain/ParagraphGrouper.swift     句子 → 段落（停顿、句数、字数三约束）
+  Domain/ParagraphGrouper.swift     句子 → 段落（停顿、句数、字数三约束；时间取并集、稳定排序）
+  Domain/TranscriptAudit.swift      完整转写纯逻辑：区间运算 / 语音活动 / 缺口审计 / 多引擎合并
   Domain/WeeklyReview.swift         周复盘指标
   Domain/Timeline.swift            时间线纯计算：周条、24 小时活动桶、当天承诺、时间范围文案、记忆范围
   Domain/EventCategory.swift       当日事件分类（工作 / 学习 / 生活 / 其他），关键词规则
@@ -117,7 +132,10 @@ Shared/           两端共用（也编译进 macOS 命令行测试）
   Transport/LinkLog.swift           两端共用的链路日志
 
 Tests/main.swift                    门控 + 切片边界 + 时长格式，编译成 macOS 命令行
-Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + 分类 / 记忆范围 + 版本号，76 项断言
+Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + 分类 / 记忆范围 + 完整转写审计 / 合并 / 协议兼容 / 整改回归 + 版本号，141 项断言
+Tests/watch/main.swift              手表纯逻辑与隔离交互回归（截止时间 / 时钟 / 承诺锚点与操作许可 / 空态 / 转写提示 / 同步反馈 / 真实文件删除 / 会话身份序列 / 保存反馈优先级与结构化标题 / 多异常排列 / 发送与清理资格 / 真实 WatchRouter 返回与删除确认模型），170 项断言
+Tests/segment/main.swift            录音写入层回归（真实 AVAudioFile/AAC：占位先建与失败、首次/部分/属性失败分类与原件保留、`.recovery` 恢复保护与重启/闲置 301 秒隔离、恢复标记失败保守清扫生命周期、元数据/标记解除/不可读音频分类、删除确认取消/失败重试、回执裁决与自动清理入口、中断恢复切片进度），73 项断言
+Tests/engine/main.swift             真实 AudioCaptureEngine 会话隔离回归（macOS + AVAudioSession 替身，不调用麦克风：三轮 token、旧事件/错误/写盘拒绝、5 秒切片轮换结算、保存失败注入），14 项断言（`make enginecheck`）
 ```
 
 ---
@@ -185,6 +203,8 @@ Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + �
 
 ### 5.6 界面：前台大圆球 + 电平效果，息屏只留一个点
 
+> v2.4.0 已按 Codex 设计稿重构手表界面，本节的大圆球 / 整屏点击 / 上滑同步 / 顶栏小图标均被取代，见 §5.13 与 `docs/design/watch-v2.4.0-interaction-design.md`。
+
 规则只有两条，`RootView` 用 `@Environment(\.isLuminanceReduced)` 分流：
 
 - **前台（正常亮度）**：完整界面。`SonicOrbView` 外圈 48 根短棒随 `levelDBFS` 伸缩
@@ -200,15 +220,32 @@ Tests/promises/main.swift           承诺引擎 + 段落聚段 + 时间线 + �
 complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App 不是最前台，压腕看到的是
 表盘而不是 AOD；要「压腕也能看到点」得换 `self-care`（前台会话，上限 10 分钟）或 workout 会话。
 
-### 5.7 发送侧：有 `.writing` 占位就一律不发
+### 5.7 发送侧：有 `.writing` 或 `.recovery` 就一律不发
 
 `SegmentWriter` 开文件时创建 `<name>.m4a.writing`，`close()` 写完 sidecar 后删除。
-`WatchLink.readInfo()` 见到占位即返回 nil。
+`WatchLink.readInfo()`/`recount()`/`syncPending()` 经 `SegmentSendPolicy.isEligible` 见到
+`.writing`（写入中或临时保护）或 `<name>.m4a.recovery`（待恢复）即排除；回执处理经 `ReceiptPolicy`
+裁决、自动清理经 `SegmentAutoPurge.purge`（写入前复查两者，受保护返回 `.blocked`）。
+
+两类保护要分清：
+- **持久保护 `.recovery`**：`SegmentWriter.preserveForRecovery()` 在异常保留录音时先建立
+  `<name>.m4a.recovery` 再解除 `.writing`。重启、清扫后仍有效，直到手动删除或恢复完成。
+- **`.writing` 保护（磁盘上可跨进程存在，但通常只在恢复标记建不起来时成为唯一保护）**：恢复标记建不起来时保守保留
+  `.writing`；它同样让发送/计数/自动清理全部排除，但录音库也不显示该文件（`SegmentStore` 排除
+  `.writing`）。注意：`.writing` 是磁盘文件，进程被杀后仍存在；「暂时无法在列表中显示」这一提示只在
+  停止结算且最严重问题为 `.markerReleaseFailed` 时给出，轮换期间该异常经旧的关键词映射仍可能显示
+  「录音保存失败」标题（第五轮 P1-R4-01 未关闭，待改）。`AudioCaptureEngine.start()`
+  调用 `SegmentWriter.sweepStaleMarkers(in:)`：音频不存在 → 删占位；有 `.json` → 只摘占位（尚未校验
+  JSON 可解码/身份，属已知边界）；无 `.json` → **先尝试补建 `.recovery`（已存在或新建成功）再摘
+  `.writing`，补建失败则保留 `.writing`**。因此不会再产生「无 JSON、无 `.writing`、无 `.recovery`」
+  的三无文件。真正无任何标记、无 JSON 且闲置 >300 秒的历史强杀残留仍按原逻辑补发。
+  注意：清扫只在 `AudioCaptureEngine.start()` 时运行；应用启动或仅打开录音库不清扫，所以只保留
+  `.writing`（且无 JSON）的文件要到下一次开始录音且目录可写时才会补建 `.recovery` 并转为可见。
 
 原因：切片长时间开着而不被修改（会议里大段静默时根本不写盘），旧规则「mtime 闲置
 5 分钟以上当残留补发」会误判——把没有 `moov` 的活文件发出去，手机打开即失败，
-收到落地回执后手表还会删原件，音频永久丢失。`AudioCaptureEngine.start()` 会清扫
-上次被强杀留下的残留占位。
+收到落地回执后手表还会删原件，音频永久丢失。`sweepStaleMarkers` 只清无保护标记的残留，
+不动 `.recovery`，补建恢复标记失败时也不动 `.writing`。
 
 ### 5.8 转写：先放大，再交给长音频引擎（v2.2.4，真机日志验证）
 
@@ -229,9 +266,10 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 - **兜底：`SFSpeechRecognizer` 分窗。** 旧引擎对长文件有约 1 分钟上限，所以按 ~50 秒切窗
   （`AudioNormalizer.cutPoints` 把刀口放在 ±1 秒内最安静的 20 ms 块），逐窗识别后时间戳加
   偏移再合并。仍优先 on-device，`-serverASR` 强制服务。
-- **已知误报**：「片长 > 60s 且最后一段结束 < 片长 × 0.8 ⇒ 可能被截断」这条日志在
-  「后半段没人说话」的长片上会误报（386.8/600 就是一次）；它只写日志，不影响结果。
-  判断真截断要对照原文或 whisper，不要只看这一行。
+- **旧误报已删除（v2.3.0）**：「片长 > 60s 且最后一段结束 < 片长 × 0.8」启发式在「后半段没人
+  说话」的长片上必然误报（386.8/600 就是一次），且对「中间有缺口」完全无感。v2.3.0 起删掉该
+  告警，改由 `TranscriptAuditor` 按语音活动区间给出缺口清单与 `speechCoverage`；判定是否有
+  缺失看 §5.12 的 `audit` 日志，不再看最后一句时间。
 
 ### 5.9 手机端链路健康 & 传输进度（v2.2.4）
 
@@ -321,7 +359,184 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 - 模拟器截图验证：手机首页（浅色 / 深色）、事件区下滚（5 条事件 + 还没结束 + 版本脚注）、设置页（浅色 / 深色）；
   手表待机 / 录音中 / 息屏单点。真机重装与截图见 §6。
 
+### 5.12 完整转写审计、缺口补转、修订协议（v2.3.0，Codex 方案裁剪为 P0）
+
+- **问题定性（Codex 架构分析）**：旧代码把「识别出文字 / 跑完 / 保存成功 / 手表收到修订」
+  混为一谈。具体缺陷：`SpeechAnalyzer` 只要结果非空就判成功，分窗路径任一窗失败后整体
+  仍报成功；`AudioLibrary` 重转写直接覆盖旧稿且 `saveRecords` 吞错误；`WatchLedger.hasProcessed`
+  使同一片的修订永远被跳过；`PhoneLink` 重复投递先删旧文件再复制（中途失败两空）；UI 对已
+  转写项不给重转入口。**「非空」不等于「完整」**是这次修复的主线。
+- **语音活动与审计（新文件 `Shared/Domain/TranscriptAudit.swift`，纯逻辑无平台依赖）**：
+  - `SpeechActivity.spans(samples:sampleRate:)`：20ms 块 RMS，门限 `max(-62, min(P10+8, P95-6))`
+    dB，合并间隙 0.30s、最短 0.10s、前后 pad 0.20s。在 `AudioNormalizer` **放大前**的原始 PCM 上算
+    （放大是线性的，活动区间不变，但限幅会削平峰值），随 `Report.activity` 带出。
+  - `TranscriptAuditor.audit(audioDuration:activity:recognized:failedRanges:)`：识别区间按
+    `[start, end]` 投影，各向外扩 0.35s 容差后从活动区间减去，得到缺口；缺口合并 0.50s、
+    `minGapSeconds = 0.60`。识别失败的窗口（`failedRanges`，不是「无语音」）即使 RMS 没检出
+    活动也算强制缺口。判定：`silent`（无活动且无文本、无失败窗）、`complete`（无缺口）、
+    `partial`（有缺口，带 `gaps`）、`unverified`（无活动却出了文字，完整度无法核对）。
+    `speechCoverage = 已识别∩活动 / 活动`（≤1）；活动为 0 时覆盖率记 0（不是 100%）。
+  - `TranscriptSpans.cappedEdges(_:maxDuration:)`：单条识别区间跨度过长（SpeechAnalyzer 一条
+    result 按字数比例分摊、可能跨几十秒）时只保留首尾各一半，中间交给审计；分窗路径改用
+    `SFTranscriptionSegment` 逐词时间，不依赖这一截断。
+  - `TranscriptMerge.merge(primary:supplement:)`：稳定排序；仅当时间重叠 ≥ 较短者 50% 且规范化
+    文本相等或互相包含时去重（留较长者）；不同时间同文本保留；规范化 = 去空白与标点、小写。
+    合法时长保持原值（下限统一 0.05s，不再把 0.05s 抬成 0.2s）。
+- **两条转写路径都先审计再决定**（`Phone/Services/LocalTranscriber.swift`）：
+  `SpeechAnalyzer` 与 `Windowed` 结果先 `audit`；不完整时按缺口调 `repairGaps`（每缺口前后扩
+  1.5s，`cutPoints(window: 38, search: 2.0, minTail: 4)` 切窗，最多 18 窗，逐窗 `recognizeWindow`
+  并把时间戳偏移回整片）→ `TranscriptMerge.merge`（补转结果为空不合并）→ 再审计。补不到则
+  **返回部分稿**并在 `Outcome.audit` 标明缺口，不假装完整。
+  - **本机模式不放宽到联网识别**：「本机转写」下 `windowed` 与 `repairGaps` 若端侧不支持该语种
+    就明确失败/放弃补转，不再构造 `requiresOnDeviceRecognition = false` 的请求；只有用户选了
+    「系统转写」或调试参数 `-serverASR` 才允许服务端。`-serverASR` 在选择主引擎前就生效
+    （跳过 SpeechAnalyzer）。
+  - 分窗失败（不是 noSpeech）的窗口记录为 `failedRanges` 参与审计；`WindowedOutcome` 携带逐
+    词 `spans` 与 `failedRanges`。纯静默在 SpeechAnalyzer 路径也走「没有返回结果」→ 分窗 →
+    报没识别出文字，两条路径一致。
+- **持久化与降级保护（`Phone/Data/AudioLibrary.swift` + `Shared/Domain/TranscriptPolicies.swift`）**：
+  - `TranscriptRecord` 新增可选字段 `revision / complete`（三态：true 完整 / false 有缺口 /
+    nil 未核对）`/ gaps`。旧 JSON 解码为 nil → 列表状态为「已转写」但详情只叫「转写内容 · 旧版未核对」
+    **不自动重转历史记录**。
+  - `Status` 新增 `.partial`（「部分转写」，橙色）。
+  - `markTranscribed` 返回 `SaveOutcome(.saved/.kept/.failed)`；`saveRecords()` 先写盘，失败则回滚
+    内存、把失败原因记进 `failures`（第一次保存失败显示为可重试的「转写失败」）并返回 `.failed`；
+    **先落盘成功再回传手表**。
+  - `TranscriptStoreState` / `TranscriptStorePolicy`：`transcripts.json` 存在但读不出或整表+逐条
+    都解不出 → 状态 `unreadable`，**拒绝覆盖原文件**（保存失败并记日志）；逐条救回一部分 →
+    `recovered`，首次覆盖前先把原文件复制到 `transcripts.recovery-backup-<时间戳>.json`（时间戳不删旧备份），备份失败也拒绝写。
+    `loadRecords` 整表解码失败时用 `LossyRecord` 逐条救回，避免一条坏记录清空全部历史。
+  - 降级保护抽成纯逻辑 `TranscriptDowngradePolicy.shouldKeep(old:new:)`：旧稿 `complete == nil`
+    **按未审计处理**（不再当成完整稿，旧版 15 字残稿不会挡住补回的 1500 字新稿）；旧稿有字新稿
+    0 字、旧稿 ≥20 字且新稿不足一半、旧稿明确完整而新稿不完整、缺口更大且字数没变多 → 保留旧稿。
+- **链路健壮性（`Phone/Services/PhoneLink.swift`）**：
+  - `inFlight` 集合防重复排队且 **对 `force` 同样生效**；`accept` 用「内存集合 ∪ 已落盘转写记录」
+    判断是否已转写（冷启动后重复投递不会自动重转）；手动重转/调试重放 `sendReceipt: false`，
+    不再给手表重发删除授权。
+  - `isUsableAudio(url, expectedBytes:expectedDuration:)`：存在、非空、字节数与期望一致、
+    `AVAudioFile` 可读、帧数 > 0；给了时长时允许 `max(1.5s, 10%)` 误差。字典/文件两条通道统一
+    先写同目录 `.part-*`、校验后再 `rename(2)` **原子换名**（同目录互斥锁串行），不存在
+    「先删旧文件再移入」的窗口；改了字典通道/文件通道的安装逻辑，旧的 `handle(file:)` 已删。
+  - 转写 `await` 返回后先检查录音文件与条目仍在（期间被用户删除则丢弃结果，不写记录不回传）。
+  - 不再把全文逐句写进 `link.log`（隐私与体积），只记句数/覆盖率/缺口。
+- **手表修订协议（`Shared/Transport/LinkProtocol.swift` + `Sources/Link/WatchLedger.swift`）**：
+  `TranscriptEnvelope` 新增可选 `revision / complete / gaps`（Codable 向后兼容，旧 JSON 可解码）。
+  版本门控抽成纯逻辑 `TranscriptRevisionGate.decide(incoming:recorded:processed:)`：带版本号且
+  `revision ≤ recorded` → 跳过；**旧协议（无 revision）按 legacy 处理，不占用第 1 版**（账本已处理
+  过则跳过，手机升级后发的 rev1 可作修订进入）；已应用新版本后收到旧协议消息 → 跳过。
+  `WatchLedger` 把账本与 `appliedRevisions` 写进**同一个 `ledger.json`**（`StoredLedger{snapshot, appliedRevisions, formatVersion}`，一次原子写盘，失败整体回滚内存且不推送；旧纯 `LedgerSnapshot` 仍能解码并在启动时迁移、旧 `transcriptRevisions.json` 隔离为 `.stale-*`）。正常加载只保留账本里确实有该段原话的版本号。修订片段按 chunk 拆句、**时间重叠 ≥50% 且规范化文本完全相等**才跳过（文本包含不再当重复，避免吞掉新增否定词/限定条件）；新旧两侧都按字数分摊句内时间，`CommitmentLedger` 拆出的派生子句也按字数分摊区间（旧账本读盘时归一化）。承诺侧（`CommitmentMerger`）改期只能改「该原话说出时已存在」的承诺（`createdAt ≤ recordedAt+0.5s`），目标在这句话之后被更新过就跳过；确认语句同理只认当时已存在的待确认项；`Commitment.apply` 的 `updatedAt = max(旧值, 时间)` 只前进不回退；不重复事项名的改期找不到目标时忽略而非新建。
+- **UI（`Phone/UI/AudioLibraryView.swift`）**：sheet 改为按 id 从 `library.items` 取最新；
+  `SyncStatusCard` 加「部分转写」计数与保存异常提示；详情页标题只在 `complete == true` 时叫「完整转写」（部分/未核对/旧记录分别叫「部分转写」「转写内容」等）
+  「部分转写」显示橙色说明与缺口时间列表（`gaps` 为空时写「完整度未能核对」），**所有状态都显示
+  重新转写按钮**（已转写/部分为「重新转写整段」，待转写/失败为「重新转写」）。
+- **第一轮 Codex 审查与整改**：review 结论「需整改」（3 阻断 / 7 高 / 6 中 / 3 低）。已按证据整改
+  并补纯逻辑用例（99 → 123 项）：B01 加载失败不覆盖历史；B02 账本先于版本号落盘、账本未恢复时忽略
+  版本文件；B03 旧 `complete == nil` 按未审计处理；H01 失败窗口参与审计；H02 逐词时间 +
+  `cappedEdges`；H03 本机模式强制端侧；H04 legacy 不占第 1 版；H05 时间+文本去重；H06 历史改期
+  不碰更晚的承诺/不回退；H07 原子换名 + 字节/时长校验 + 重转不发删除授权；M01 保存失败可重试；
+  M02 在途任务不重复排队（现为 activeTasks 令牌）+ 落盘记录判重；M03 删除后丢弃结果；M04 0.05s 下限统一 + 空补转不
+  合并；M05 `-serverASR` 前置（Release 不再生效，仅 DEBUG）；M06 活动为空但出字 → `unverified`、覆盖率 0；L01 删 `handle(file:)`；
+  L02 文档修正；L03 测试收紧（正弦边界 ±0.05s、同开始时间稳定排序、H06 用例）。
+  **未采纳/未做**：P1/P2 全部保持裁剪；`TranscriptEnvelope` 文本超 65KB 防护、会话清单等仍未做。
+- **裁剪范围**：Codex 方案中的 P1/P2 未做（完整稿 `TranscriptDocument` 分片版本文件与 overlay
+  历史、`TranscriptReceipt` 确认与分包、`PromiseStore.apply` 版本防回退、手表修订全量重放、
+  会话清单/跨片边界补转、采集丢帧上报、`TranscriptEnvelope` 文本超 65KB 防护）。
+- **第二轮 Codex 审查与整改**：结论仍为「需整改」（上轮 19 项中 10 项解决、9 项部分解决；新发现 N01–N10）。本轮整改：
+  N01 手表账本读不出且备份失败 → `ledgerWritable=false` 拒绝一切写入；`ingest`/`commit` 写盘失败回滚内存（`snapshot` 恢复）且不推送；`apply/confirm/dismiss/complete` 统一走 `commit`。
+  N02 账本未恢复时把旧 `transcriptRevisions.json` 改名隔离为 `.stale-<ts>.json`，隔离失败禁止写账本；正常加载时只保留账本里确实有原话的段的版本号（`ledger.hasProcessed`），旧版本不会挡住缺失段重进。
+  N03 SpeechAnalyzer 审计区间改为在**原始 result 层**先 `cappedEdges` 再拆句（`AnalyzerOutput { sentences, auditSpans }`）。
+  N04 无活动出字且有失败窗 → `.partial` 并保留缺口；`AudioLibrary` 把「新稿 complete==nil（revision 存在）」也归为 `.partial`，UI 标题动态（只有 `.transcribed` 才叫「完整转写」，其余叫「转写内容」），有旧稿时的最近失败原因在详情里提示，旧记录显示「旧版记录 · 引擎」而非第 1 版。
+  N05 确认语句只确认 `createdAt/updatedAt ≤ recordedAt+0.5s` 的待确认事项，历史「好」不激活未来事项。
+  N06 手表修订去重两侧统一按句拆开、按字数分摊时间（`sentenceUnits`），文本包含去重还要求长度比 ≥60%，避免吞掉新增否定词/限定条件的句子。
+  N07 `accept` 每个分支（含 inFlight/已转写提前返回）与 `sendLanded` 前都重新校验目标文件（`targetStillUsable`）；`isUsableAudio` 校验字节/时长；手表收到落地回执时核对本地原件字节数，不符则保留原件。
+  N08 `WatchLedger.ingest` 返回 Bool（写盘成功才 true），`WatchLink.handle` 返回 Bool 并把 `ok` 回给手机；手机 `send` 收到 `ok:false` 改走 `transferUserInfo`。
+  N09 注入触发块整体包进 `#if DEBUG`；Release 模拟器构建 `BUILD SUCCEEDED`，产物二进制 `strings` 无「我周五前把报价发给小李」、`nm` 无 `injectKnownLines` 符号（详见 §6）。
+  N10 部分：删除音频后转写异常也检查文件身份（`AudioIdentity` 大小+修改时间）与条目仍在，任务跨删除后丢弃；转写记录备份改为带时间戳、不删旧备份；`delete` 保存失败记日志。
+- **第三轮 Codex 最终复核（2026-12-15，结论：需整改，P0 暂不可交付）**：N01/N03/N09 判定已解决，N02/N04–N08/N10 仍为部分解决；新列 R01（阻断：失效版本号过滤后未写回磁盘，二次重启后旧版本复活并跳过缺失段修订）、R02（高：账本派生子句继承整段时间参与去重）、R03（高：文本包含去重仍吞掉新增否定词/限定条件，含"参加会议/我不参加会议"比例成立反例）、R04（高：删除后同 ID 重投被 `transcribed`/`inFlight` 残留跳过，既不转写也不刷新列表）、R05（高：即时发送失败异步重排队未复检、零字节回执可绕过手表字节核对、安装锁仅护 rename）、R06（高：有文字但无有效时间戳的 result 被当静默判完整，空文本有效区间被计入覆盖），以及 R07–R14（中低：旧稿仍显示"完整转写"、0.5s 容差内 updatedAt 可小幅回退、删除保存失败残留、失败记录写盘用 try?、文件身份仅大小+修改时间、账本快照不含 decisions、备份同秒覆盖、HANDOFF 仍自相矛盾）与 `-serverASR` 调试开关未置于 `#if DEBUG`。本轮为三轮上限内的最终审查（历史结论）；随后经用户同意已按 R01–R14 做第四轮整改（见下）。
+- **第四轮整改（针对第三轮 R01–R14 与调试开关，2026-12-15）**：
+  - R01 账本与版本号同文件原子提交（`StoredLedger`），旧格式迁移/旧版本文件隔离，加载过滤后的版本表随新账本一起落盘，不再有二次重启复活；`persist()` 失败同时回滚账本、版本号与 `updatedAt`，不推送。
+  - R02/R03：`CommitmentLedger` 派生子句按字数分摊时间（旧账本读盘归一化 `normalizedDerivedClauses`）；`WatchLedger` 只对规范化文本完全相同且时间重叠 ≥50% 的句子跳过；`TranscriptMerge` 包含去重要求长度比 ≥60% 且保留更长的修订文本。
+  - R04：`PhoneLink` 用 `activeTasks[id] = (token, AudioIdentity)` 管生命周期；同一文件重复投递才跳过，同 ID 新文件/删除重投作废旧令牌并重新排队；删除时 `didDeleteAudio` 清在途状态；已转写改查落盘记录，`transcribeAndReply` 令牌+身份双校验。
+  - R05：`sendLanded` 用实际核验过的正字节数，回执排队兜底前再次校验目标；手表要求 `receipt.bytes > 0 && size == receipt.bytes` 才删除，sidecar 0 字节回退实际大小；`AudioIdentity` 增加内容摘要（大小+修改时间+FNV 摘要）。
+  - R06：`TranscriptAuditor.audit` 新增 `hasRecognizedText`；有文字无有效时间判「未核对」、空文字的时间区间不计覆盖；SpeechAnalyzer 只为非空文本且有效区间的 result 建审计区间。
+  - R07–R14：详情标题按 `complete == true` 才叫「完整转写」（旧记录「转写内容 · 旧版未核对」）；`Commitment.apply` 时间单调；删除墓碑 `transcripts-pending-delete.json` 防删除保存失败后旧记录复活；`saveFailures`/`savePendingDeletes` 失败写 `lastSaveError` 并在同步卡片持续提示；账本备份加 UUID 后缀；`-serverASR` 收进 DEBUG 辅助 `forceServerRequested`（Release 恒 false）。
+  - 回归（第四轮时点）：`make promises` 137 项全过（新增 9 项：有文字无区间→unverified、有文字无区间+失败窗→partial、空文字区间不覆盖、空文字活动→partial、派生子句分摊、旧账本归一化、容差内 updatedAt 不回退、否定词新稿保留）。双端 Debug + 手机/手表 Release 构建均 `BUILD SUCCEEDED`（Release 产物无注入字符串/符号）。
+- **第五轮整改（针对第四轮 F01–F06 / R02–R06 / R09–R10 / R14，2026-12-15）**：
+  - F01：`AudioLibrary` 增加独立于正文的 `transcripts-max-revisions.json`（历史最高版本号），删除录音不删版本下限；同 ID 重投从历史最高+1 继续递增，不再归零被手表跳过。
+  - F02：`markTranscribed` 成功后清除并持久化该 ID 删除墓碑、保存版本号；失败回滚墓碑/版本；`delete` 先删音频（失败不删记录），墓碑写盘失败记 `lastSaveError`；重启加载按墓碑过滤。
+  - F03/R05：`LandedReceipt` 增可选 `digest`；手机回执带 `TranscriptFingerprint` FNV 摘要，手表核对本地原件摘要与正字节后才自动删除；`accept` 用记录里的 `sourceDigest` 判断同 ID 不同内容必须重转；`supersedesOldTask` 立即移除旧令牌。
+  - F04/R06：`TranscriptAudit` 在「有文字但零有效识别区间」时直接判 `.partial`（不因短缺口阈值过滤成 complete）；分窗逐 segment 与 `spans(of:)` 只收非空文字且时间有限/时长>0 的区间。
+  - F05：旧格式迁移遇到旧版本文件存在但读不出/解不开 → 只读保护，不迁移不隔离。
+  - F06/R03：`TranscriptMerge.normalized` 保留 `.-+%` 语义符号；`TranscriptMerge.merge` 只对规范化文本完全相同的句子去重，包含但文本不同两条都保留（不再猜哪句更完整）。
+  - R02：子句时间按原文真实字符位置分摊（连接词/标点时间不丢失），旧账本重复同文子句按出现顺序匹配。
+  - R14：HANDOFF 同步更新（旧 `inFlight` 描述、`-serverASR` 仅 DEBUG、备份秒级时间戳说明）。
+  - 回归：`make promises` 141 项全过（新增反向否定保留、短活动零覆盖 partial、数字语义规范化、连接词时间分摊 4 项）；手机/手表 Debug 与 Release 均 `BUILD SUCCEEDED`。
+- **第五轮 Codex 复核（2026-12-15，结论：需整改，P0 暂不可交付）**：R03、F05、F06 已解决；R02 基本解决（测试不足）；R04/R05/R06/R09/R10/R14 与 F01–F04 部分解决。新发现：G01 阻断（旧版正文 rev3 无版本下限文件，升级后直接删除重投仍从 rev1 开始；`saveRevisionFloors` 失败被忽略）、G02 高（两个接收入口只按大小/时长判断，同 ID 同大小不同内容 B 不安装；无摘要旧回执仍可删原件）、G03 高（替换后的新音频仍被同 ID 旧稿的防降级策略压制）、G04 高（聚句兜底 0.05s 时间经 `spans(of:)` 回退重新进入审计覆盖）、G05 高（正文/墓碑/版本号分文件保存，墓碑清除失败会隐藏新稿）、G06 中（回执重试不复核摘要、手表 purge 失败仍回 true、失败记录读取失败静默按空表）。之后已做第六轮整改（见下）。
+- **第六轮整改（针对第五轮 G01–G06，2026-12-15/16）**：
+  - G01/G05：`AudioLibrary` 加载正文后把最高 revision 并入版本下限并落盘；删除前先落版本下限再写墓碑（任一写失败取消删除）；`markTranscribed` 顺序为清墓碑→写版本下限→写正文，逐步失败回滚返回 `.failed`；版本表/失败记录存在但读不出时进入只读保护。
+  - G02：`SegmentDescriptor` 增可选 `digest`，手表 readInfo 填内容指纹；手机两个接收入口（字典/文件）仅在目标可用且摘要一致时跳过安装，不同内容必须安装新文件；手表回执必须带摘要且与本地摘要一致才删原件。
+  - G03：防降级仅在同 `sourceDigest` 时生效；无 `sourceDigest` 的旧记录在已转写判重时按未确认处理，重新转写。
+  - G04：删除 `LocalTranscriber` 中 `spans(of:)` 回退，主转写/补转/最终审计只使用原始 segment/result 区间（空即空，由 `hasRecognizedText` 判部分/未核对）。
+  - G06：`sendFallback` 重发前复核目标摘要与回执一致；手表 `purge` 失败返回 false；`failures.json` 读取失败只读保护。
+  - 验证：`make promises` 141 项全过；手机/手表 Debug 构建均 `BUILD SUCCEEDED`。Release 复核见下。
+- **第六轮 Codex 复核（2026-12-16，结论：需整改，P0 不放行）**：G04、G06 通过；G01 部分通过（迁移先过滤墓碑/覆盖记录后算版本下限，特殊历史可能漏最高版本）；G02/G03/G05 部分通过，新列 P0：H01 两通道安装前未核对来件摘要（可覆盖已有音频）；H02 同 ID 换源后旧稿仍按 ID 展示/判状态（应绑定 sourceDigest，摘要不符旧稿隔离、新音频进待转写）；H03 墓碑文件读取失败被当空集合（应只读保护）；H04 清墓碑早于新正文提交，中断重启旧稿可能复活（需可恢复提交状态/统一原子存储）；P1 H05–H07（回滚结果未全处理、只读错误提示被清、迁移版本遗漏）；P2 H08 未调用的 `spans(of:)` 待删。**第七轮整改未做**，当前代码/141 项测试未变，H01–H08 为已知未关闭项。
+- **验证边界**：本机仅能跑纯逻辑测试（`make promises` 141 项全过）与双端编译（含 Release 手机与手表构建）；模拟器
+  `SFSpeechRecognizer` 必失败，真机当前不可用（锁屏/未装 2.3.0），因此 **SpeechAnalyzer 与分窗
+  两条路径下缺口补转的实际执行、手表修订回放、UI 缺口卡片/重转点击、真实音频上的门限误报漏报
+  均未在设备上跑过**。
+
 ---
+
+### 5.13 手表端交互重构（v2.4.0，Codex 设计 → WorkBuddy 实现）
+
+- **设计来源**：`docs/design/watch-v2.4.0-interaction-design.md`（Codex `consult.sh design` 输出，2026-12-16）。产品定义：抬腕记录，低头确认，偶尔回顾；首页只保留 AthosMark、一个明确的开始/停止按钮、三个可发现入口（答应了什么 / 本周复盘 / 同步与录音）。
+- **导航与状态**：`LiveWatchRoot` 持有唯一 `RecordingController` 与 `WatchRouter`（`[WatchRoute]`），子页面不再各自创建控制器；录音期间子页顶部显示 `RecordingBanner`，点击回首页。`RootView` 的状态全部由 `RecordingController` 派生（`WatchPresentation.recordingState`），只保留本轮临时 UI 状态（启动中 / 本轮是否听到人声 / 停止后 3 秒反馈 / 本轮是否出错）。
+- **界面清单**：
+  - 首页 `HomeContent`：AthosMark 48–58pt；待机紫蓝 + 「开始录音」；启动中禁用；监听中青色 + 计时 + 首次「听到人声时记录」/ ≥4s 无人声「还没听到人声 靠近一点说」；录音中绿色轻微明暗（尊重减少动态效果）+ 计时；停止后「录音已保存 本次 mm:ss」3 秒或「没有录到人声」；入口行「答应了什么（数量徽标）」/「本周复盘」/「同步与录音（待发送 N 段）」。整屏点击、上滑手势、顶栏图标与 7pt 版本号全部移除；首屏不再出现版本号。
+  - AOD `DimmedRecordingContent`：录音中/监听中显示低亮度圆点 + 文字 + 分钟级时长（不到 1 分钟 / N 分钟 / H 小时 M 分钟）；待机只留低亮度标记；无秒级跳动、无动画、无私人内容。
+  - 答应了什么 `PromisesView`：分组「待确认」（本人待确认）/「等我回应」（对方提出）/「接下来」；卡片标题区点击进详情，操作按钮常显（确认 / 不是 / 完成，均 ≥44pt）；否定使用 `confirmationDialog` 二次确认；操作经 `PromiseActionContext`/`PromiseActionEngine` 校验最新状态与主体后落盘，`WatchLedger.perform(context)` 返回 `PromiseActionResult`（`performed`/`alreadyHandled`/`readOnly`/`saveFailed`），仅 `performed` 算成功，失败提示「更改未保存，请重试。」；只读时显示 `lock` 提示并禁用操作；空态按「无历史 / 待发送 / 等待转写 / 已收到部分转写 / 收到但未发现承诺 / 手机不可达 / 全部处理完」区分，不再用本地录音数推断「从未录音」。
+  - 承诺详情：状态、标题、截止时间、改期次数、关联原话（只读现有账本，不生成摘要），底部操作随分组变化。
+  - 本周复盘：直接调用 `WeeklyReview.compute`（上海时区、周一起算），只展示新增承诺、其中没定时间、本周更新中改期、本周完成的有截止时间承诺、待确认数量，无完成率/评分/打卡。
+  - 同步与录音：连接状态（手机已连接 / 手机暂不可达 / 正在准备同步）、待发送 N 段或「暂无待发送录音」、最近回执事件（已接收 / 核验失败 / 清理失败）、最近转写事件（部分 / 完整 / 已收到 / 转写未保存）、「立即同步」按钮（结果只说「已提交 N 段，等待手机接收」或「已检查，暂无新的待发送录音」）、「手表上的录音」入口与 `Athos v2.4.0`。
+  - 手表上的录音 + 录音详情：列表为排障入口（今天/昨天/日期 + 时长或「文件损坏」，超过展示上限说明只显示最近 N 段）；详情显示时间/时长/大小、试听（录音中禁用并提示「停止录音后可试听」）、损坏不可试听、删除必须二次确认；删除失败显示「录音未删除，请重试。」；试听失败提示；离开详情、开始录音或原件被回执清理时停止播放。
+- **最小接口扩展（不改协议/账本格式）**：`WatchLedger` 新增只读 `isReadOnly` / `allCommitments` / `hasAnyUtterance` / `commitment(id:)` / `utteranceTexts(for:)`；动作入口为 `perform(_ context: PromiseActionContext) -> PromiseActionResult`（`confirm/complete/dismiss` 旧 `Bool` 方法已移除），新增内存态 `lastTranscriptAccepted` / `lastTranscriptFailureAt`（仅成功落盘后写入）；`WatchLink` 新增 `lastReceipt`（仅展示用，删除授权仍在原回执核验分支）；`SegmentStore.delete` 经 `SegmentFileDeletion` 返回 `SegmentDeletionOutcome`（`succeeded`），`SegmentPlayer.toggle` 返回是否成功。`LinkProtocol` 未改。
+- **删除**：`Sources/UI/SonicOrbView.swift`（无引用）。
+- **版本**：`AppVersion.current` 与 `project.yml` `MARKETING_VERSION` = `2.4.0`，`CURRENT_PROJECT_VERSION` = `2`。
+- **DEBUG 场景**：`-uiScenario <name>` 共 38 个场景（idle、firstRun、listening、noSpeech、recording、recordingLong、recordingDayPlus、interrupted、saved、noSegments、promises、promisesEmpty、promisesHistoryPending、promiseDetail、promiseDetailRecording、promiseDetailHandled、ledgerReadOnly、longEnglish、crossDay、largeText、overflowCombo、review、reviewEmpty、sync、syncOffline、syncPending3、syncNotActivated、partialTranscript、fullTranscript、microphoneDenied、saveFailed、damagedSegment、library、libraryMany、segmentDetail、segmentDetailRecording、segmentDetailWriting、longText），可叠加 `-dimmed`（在场景分发前统一处理）。滚动截图定位参数 `-uiScrollBottom`、`-uiScrollCardCenter <rowID>`、`-uiScrollRail <n>`（`railPreview` 专用 `ScrollView` 复制外层，共用 `PromiseCardRow` 与容器样式，不改正式页）仅用于预览页滚动，不是额外场景。旧参数 `-recordingUI`（映射 recording）、`-dimmed`、`-openPromises`、`-openSegments`、`-linkProbe` 保持可用。`AthosWatchApp.init` 在任何真实服务初始化前判定演示模式：演示场景只走内存数据，不触碰真实账本（load/迁移/备份/隔离）、蓝牙链路或真实文件，`-linkProbe` 与演示模式互斥；Release 构建不包含场景与调试启动参数（已验证产物字符串 `uiScenario`/`PreviewScenarioRoot`/`WatchPreviewData`/`simulateWriteFailure*`/`simulateRecoveryMarkerFailure`/`simulateSidecarFailure`/`simulateMarkerRemovalFailure`/`simulateUnreadableAudio`/`uiScrollBottom`/`uiScrollRail`/`uiScrollCardCenter`/`runSyntheticPass`/`onSyntheticFinished`/`linkProbe` 计数为 0；`SegmentWriterFault` 类型与判断分支仍在通用源码，Release 的启动参数入口恒为 `.none`）。
+- **第一轮验收整改（v2.4.0）**：Codex 第一轮报告存档 `docs/design/watch-v2.4.0-review-round1.md`（需整改）。已整改 P0-01、P1-01～P1-09、P2-01～P2-05，记录见 `docs/design/watch-v2.4.0-implementation.md` §7：写入中切片隐藏并禁删（`SegmentFilePolicy`）、承诺操作按最新状态经 `PromiseActionEngine` 校验、`SegmentWriter.writeFailed` 经 `StopResult/onError` 传到首页、播放器持有会话才释放、导航容器层统一 AOD、详情页统一 `RecordingPage`、`SyncFeedbackPolicy`/`PromisesEmptyStatePolicy`、DEBUG 启动隔离、待机 AOD 场景修正。新增 `make watchcheck`（72 项纯逻辑/隔离交互回归）。
+- **第二轮验收整改（v2.4.0，Round 3 复验前）**：Codex 第二轮报告存档 `docs/design/watch-v2.4.0-review-round2.md`（需整改：P0-R2-01、P0-01 复开、P1-R2-01～04 + 一般问题）。整改：`SegmentWriter` 先建并校验 `.writing` 再建音频文件；`close() -> SegmentCloseOutcome` 区分首次失败/部分写入后失败/收尾失败/属性读取失败，成功写入过的原件**一律保留且不写 sidecar**（准确语义见第三轮：由 `.recovery` 标记隔离，见下一条）；`AudioCaptureEngine` 会话 token 隔离 + `stop()` 在写盘队列同步结算整轮 `StopResult(segments:issue:)`；`tapInstalled` 跟踪与 `SonicGate.resetForResume()` 保留切片进度；`PromiseAnchor`/`PromiseActionContext` 校验用户发起时的状态与主体；`TranscriptNoticePolicy` 仅去重重复的部分转写提示；`SegmentFileDeletion` 统一删除保护与 `WatchLink.purge` 写入标记复查；`SyncHintPolicy` 按连接状态派生；AOD 不再清空错误。
+- **第三轮验收整改（v2.4.0，Round 4 复验前）**：Codex 第三轮报告存档 `docs/design/watch-v2.4.0-review-round3.md`（需整改：P0-R3-01、P1-R3-01～03 + 证据缺口）。整改：① 异常保留录音持久化隔离——`SegmentWriter.preserveForRecovery()` **先建 `<音频>.recovery` 再解除 `.writing`**（恢复标记建不起来则保守保留 `.writing`），`SegmentFilePolicy.isRecoverable`、`SegmentSendPolicy`（`isEligible`/`canAutoPurge`/`shouldOfferLegacyResidue`），`WatchLink` 的 `readInfo`/`syncPending`/`recount` 排除待恢复文件、`purge()` 删除前复查写入+恢复并清理恢复标记，无保护标记的历史强杀残留仍按 300 秒补发，手动删除经确认并清理 `.recovery`；② 会话身份 `SessionTokenSequence`（`lastIssued` 永不复位、只清 `current`），`AudioCaptureEngine` token 每轮必不同、tap 与合成路径捕获不可变 token、`captureLock` 保护 `captureToken`；③ `close()` 完整成功判定：`isReadableAudio()`、`writeSidecar()->Bool`、`removeWritingMarker()->Bool`，新增 `metadataWriteFailed`/`markerReleaseFailed` 分类与文案及四类 DEBUG 故障注入参数；④ `RecordingController` 以 `transientMessage` 分离过程提示，`SessionFeedbackPolicy.finalMessage` 让整轮保存问题在停止时覆盖中断/创建失败提示；⑤ `DeleteConfirmationFlow`/`DetailReturnInteraction` 隔离交互模型与真实文件删除确认回归；⑥ 双尺寸 `overflowCombo` 滚动截图（顶部/中段/底部 6 张）。`make watchcheck` 151 项、`make segmentcheck` 55 项全过。
+- **第四轮验收整改（v2.4.0，Round 5 复验前）**：Codex 第四轮报告存档 `docs/design/watch-v2.4.0-review-round4.md`（需整改：P0-R4-01、P1-R4-01、P1-R4-02、P1-R3-01 线程风险登记、证据缺口场景 3/6/7/8/10/11/12/13、文档修正）。整改：① `sweepStaleMarkers` 保守清扫——无 JSON 先补建 `.recovery` 成功才摘 `.writing`，补建失败保留 `.writing`，不再产生三无文件（见 §5.7）；② `SegmentSaveIssuePolicy.title(_:producedCount:)` 结构化标题、`markerReleaseFailed` 新文案「录音已写入，但暂时无法在列表中显示。」、`RecordingController.errorTitle` 传递且 `RootView` 优先使用；`isReadableAudio()` 实际读 PCM 帧；③ `SegmentSaveIssue.severity` 与 `SegmentSessionSettlement` 多维统计（`failureCount`/`hasContentLoss`/`hasRecoverableOriginal`/`hasMetadataIssue`/`hasInvisibleSavedAudio`）、`recordFailure` 返回是否升级、`apply` 仅在升级时即时提示；④ `ReceiptPolicy`/`ReceiptVerdict` 与 `SegmentAutoPurge`/`AutoPurgeOutcome` 被 `WatchLink.handle`/`purge` 实际调用；⑤ `DetailReturnInteraction.returnToRoot(router:)` 改 `@MainActor` 并调用真实 `WatchRouter.popToRoot()`，`SegmentDetailContent` 正式页改用 `DeleteConfirmationFlow`；⑥ 新增 `Tests/engine`（`make enginecheck`）用真实 `AudioCaptureEngine` + `writerQueue` 回归场景 5–8；⑦ 新增 4 张双尺寸最大字号滚动截图（`overflowCombo-titleEnd.png`、`overflowCombo-dateCenter.png` 及 46mm 同款）。`make watchcheck` 170 项、`make segmentcheck` 73 项、`make enginecheck` 14 项、`make promises` 141 项、`make gate` 全过；截图共 108 张。
+- **第五轮复验（2026-12-17，未整改完）**：报告存档 `docs/design/watch-v2.4.0-review-round5.md`，结论 **需整改（REJECTED）**。P0-R4-01 原故障路径源码整改获认可（另有故障注入区分能力、JSON 存在性校验两项边界建议）；P1-R4-01 部分解决——切片轮换期间即时错误仍经 `onError(String)` → `setTransientError` 清空 `errorTitle` → `RootView` 关键词回退，停止前仍可能出现「录音保存失败 / 录音已写入…」矛盾；P1-R4-02 部分解决——`StopResult` 未带整轮统计快照，元数据失败+完全写入失败、不可见+完全写入失败等组合的最终正文仍丢失已保留原作信息；P1-R3-01 保持登记。证据缺口：旧写盘闭包未实际执行、正式停止控制仍由隔离模型模拟、最大字号正式 `List` 连续滚动未验证。正式发布仍需 P0/P1 清零 + 真机剧本 1–4；当前真机 0/4。未提交、未推送、未发布。
+
+### 5.14 品牌标记重设计：静山映影（2026-12-17，Codex 设计 → WorkBuddy 实现）
+
+- **设计来源**：`docs/design/athos-logo-redesign-v1.md`（Codex 三方向评分：静山映影 4.65 选定，归序 / 同行各 3.75）；规范摘要 `docs/brand/athos-reflection/specification.md`。旧 AO 字母 monogram 全面替换。
+- **几何**：`Shared/UI/AthosMarkGeometry.swift` 是线形与实心路径唯一来源；线形为两条独立开放路径（上方非对称山脊 + 下方更短更浅的倒影），100×100 网格、视口 `y 20..80`，`scale = min(w/100, h/60)`。`Shared/UI/AthosMark.swift` 改为直接使用该几何。实心路径已做光学校正（横向 ×0.80、纵向 ×1.25）。坐标以设计网格指令保存一次，`CGPath` 与 SVG `d`（`svgPathData`）同源生成，`make-icon.swift` 不维护第二套坐标（审查 R01）。
+- **产品内**：`AthosMarkView` 新增 `glow: Bool = false`；首页待机 58/50pt 品牌色 3.0/2.8pt 带 18% 同色单层光晕，活跃 38pt 2.2pt 状态色、仅录音中呼吸（1.00↔0.86，单程 1.6s，减少动态效果时固定 1.0）；AOD 非活跃 40pt 品牌色 35% 2.2pt 无光晕，活跃仍不显示 Logo；手机设置页品牌卡 28×16pt 白色 1.8pt。`AthosTheme.brand` 未改。
+- **图标**：`tools/make-icon.swift` 重写为编译共享几何 + CoreGraphics sRGB 精确渐变；`make icon` 输出 `docs/brand/athos-reflection/` 全部预览/SVG/评审板，并写 `Phone/.../AppIcon-1024[-dark|-tinted].png` 与 `Sources/.../AppIcon-1024.png`（手机 Light/Dark/Tinted 三态、手表同几何不放大、不预烘焙圆角/蒙版）。已有 `Contents.json` 不无条件覆盖。
+- **第一轮审查整改（R01–R05）**：报告存档 `docs/design/athos-logo-redesign-review-round1.md`（结论 REJECTED：视觉通过，问题在工程一致性/动态/无障碍/证据）。整改：R01 SVG 与 `CGPath` 改为同一批网格指令生成（三份 SVG 与四张图标和整改前逐字节一致）；R02 `AthosMarkView` 改用 `shouldBreathe = breathes && !reduceMotion` 并 `onChange(of: shouldBreathe)`，策略 `AthosMarkMotionPolicy` 进 `WatchPolicy.swift`，`make watchcheck` 新增 8 项连续切换用例（178 项全过）；R03 AOD 非活跃改由外层 `ZStack.accessibilityElement(children: .ignore).accessibilityLabel("未录音")` 承担语义，设置页 `AthosMark()` 显式 `accessibilityHidden(true)`；R04 两份评审板拆分纯几何/真实场景样本，设置页样本改为 44×44pt 渐变底板 + 白色 28×16pt 1.8pt，待机样本含真实光晕，状态样本用状态色；R05 规范摘要更正对比度数据（设置页渐变最亮端 `#7087F7` 3.22:1，理论计算）并如实标注新旧对照未交付。**第二轮复审（`docs/design/athos-logo-redesign-review-round2.md`）**：R01/R04/R05 CLOSED，R02（减少动态效果）与 R03（无障碍）证据不足。补充整改：① 呼吸策略拆到 `Sources/UI/AthosMarkMotionPolicy.swift`；`AthosMarkView` 支持 `athosReduceMotionOverride` 环境键（生产默认 nil 用系统值），新增 `Sources/Debug/AthosMarkMotionProbe.swift`（`#if DEBUG`，`-uiScenario markMotionProbe`，5s 一段时间线切换 breathes/reduceMotion）。42mm 模拟器连续截屏 71 张（`evidence/motion-probe-scan.csv`）：0.76–5.41s 峰值 201↔235（≈0.86）呼吸 → 5.55–9.03s 4 个采样点恒 235（裁剪 MD5 一致，跨度 3.48s）→ 10.20s 为 234 后恢复呼吸（谷值 201 @12.06/15.26s，峰值 235 @12.94s）→ 15.56–23.71s 恒 235（8 个采样点 MD5 一致，跨度 8.15s）；另有 `evidence/mark-motion-probe.mov` 与 8 张代表截图。② AOD 非活跃外层容器加 `.accessibilityAddTraits(.isStaticText)`；用 macOS 宿主 `NSHostingView` 运行实际 `DimmedRecordingContent`/`AthosMarkView`/`AthosMark` 并通过 `AXUIElement` 导出元素树（`evidence/accessibility-tree.txt`）：AOD 非活跃仅 `AXStaticText value="未录音"`、活跃 `AXStaticText value="正在录音，5 分钟"`、装饰 `AthosMarkView` 与设置页同款 `.accessibilityHidden(true)` 链均无子元素。`make watchcheck` 178 项；手表 Debug/Release 与手机模拟器重建 `BUILD SUCCEEDED`。**第三轮复审（`docs/design/athos-logo-redesign-review-round3.md`）**：R02 CLOSED、R03-A/B CLOSED，仅剩 R03-C（手机设置页品牌卡运行期无障碍证据）。收尾整改：设置页品牌卡提取为 `Phone/UI/SettingsBrandCard.swift`（`SettingsView.brandCard` 直接使用）；`AthosTheme` 的覆盖环境键与读取改为 `#if DEBUG`，Release 只读系统 `accessibilityReduceMotion`（Release 二进制 `strings` 中 `athosReduceMotionOverride`/`AthosMarkMotionProbe`/`markMotionProbe` 计数 0）；无障碍宿主新增渲染实际 `SettingsBrandCard()`，AX 树显示 `Athos`、`v2.4.0`、说明文字、`本机处理`、既有 `lock.shield` 图标，Logo 无独立节点、`Athos` 仅出现一次（`evidence/accessibility-tree.txt`）；`make watchcheck` 178 项；手机 Debug 模拟器、手表 Debug/Release 模拟器重建均 `BUILD SUCCEEDED`（iPhone Release 构建及正式 Archive 仍未验证）。**最终确认复审（`docs/design/athos-logo-redesign-review-round4.md`）**：R03-C CLOSED、P3 采样记录 CLOSED、DEBUG 增强通过，结论 **PASS**（阻断项 0；仅余非阻断文档建议已按意见修正）。未验证项见规范 §8（A08 五人识别、真机 VoiceOver、真机系统设置切换、真机显示/AOD、主屏图标实拍、启动态截图、iPhone Release/Archive、独立字标、新旧页面级对照）。仍未做：A08 五人识别、真机 VoiceOver 朗读、真机系统设置切换录屏、真机显示。
+
+### 5.15 「只记答应的事」：转写后只提取明确承诺（设计 v1，2026-12-17）
+
+- **设计来源**：`docs/design/promise-extraction-design-v1.md`（Codex `consult.sh design` 输出）。产品口径：录音转成文字后只提取明确答应/自我提醒/改期；闲聊、提问、征询、含糊、否定、转述、假设、已完成、请求他人、单独「好/行」全部静默忽略，原话仍保留；不新增任何审批入口。
+- **判定规则（`Shared/Domain/PromiseParser.swift`、`CommitmentMerger.swift`）**：`PromiseIntent{commitment,selfReminder,reschedule,acknowledgement,question,proposal,tentative,request,negated,reported,conditional,completedStatement,unknown}` + `SubjectEvidence`。顺序：空白噪声 → 已知他人说话 → 纯确认词 → 转述 → 假设 → 已完成 → 否定 → 疑问 → 请求他人 → 提议/征询 → 保留语气 → 改期（必须解析出新日期，不要求事项名）→ 自我提醒 → 明确本人承担 → 保守忽略。动作必须完整可执行；无主语句忽略，同句后续子句可继承显式「我」，不跨句/跨段推断。合并：改期只作用于 `promisor.isMe && active && createdAt <= 原话时间 && updatedAt <= 原话时间` 的本人有效承诺；有事项名按相似度（0.60 阈值、一二名差 ≥0.15、对象冲突禁配），无事项名只取最近 10 分钟唯一符合条件承诺；目标 due 相同不增加改期次数；原话层去重仅规范化文本完全相同+重叠≥0.5；承诺层去重仅本人 `.active`，`done/dropped/superseded` 不阻止以后明确承担；**同一 `segmentFile` 来源中用户亲手移除（`.dropped`）的同一动作不再因重转恢复**。
+- **账本与兼容（`CommitmentLedger.swift`、`ExtractionRecord.swift`、`LinkProtocol.swift`）**：`ingestDetailed -> IngestResult` 返回全部子句 outcome；`setStatus` 仅本人 active→done/dropped/superseded；删 `confirm`；`snapshot` 带 `extractionPolicyVersion=1`、`ledgerSequence`。协议新增可选 `expectedUpdatedAt`、`commandID`；保留 `Action.confirm/drop/complete`，`.confirm` 仅可解码不执行。`SnapshotSequencePolicy` 忽略重复/乱序快照（毫秒时间戳对齐）。`correctDue` 用于完整稿纠正日期并保留原 UUID。`Commitment.revisions` / `historicalPending` 只作历史归档，旧 `needsConfirmation` 不进入业务列表、不回退、不激活、不计复盘。
+- **手表（`Sources/Link/WatchLedger.swift`、`Sources/UI/*`）**：`WatchLedger.ingest` 原子提交账本/版本/来源索引/提交序号，写盘失败整体回滚且不推送；`reconcileRevision` 仅在完整新稿且旧自动结论无其他支持、无更晚独立更新时撤销，日期纠正保留原 UUID；`perform` 提交前把来源索引标 `userOverridden`，同一来源重转不恢复。`apply(LinkCommand)`：`.confirm` 拒绝；`.complete/.drop` 仅本人 active 且 `expectedUpdatedAt`（按毫秒取整对齐）一致时执行，过期/重复/已处理忽略并回推快照；写盘失败回滚。界面只保留「接下来」分区与「完成」按钮，按已到期→有明确时间升序→无时间按创建倒序；详情保留原话/回听/「完成」/「不是我答应的」（危险确认框「移除这条承诺？」）；首页入口只统计本人 active「接下来 N 条」；空态文案按未录音/等转写/部分稿/无承诺/全部完成/保存失败/只读区分。
+- **手机（`Phone/Data/PromiseStore.swift`、`Phone/UI/PromiseHomeView.swift`、`ReviewView.swift`）**：首页筛选 `[全部][进行中][已完成]`（均只含本人有效承诺；`dropped/superseded/needsConfirmation` 不进默认列表）；badge 保留进行中/已完成/已改期/没定时间；active 操作「标记完成」「不是我答应的」，提交期间「正在同步」防重复，完成后只读原话/回听；`leftoverSection` 改名「还没完成」；`syncNote` 区分首次同步/新增/更新/等待手表；空态与首次成功说明一次性提示（不新增弹窗）；复盘只统计本人有效承诺，指标为本周答应、本周完成（含无截止时间）、答应时没定时间、后来改期（按真实 `.dueChanged`），旧待确认/对方请求/已移除/等待回应全部移出统计与建议。页面截图见 `docs/screenshots/promise-extraction/`。
+- **提醒事项自动同步（`Shared/Domain/ReminderSyncPolicy.swift`、`Phone/Services/ReminderWriter.swift`、`ReminderSyncCoordinator.swift`、`Phone/Data/AppSettings.swift`、`SettingsView.swift`）**：新增 `autoSyncCommitments` 默认关闭；用户主动开启才申请权限；首次开启/首次快照只建立基线，不补写历史。只写标题、截止时间与 `athos://promise/<uuid>` 来源标记；映射持久化 `commitmentID → identifier / lastFingerprint / state`。active 新增创建一次，改期更新原提醒，done 打勾，移除/被修订推翻时撤销 Athos 创建且未被用户改过的提醒；用户自行删除则不再重建；用户改过则保留并提示「系统提醒已修改，未自动移除」；失败不回滚承诺，文案「承诺已记录，未获得提醒事项权限」「承诺已记录，请先设置提醒事项列表」「承诺已记录，提醒事项同步失败」、成功「已同步到提醒事项」，提供轻量「重试」/「前往设置」。旧版本手表接入时手机提示「更新手表 App 后可使用新的承诺识别规则」。
+- **第一轮审查（`docs/design/promise-extraction-review-round1.md`）：REJECTED（5 P0 / 8 P1 / 5 P2）**。已按证据完成整改：
+  - **P0-01 修订撤销错误**：`WatchLedger.reconcileRevision` 增加前置门禁 `complete == true && gaps 为空 && hasContent`（空稿/缺口稿不撤销）；`ExtractionRecord.matches(textKey:start:end:)` 先要求时间重叠 ≥0.5，再比语义键，冲突（否定/问句/含「我」「你」/日期字符集合不同）直接 false，最后 bigram ≥0.80；新建 `.corrected` 决策。
+  - **P0-02 独立支持未关联**：`CommitmentMerger.MergeOutcome` 新增 `.supported(commitmentID:)`，`ExtractionRecord.Decision` 新增 `.supported`；`WatchLedger.record/apply` 与 `CommitmentLedger` 持久化支持索引；`clauses(of:)` 改为按句末标点分组后组内按连接词切（`sentenceClauseGroups`），`ingestDetailed` / 修订对账逐句组处理；`otherSupport` 支持跨段按语义键检索。
+  - **P0-03 历史批量导出 / 旧规则手表**：`LedgerSnapshot` 增 `ledgerID` 与 `acknowledgedCommandID`；`WatchLedger` 持久化 `ledgerID` 并随快照回传；`ReminderSyncEngine` 发现 `ledgerID` 变化即清空映射、重建基线、不删不建；`isEnabled` 条件包含 `extractionPolicyVersion >= 1`；`WatchLedger` 通过 `WatchLinkTransport` 协议可注入，`WatchLink` 显式实现。
+  - **P0-04 用户改过的提醒被删**：`ReminderSyncPolicy.fingerprint` 扩展为 标题|分钟到期|备注字节数+FNV-1a|URL|完成状态|闹钟摘要；`ReminderWriter.StoredReminder` 增 `notes/alarmSummary/url` 与 `fingerprint`；`ReminderSyncEngine` 在 `.update/.complete/.remove` 前校验 `owns`（`markerURL(for:)` 与 `RemoteItem.markerID/url` 一致）且 `lastFingerprint == remote.fingerprint`，不符记 `.userModified` 并提示「系统提醒已修改，未自动移除」。
+  - **P0-05 测试恒真 / 未编入 `WatchLedger`**：移除 promises 中恒真 R-A14/R-A15 断言；`Makefile watchcheck` 编译输入纳入 `Sources/Link/WatchLedger.swift`，`Tests/watch/main.swift` 用真实 `WatchLedger` 覆盖空稿、缺口、乱序对账、完成/移除保护、日期纠正、写失败回滚、幂等重发、端到端更新与旧指令。
+  - **P1-01～P1-06**：`PromiseParser` 收紧动作词（新增状态/感受排除 `isStateOrFeeling`、泛化称呼转述、`scopeExclusion(for:)` 整句排除转述/假设/疑问、`isOtherAddressingMe` 处理别人提醒/吩咐）；语义键去重；`suppressesResolvedSource/Piece` 覆盖同源已完成与已移除；`RevisionChange` 新增 `.dueCorrected`（不计 `rescheduleCount`）、`restoreDue`、`restoreSuperseded`；改期目标池过滤 `updatedAt <= 原话时间`、对象相关人冲突排除；「改一下」移出改期词表。
+  - **P1-07 跨端过期保护**：手表 `PromiseAnchor` 增 `updatedAt` 毫秒比较；`applyExternal` 对非本人 active、缺 `expectedUpdatedAt`（旧指令）且 `at + 0.5 < updatedAt`、目标不存在、毫秒不等一律拒绝并回推；`SnapshotApplyGate` 纯逻辑处理序列号/`ledgerID` 重置/回执匹配；手机 `PromiseStore` 持久化游标（`lastSequence/lastGeneratedAt/lastLedgerID`）并按动作给出 `syncNote`，回执缺失时仅在状态/updatedAt 变化时清理，超时给「同步超时，请重试」。
+  - **P1-08 提醒协调器**：新增 `Shared/Domain/ReminderSyncEngine.swift`（可命令行回归）与重写的 `Phone/Services/ReminderSyncCoordinator.swift`（只做 EventKit 适配）；`restore()` 解码失败/`ledgerID` 丢失→清映射并要求重建基线；`prepareRetry()` 重试 `.failed`；`runPass` 前后校验取消与开关，权限拒绝自动关闭开关并提示，查询失败不当作不存在，创建前按 marker 找回，保存失败给明确文案；`UserDefaultsReminderStateStore` 持久化映射/基线/ledgerID。
+  - **P2-01～P2-05**：`PromisesView` 用 `hasMyDoneHistory` 判断历史，空态优先新录音等待（`lastReceiptNewerThanTranscript`）；新增 `Shared/Domain/PromiseDayEmptyStatePolicy.swift` 区分等待转写/部分转写/完整无承诺/未录音；手机播放按钮接入真实 `AudioPlayback` 与 `AudioLibrary`，不可用时弹「无法播放」；手表详情加「回听原话请在 iPhone 上打开这条承诺。」；手机首页「不是我答应的」改用危险 `Alert` 确认，首页显示 `syncNote` 行；长期记忆与复盘改用 `store.validCommitments/validUtterances` 分开有效与归档，`leftoverSection` 严格 `createdAt < selected`。
+- **验证记录（Round 1 整改后）**：`make promises` 291 项全过（含 FIX13 提醒引擎崩溃恢复/幂等 7 项、FIX14 指纹 3 项、FIX15 模拟崩溃 4 项、FIX16 备注/闹钟/URL/完成/改期保护 4 项、FIX17 开关竞争 3 项、FIX18 引擎错误路径 9 项、FIX19/20 语义与改期边界、SnapshotApplyGate 9 项、P2-02 空态策略 5 项）；`make watchcheck` 202 项全过（含真实 `WatchLedger` 修订/恢复/写失败/幂等/端到端/旧指令用例与空态 P2-01 用例）；`make segmentcheck` 73 项、`make enginecheck` 14 项、`make gate` 全过。`xcodegen generate` 后手机模拟器（iPhone 17e）与手表模拟器（Apple Watch 42mm）`BUILD SUCCEEDED`；模拟器截图重新采集并归档 `docs/screenshots/promise-extraction/`（首页、演示数据、前一日、设置页、手表「答应了什么」、手表详情）。
+- **未验证/待复核**：真机 EventKit 完整链路（权限弹窗、系统提醒 App 内用户编辑/删除、重新授予权限）只在 `ReminderSyncEngine` 以替身 `ReminderSyncRemote` 验证，未在真机操作；真实 WatchConnectivity 跨端回执/ledgerID 重绑定未在两台真机实测；AOD/无障碍、大字号滚动与真实点按未实测；手表详情底部「回听」提示在 46mm 首屏折叠下方（代码路径已构建，滚动截图未单独归档）；真实中文长录音乐/方言对标定阈值（0.60/0.15/600s/10 分钟）未校准。
 
 ## 6. 当前验证状态
 
@@ -331,15 +546,21 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 |---|---|
 | 切片边界：静默不收片，满 600 秒才切 | `make gate` →「700 秒里只切一次」「切点在 600.02 秒」「静默产生 23 次收场事件」 |
 | 门控灵敏度 | 合成四组参数扫描 + `make gate` 全过 |
-| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 76 项全过） |
-| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 76 项（含 11 项时间线、11 项分类/记忆范围、3 项版本号一致性断言） |
-| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.2.6`（`make promises` PASS）；手机模拟器：首页底部与设置页底部 `Athos v2.2.6`、设置品牌卡 `v2.2.6`；手表模拟器主屏顶栏 `v2.2.6`；`make device` 手表目标 `BUILD SUCCEEDED` |
+| 录音引擎真实会话隔离（第四轮） | `make enginecheck` → 14 项全过（真实 `AudioCaptureEngine` + `writerQueue`，macOS + `AVAudioSession` 替身：三轮 token 互异、旧会话 `onEvent`/`onError` 与轮换回调不再投递、5 秒切片轮换结算 `[5.0, 1.52]`、保存失败注入 `nothingWritten`）。**第五轮指出**：旧 token 缓冲在 `process()` 入口即被拒，「旧写盘任务被拒」的断言恒真；已入队旧写盘闭包与「新会话启动后旧 `onSegment`」仍未实际验证 |
+| 段落聚段 + 拆句 | `make promises` 13 项聚段/拆句用例（共 141 项全过） |
+| 承诺抽取 / 合并 / 改期 / 周复盘 | `make promises` 141 项（含 11 项时间线、11 项分类/记忆范围、23 项完整转写审计/合并/协议、24 项第一轮审查整改回归、5 项第二轮整改回归（原始 result 截断、失败窗优先 partial、未核对、历史确认）、13 项第三轮/第四轮整改回归（反向否定保留、短活动零覆盖、数字语义规范化、连接词时间分摊、无文字/无区间/空文字审计边界、派生子句分摊、旧账本归一化、updatedAt 不回退、否定词新稿保留）、3 项版本号一致性断言） |
+| 完整转写审计与缺口补转（纯逻辑） | `make promises` 全部通过（141 项）：原 23 项（嵌套时间戳 `end` 取并集、乱序稳定排序、区间运算、尾部静默、只识别开头检出 `[3.35, 500]` 缺口、中间缺口、全静默、短气口、重复识别覆盖率 ≤1、全零样本、1s 正弦活动 `[1.8, 3.2]`（±0.05s 精确边界）、合并去重/保留更完整文本、旧版/新版 `TranscriptEnvelope` 编解码、`normalized`）+ 第一轮整改 24 项 + 第二轮整改 5 项（60s result 先截断再拆句、无活动出字且有失败窗→partial、无失败窗→unverified、09:00「好」不激活 11:00 待确认事项）+ 第三轮/第四轮整改 13 项；**设备端补转/修订运行未验证** |
+| 双端版本号 | `AppVersion.current == project.yml MARKETING_VERSION == 2.4.0`（`make promises` PASS，输出 `v2.4.0`）；Release Info.plist `2.4.0` / build `2`；2.4.0 界面截图见 `docs/screenshots/v2.4.0-watch/` |
 | 「时光」时间线布局 | 手机模拟器（iPhone 17e，`-seedDemo`）截图：浅色 / 深色首页（5 条事件：工作×3 + 生活×1 + 学习×1）、下滚到「当日事件 + 还没结束 + 版本脚注」；卡片展开与操作未点过（无点击接口） |
 | 设置页布局 | 模拟器 `-seedDemo -openSettings` 截图：品牌卡、分段（本机/系统）、本地模型、自动转写、记忆范围、长期记忆、确认后写提醒；开关的真实联动只经过了编译与代码路径，未在模拟器里点过 |
 | 手表黑色 logo 界面 | 模拟器截图：待机（Tap to start recording / Audio stays on your Watch）、`-recordingUI`（发光标记 + Recording... + 00:05 + Swipe up for sync）、`-dimmed -recordingUI`（纯黑单点）；上滑同步与轻点启停未在模拟器点击 |
+| 手表端 v2.4.0 界面（第四轮整改后） | `docs/screenshots/v2.4.0-watch/` 共 108 张：38 个 `-uiScenario` 场景 × 42mm/46mm（76，含 `overflowCombo`）+ 6 个 AOD 场景 × 2 尺寸（12）+ 实时实跑 12 张（`live`、`live-dimmed`、`live-openpromises-dimmed`、`live-library-while-writing`、`live-saved`、`live-save-failure`、`live-partial-save-failure`、`live-marker-failure`、`live-recording`、`openpromises`、`opensegments`、`46-live`）+ 最大字号滚动 8 张（`overflowCombo-mid/-bottom`、`overflowCombo-titleEnd`、`overflowCombo-dateCenter` 及 46mm 同款；其中 `titleEnd`/`dateCenter` 来自 DEBUG 预览 `railPreview` 的 `ScrollView` 复制外层，共用 `PromiseCardRow`，非正式 `List` 页）。模拟器命令行无点击接口，未做实际点按；承诺锚点、转写提示、删除保护、写入失败分类、会话身份序列、真实引擎队列、保存反馈优先级与结构化标题、发送/清理资格与回执裁决、删除确认由 `make watchcheck`（170 项）、`make segmentcheck`（73 项）、`make enginecheck`（14 项）与场景/实跑截图覆盖 |
+| 品牌标记与图标重设计（2026-12-17） | `make icon` 通过，连续两次生成哈希一致；四张 1024 资产像素与规范逐值一致（Tinted 非灰像素 0）；`make gen` 后新几何文件进入工程；手表模拟器 Debug / Release、手机模拟器 `AthosPhone` 均 `BUILD SUCCEEDED`；`promises` 141 / `watchcheck` 178 / `segmentcheck` 73 / `enginecheck` 14 / `gate` 全过；SVG 与四张 1024 图标经 R01 重构后与整改前逐字节一致；42mm/46mm 截图 `docs/brand/athos-reflection/screenshots/`（idle / listening / recording / interrupted / idle-dimmed / listening-dimmed）与手机 `phone-settings.png`。**未做**：A08 五人无提示识别测试、真机实显、手表/手机主屏图标实拍。 |
+| 手表端 v2.4.0 构建（第四轮整改后） | `make watchcheck` 170 项全过；`make segmentcheck` 73 项全过；`make enginecheck` 14 项全过；`make promises` 141 项全过（版本号 2.4.0）；`make gate` 全过；手表模拟器 Debug `BUILD SUCCEEDED`；手表 `generic/platform=watchOS` Release `BUILD SUCCEEDED`（Info.plist 2.4.0 / build 2，产物 `strings` 无 `uiScenario`/`PreviewScenarioRoot`/`WatchPreviewData`/`simulateWriteFailure*`/`simulateMarkerFailure`/`simulateRecoveryMarkerFailure`/`simulateSidecarFailure`/`simulateMarkerRemovalFailure`/`simulateUnreadableAudio`/`uiScrollBottom`/`uiScrollRail`/`uiScrollCardCenter`/`runSyntheticPass`/`onSyntheticFinished`/`linkProbe`）；`tools/build-phone.sh`（iOS 模拟器）`BUILD SUCCEEDED` |
 | 真机 10 分钟转写质量 | 2026-12-15 iPhone 15 Pro Max 真机：旧路径 600s 片只出 1 句乱码（覆盖 374.9s）；新路径 `AudioNormalizer + SpeechAnalyzer` 31 条结果 → 16 段，覆盖 386.8s（该片 387s 后无人声，whisper 核对一致） |
 | 手机传输进度卡片布局 | 模拟器 `-showAudio -fakeTransfer` / `-fakeQueued` 截图（数据为手写，不代表真实传输） |
 | 两端编译 | `make device`、`make phone` 均 `BUILD SUCCEEDED` |
+| Release 构建（N09 调试注入排除） | `xcodebuild -project AthosWatch.xcodeproj -scheme AthosPhone -destination 'generic/platform=iOS Simulator' -derivedDataPath build-release-check -configuration Release CODE_SIGNING_ALLOWED=NO build` → `** BUILD SUCCEEDED **`（exit 0）；`build-release-check/Build/Products/Release-iphonesimulator/Athos.app/Athos` 中 `strings` 无注入话术、`nm` 无 `injectKnownLines`。手表 Release 同命令（`-scheme AthosWatch -destination 'generic/platform=watchOS' -derivedDataPath build-release-watch`）也 `BUILD SUCCEEDED` |
 | 手表画面 | 模拟器截屏：前台大圆球 + 电平短棒（说话约 10px 长棒、静默缩成点，2026-12-15 实测两帧对比）；`-dimmed` 下纯黑底 + 单个 6px 点；待机布局无溢出 |
 | 手表→手机→手表 全链路（模拟器，**仅字典通道 ≤56KB**） | `-synthetic -syntheticSeconds 40 -chunk 12` → 3 次 rotate，产物 12.0s / 12.0s / 4.0s，手机落盘后回执，手表删除；2026-12-14 又用 42KB 真实语音复验，1 秒内完成交付→收下→回执→删除 |
 | 后台会话准入键 | 真机日志：报错由「缺 plist 键」变为「App 必须 active」，证明键已生效 |
@@ -382,12 +603,12 @@ complication（见 §8-D）。另外：`physical-therapy` 后台会话下 App �
 
 按「会不会悄悄丢数据」排序。
 
-1. **长音频被识别引擎截断（风险最高，未证实）。**
+1. **长音频被识别引擎截断导致内容缺失（v2.3.0 已加检测与局部补转，设备端运行未验证）。**
    `SFSpeechRecognizer` 对单次请求的音频时长有上限，不同系统版本/引擎（on-device vs server）
-   不同。若 10 分钟片只识别出前一两分钟，用户看到的是「前面有任务、后面全空」，
-   不查日志根本看不出原因。检测已埋：片长 > 60s 且最后一段结束时间 < 片长的 80%，
-   会写 `手机：注意 转写覆盖只到 …`。
-   **处置**：先测（§8-B），确认真截断再加「切分 + 偏移合并」。
+   不同。v2.3.0 起两条转写路径都会用 `TranscriptAuditor` 对照语音活动区间检查缺口，并按缺口
+   局部补转后合并（§5.12）；补转仍失败时保留部分稿并在手机详情页标橙色「部分转写」+ 缺口
+   时间列表，不再静默当成完整稿。**未验证项**：缺口补转的真实执行、`SpeechAnalyzer` 在大
+   静默片上的门限是否漏检/误报，需要在真 iPhone 上用 §8-B 的离线片实跑一次。
 
 2. **段落规则未用真实 10 分钟转写结果校准。** 现在的 2.0 秒 / 3 句 / 140 字是按单句
    构造用例定的。真实中文长转写里的停顿分布不一样，可能出现「一段太长」或「切太碎」。
@@ -520,24 +741,38 @@ xcrun devicectl device copy from \
 
 ---
 
-## 9.5 版本号（双端一致）
+## 9.5 版本号（日期 + 时间戳，双端一致）
 
-- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`（当前 `2.2.6`），
-  展示用 `AppVersion.display`（`v2.2.6`）。两个 target 都编 `Shared`，所以手机端与手
-  表端界面上的版本号必然相同，不可能一边新一边旧。
+- **规则（`HHssyyMMdd`，10 位数字）**：由 `Shared/Domain/VersionStamp.swift` 实现，
+  `VersionStampGenerator.next(at:issued:)` / `next(at:previous:)` 生成，`AppVersion.current`
+    与 `project.yml` `MARKETING_VERSION` 保存当前值（当前 `1900261217`，即 2026-12-17 19 时首版；本版接入本机语义模型 Qwen3-4B，此前 17 时为 `1701261217`）。
+  - `HH`：生成版本的小时（24 小时制，00–23；`09` 即上午 9 点）；
+  - `ss`：该小时内的版本序号（00–99）：该小时第一版 `00`，第二版 `01`、第三版 `02`……
+    同一小时多个版本依次递增；跨小时（含跨天）重新从 `00` 开始；
+  - `yyMMdd`：两位年 + 两位月 + 两位日。
+  - 示例：`0900261217` = 2026-12-17 09 时第一版；同小时再发版为 `0901261217`、`0902261217`。
+    顺序按用户示例实现为**时间戳（`HHss`）在前、日期（`yyMMdd`）在后**。
+  - 每小时最多 100 个版本（`00`–`99`）；用尽后生成抛 `VersionStampError.hourlySequenceExhausted`，
+    不自动进位污染小时位。
+  - `issued` 传入该小时已发布的版本（顺序无关，非法值忽略），取同「日期+小时」槽位最大序号 +1；
+    未发过则从 `00` 起。`AppVersion.display` 展示为 `v1900261217`。
+- **界面唯一来源**：`Shared/Domain/AppVersion.swift` → `AppVersion.current`，展示用
+  `AppVersion.display`（带 `v` 前缀）。两个 target 都编 `Shared`，所以手机端与手表端界面上的
+  版本号必然相同，不可能一边新一边旧。
 - **系统层面**（设置 → 通用 → 关于本机、`Info.plist` 的 `CFBundleShortVersionString`）
   由 `project.yml` 的 `settings.base.MARKETING_VERSION` 经 `$(MARKETING_VERSION)` 注入两端；
   `CURRENT_PROJECT_VERSION` 同理给 `CFBundleVersion`。
 - **发版规矩：任意一端有功能改动就要做**（不要只改一端）：
-  1. 改 `AppVersion.current`；
+  1. 用 `VersionStampGenerator.next(at:previous: AppVersion.current)` 算出新版本号，改 `AppVersion.current`；
   2. 改 `project.yml` 的 `MARKETING_VERSION` 为同一个字符串；
-  3. `make promises`（最后 3 项断言 `project.yml` 里只有一处 `MARKETING_VERSION` 且与
-     `AppVersion.current` 相等；忘了第 2 步会红）；
+  3. `make promises`（最后断言 `project.yml` 里只有一处 `MARKETING_VERSION` 且与
+     `AppVersion.current` 相等，并覆盖版本号示例、同小时递增、跨小时归零、序号耗尽与非法值；
+     忘了第 2 步会红）；
   4. `make gen`（或 `make phone` / `make device` / `redeploy.sh`）重新生成两端 `Info.plist`；
-  5. 双端都重装，确认界面上是同一个 `vX.Y.Z`。
-- **展示位置**（都带可访问性标签「Athos 版本 X.Y.Z」）：
-  - 手机：首页（时间线）底部居中 `Athos v2.2.6`；设置页底部与品牌卡；录音页日历/当日列表下方居中。
-  - 手表：主屏顶栏（两个入口右侧，7pt，`v2.2.6`）；承诺页蓝牙状态行末尾；
+  5. 双端都重装，确认界面上是同一个 `v1900261217`。
+- **展示位置**（都带可访问性标签「Athos 版本 X」）：
+  - 手机：首页（时间线）底部居中 `Athos v1900261217`；设置页底部与品牌卡；录音页日历/当日列表下方居中。
+  - 手表：主屏顶栏（两个入口右侧，7pt，`v1900261217`）；承诺页蓝牙状态行末尾；
     录音页顶部统计行右侧。息屏态（`-dimmed`）不显示版本号——那一屏只留一个点。
 
 ---
@@ -596,4 +831,156 @@ xcrun devicectl device copy from \
 | `docs/DEVICE-CHECKLIST.md` | 真机验收清单，⑦ 节已按 v2.2.0 更新，可直接用 |
 | `docs/WATCH-PAIRING.md` | 手表配对与隧道排查，9.5 节是实测成功路径 |
 | `docs/recording-to-todo.md` | 早期可行性分析（哪些路走不通），结论仍成立 |
+| `docs/design/asr-topic-final-design-v2.md` | ASR V2 目标态设计（Codex）；实现进度见 §13 |
 | `docs/ICON-V2.md` | 图标，与功能无关 |
+
+---
+
+## 13. 话题时间线（ASR V2 第一稿，2026-12-17）
+
+目标（用户确认的 V2 方向）：录音按**真实聊天话题**分类，每段转写内容尽量准确；按话题提炼标题与摘要，**只有存在待办项的话题才单独罗列待办**；App 不再按「10 分钟音频文件」分段，而是展示完整话题时间线。
+
+- **设计文档**：`docs/design/asr-topic-final-design-v2.md`（Codex 目标态方案：Qwen3-ASR-0.6B + ForcedAligner + SenseVoice 复核 + Qwen3-4B 端侧语义 + 声纹本人识别 + 手机主账本；第一稿只落地其中的时间线/话题派生层与可替换引擎骨架，未上全新 ASR/声纹模型）。
+- **派生领域层（`Shared/Domain/`，纯 Swift，可跑 `make topiccheck`）**：
+  - `ConversationTimeline.swift`：`MediaTimeSpan` 媒体时间→墙上时间映射（静默暂停不写盘造成的媒体时间 ≠ 实际时间；句首按 `offset >= mediaStart && offset < mediaEnd` 精确归属、边界归后一段起点，仅最后终点 ±0.001 归最后一段 `wallEnd`；新增 `wallEndTime(forMediaOffset:duration:)`：句尾恰在段终点归该段 `wallEnd`、落在静默空洞按时间定位到已结束段的 `wallEnd`、无 timeline 时退回 `wallTime + duration` 并标 `isTimeEstimated`；负起点/重叠/溢出/墙上时间倒退的 span 在构造时过滤）；`AssembledSession` 按 `sessionID` 聚合、按 `sequence` 排序并提供 `wallTime/wallEndTime(segmentID:mediaOffset:duration:)`；会话完整性 `integrity(of:)`/`missingSequences` 报告缺片（含缺首片）、重复片序、负序、缺 sequence、超大跨度/溢出，旧协议每片独立 `legacy-` 会话且时间标记估算。领域层已实现；生产路径 `TopicStore` 已调用 `assemble` 并把完整性状态传给模型/界面，但手表采集端是否真实产出 `sessionID/sequence/timelineSpans` 尚未实机验证。
+  - `TopicDigest.swift`：`TranscriptSentence`（ID = `段ID#r<revision>#句序号`，**仅在同一转写版本内稳定**；重转 revision 变化会让指纹失配并隐藏旧摘要；含 `wallEndTime/isEndTimeEstimated/timeZoneID/speaker`）；`TopicDigestDraft` + `TopicDigestValidator`（算法版本 2；全部句子恰好覆盖一次或显式 ignored；允许全部寒暄的合法空话题；话题必须连续，不能跳开别的话题拼 A-B-A；待办必须有非空正文、证据句同话题且经 `TopicEvidenceGuard` 校验语义：否定/未确定/撤回/已完成/疑问不能生成待办，生产 `speaker` 未知时要求第一人称「我/咱」支持；待办/期限里的数字（`15` 不等于 `5`）与时间表达（`周五` 与 `下周五` 不等）必须在原话出现，标题/摘要不得出现原话没有的数字或时间，且待办双字词须与原话有共同表述）；`TopicDigestPrompt`（模型只看到每次输入从 S1 开始的短编号，服务层映射回真实 ID；系统指令、完整性提示、重试反馈与预留输出全部计入预算；输入行完整 `yyyy-MM-dd HH:mm:ss` 并列出采集时区、相对时间按采集时区解释；严格顶层 JSON 对象提取，顶层数组/多对象拒绝）；`TopicDigestService.organize`（入口预检重复 ID/非法偏移/非有限时间与时间倒退；按当前估算的请求预算（原话行 + 系统指令 + 预留输出/反馈 + 完整性提示；跨天上下文与核定草稿尚未计入，X07）3200 字、40 句切重叠窗口（重叠 2 句）→ 逐窗调用/校验（失败反馈用窗口内 S 编号，最多 3 次）→ 跨窗合并：唯一命中才合并且后窗标题/摘要优先、相同正文待办合并证据并更新期限（正文改写/取消期限/撤回仍依赖最终核定，N03 未完全关闭），命中多个已有话题视为边界争议不合并；存在跨窗话题或边界争议时把初步结果交模型做最终语义核定（全量输入不超 3600 字时整篇核定，否则按跨窗话题分组核定；X01 已修复分组核定残留旧话题的确定性错误，测试覆盖强制分组时每句恰好覆盖一次；核定失败且边界争议时保留拆分结果并在 `reviewNotes` 说明）；输出超预算抛 `outputBudgetExceeded` 不静默截断（全量合并后的最终校验尚未再查预算）；`ConversationDigest` 带模型 ID、算法版本、`sessionStatusFingerprint`、`reviewNotes`、`contextFingerprint`；`isStale(for:sessionStatusFingerprint:contextFingerprint:)` 原话指纹、算法版本、会话完整性或跨天上下文指纹任一变化即过期）。指纹为 FNV-1a。
+  - `TopicTimeline.swift`：`TopicDaySnapshot`（含 `completenessNotes` 会话完整性提示、`reviewNotes` 复核提示）/ `TopicDisplayItem` / `TopicTimelineLayout.snapshot`；`TopicDisplayItem.showsActionSection` 仅当 `actionItems` 非空为真；原话指纹、算法版本或会话完整性指纹不一致时整天空快照标 `isStale`（不展示旧摘要与待办，保留 `reviewNotes`），缺句话题跳过。
+  - `SegmentDescriptor` 新增可选 `sessionID/sequence/wallEndedAt/timelineSpans/timeZoneID/schemaVersion`（旧文件解码为 nil 兼容）；`Speaker` 改为 public。
+- **手机端**：
+  - `Phone/Data/TopicStore.swift`：把 `AudioLibrary.Item` 转成带媒体/墙上定位的句子（`speaker: .unknown`，`timeZoneID` 取 sidecar）；**按句子映射后的墙上时间分日**（23:57–00:07 跨午夜录音的句子归真正说话那天）；按会话聚合生成带会话归属的缺片/重复/旧协议提示（`TopicSessionStatus.note`）传给模型与界面，完整性指纹写入 digest；同一会话跨天时把其他日期的同会话句子整理成只读上下文经「补充要求」注入模型（要求不为这些上下文生成当日话题、不改当日编号与覆盖范围）；持久化 `conversation-topics-v2.json`（写失败回滚内存并提示；损坏时尝试备份到 `.corrupt-*`/`.recovery-*` 并只读，备份失败如实提示不覆盖历史；提供 `resetCorruptStore()` 备份原文件后清空重建，失败再置只读）；`schemaVersion/sourceDigest/recordReplaced` 变化即重建该录音句子（同 ID 内容替换后旧句子/旧摘要立即失效）；按项签名缓存 + 日期版本号 `dayVersions` 只重建受影响日期；某天无句子时清理该天遗留 digest（保存失败回滚，R02-B）；自动整理单飞循环：无论成功或失败退出前都重新同步索引并检查「等待重跑或输入版本变化」→ 继续循环（R03-A），整理某日不会消耗其他日期的变更（R03-B）；模型不可用时只刷新句子标记过期、不记自动失败，恢复可用（回前台 `refresh()` 重新调度）时对缺失或过期日期自动补整理（R03-C）；`organize` 不清空全局 `lastError`（R04）；提供 `hasPendingTranscription/hasFailedTranscription/hasUnfinishedTranscription/hasPartialTranscription` 供界面区分提示；演示模式仅由 `-seedTopicDemo` 开启，完全隔离真实存储/真实录音库/整理，仅内存演示 3 个话题（`-uiScenario topics` 不触发演示，空库时展示真实空态）。
+  - `Phone/UI/TopicTimelineView.swift`：**默认首屏「话题」Tab**（`RootTabView` 4 个 Tab：话题 / 答应了什么 / 录音 / 复盘；`-showAudio`→录音、`-showReview`→复盘、`-showPromises`→答应了什么）。按天展示话题卡片：时间范围、时长、说话人、标题、摘要；有待办才显示「待办 N 项」区（含 `deadlineText`）；展开可看逐句原话（说话人/时间/文本）并点击回听（`AudioPlayback` 定位 `audioOffset`，文件缺失/演示数据给提示）；状态区分：整理中 / 失败重试（附旧快照说明；失败卡与整理中卡独立显示）/ 旧摘要过期只显示重新整理卡 / 只读存储恢复卡（备份并重建）/ 空态区分无可用日期、等待转写、转写失败、模型不可用（保留转写与回听，说明恢复方式）/ 部分转写待整理；已有快照时也显示会话完整性、复核提示及「仍在等待转写 / 转写失败 / 存在识别缺口 / 部分转写」提示；不再订阅 `AudioLibrary.shared`（由 `onAppear` 与回前台 `refresh()` 驱动刷新与补偿整理）。DEBUG `-scrollToTopic <n>`、`-expandFirstTopic` 仅用于截图定位。
+  - `Phone/Services/WhisperTranscription.swift`：本机长录音转写引擎改为 **WhisperKit + Whisper large-v3（`large-v3-v20240930_626MB`，Core ML 端侧）**，首次下载约 620MB 到 `Application Support/WhisperKit`，之后离线；结果层做繁→简与半角→中文标点规整。**注意：不要用 `DecodingOptions.promptTokens` 强行要求简体**——实测会破坏时间戳（8.5s 音频词时间被压到 2.4s，审计失真），已改为结果层规整。**词级审计与质量（R09）**：segment 起止必须有限、非负、`end > start` 且不超 `音频时长 + 0.25s`；词级 start/end 必须有限且 `start >= lastEnd - 0.001`，乱序/越界词直接剔除，不计入覆盖也不作后续基准；低置信度（`probability < 0.35`）计入 `lowConfidenceRatio`；产出 `RecognitionQuality{hasReliableWordTiming, invalidWordCount, outOfOrderWordCount, lowConfidenceRatio, requiresSecondaryRecognition}`——无有效词时间、存在无效/乱序词或低置信度占比 > 0.4 时 `requiresSecondaryRecognition = true`，需 Apple 端侧二次补核（不再只写日志）。`LocalTranscriber` 在多个候选间按「完整且无需补核 > 可靠词时间 > 异常更少 > 覆盖率 > 低置信度更少 > 字数」比较；需补核时保留候选并继续尝试 Apple 端侧；Apple 补核仍不可用时 `PhoneLink` 不把该段标为完整（落盘/回传/日志统一使用同一最终完整度；补核链路的运行证据仍缺）。**缓存完整性（R10）**：每个模型目录校验 `config.json` 与三个 `.mlmodelc` 的 `model.mil/weights/weight.bin/coremldata.bin` 均为非空常规文件；存在 `athos-model-manifest.json` 时必须可解码、variant/repo 匹配且清单文件大小与磁盘一致，清单损坏判 `.damaged`；无清单但必需文件齐全视为旧缓存补写清单后迁移；枚举缓存只按 `repo/<目录名>` 一级目录（不依赖 `AudioEncoder.mlmodelc`）；仅对疑似缓存损坏的错误隔离（内存不足/中断/超时等临时错误直接报错），隔离移到 `Quarantine/<name>-<ts>`，隔离失败写 `athos-cache-damaged.marker` 排除原目录；下载先到 `Staging-<ts>`，完整校验后才移入规范目录（同名已存在则改名 `recovered-<ts>-<variant>`，移动失败写 `athos.whisper.stagingModelPath` 下次直接用），切换后再校验。已知：TTS 同音字「试点名单→是点名单」「付款周期→付款周七」仍存在，真实人声未验证；`large-v3_947MB` 质量更差已弃用。`LocalTranscriber` 在「本机转写」模式优先走 WhisperKit，失败/下载不可用时回退 Apple 端侧识别；只有 Apple 兜底路径才请求系统语音授权（WhisperKit 不需要；若已有 WhisperKit 候选且 Apple 未授权则返回候选）。`AudioLibrary.engineLabel` 新增 `whisperkit-large-v3 → WhisperKit 本机识别`；设置页文案已收敛为说明性表述（不再宣称相对 Apple 普遍更准）。
+  - `Phone/Services/FoundationModelsTopicClient.swift`：语义整理客户端（iOS 26 `FoundationModels` 本机模型）；`TopicModelProvider` 统一可用性判断与不可用文案。本机 macOS 实测 `unavailable(deviceNotEligible)`，模拟器不可用，因此截图使用演示话题。
+  - `Phone/Data/AppSettings.swift` / `AudioLibrary.swift` / `Phone/Services/PhoneLink.swift`：转写模式文案与引擎标签随 WhisperKit 更新；`AudioLibrary` 读取 sidecar 的 `schemaVersion/sourceDigest`，用源文件指纹（`TranscriptFingerprint.file`）判断已存转写是否仍对应同一音频——内容被替换即 `recordReplaced`、旧转写不再展示并重新转写，旧记录无 `sourceDigest` 时保守视为仍有效；`PhoneLink` 在重复投递/已转写提前返回分支也先合并保存 sidecar 再补发落地回执（R01-A）；`mergeSidecar` 仅当新值非空/有效（`wallEndedAt >= startedAt - 0.5`、`timelineSpans` 能构造非空 `ConversationTimeline`、`timeZoneID` 合法、`schemaVersion > 0` 等）才覆盖，同 ID 但 `digest` 不同不继承旧映射（R01-B）；`writeSidecar` 失败记 `lastSidecarError`/日志且**不发落地回执**（手表保留原件，R01-C）；主接收路径 sidecar 保存失败同样不发回执。
+- **验证证据（2026-12-17，含 Round 2 整改后 Round 3 复跑；证据等级见 §13.2）**：
+  - `make topiccheck` **113 项全过**（原 49 + Round 1 回归 37 + Round 2 回归 27：跨静默句尾/边界归属/墙上时间倒退 span、跨窗重复 ID/时间倒退/顶层数组拒绝、输出预算不截断、重试反馈短编号、跨窗最终语义核定与边界争议不合并不丢证据、否定/已完成/疑问/混合语义/数字与期限匹配、会话完整性指纹与提示压缩等）；`make promises` **303 项全过**；`make watchcheck` **202 项全过**；`make enginecheck` **14 项全过**；`make segmentcheck` **73 项全过**；`make gate` 通过。
+  - 手机模拟器（iPhone 17e，iOS 27.2）带 WhisperKit 包 `xcodebuild` **BUILD SUCCEEDED**（需 `-skipPackagePluginValidation -skipMacroValidation ENABLE_USER_SCRIPT_SANDBOXING=NO -IDEPackageSupportDisableManifestSandbox=YES`；改 `project.yml` 或新增源文件后先 `xcodegen generate`；产物为 `build-phone-v2/Build/Products/Debug-iphonesimulator/Athos.app`）；Round 3 收尾（`PhoneLink` 重复投递分支与 `TopicStore` 演示开关调整）后再次 BUILD SUCCEEDED 并重装模拟器。
+  - WhisperKit 模拟器实跑（DEBUG `-whisperProbe <Documents/Probe 下文件名>`，输出 `Documents/whisper-probe.txt`）：改造后复测 20s 两段 TTS 仍 `complete=complete gaps=0`，2 句时间 `1.38+8.42`、`12.46+7.24`；Round 2 缓存/质量审计重写后再测 `topic-test2.m4a`，日志显示从缓存目录加载 `whisperkit-large-v3-v20240930_626MB`，输出同上。审计覆盖按新规则 100%（只能说明现有规则下词级时间覆盖充分，**不能证明文字准确率 100%**）。TTS 已知同音字错误：「试点名单→是点名单」「付款周期→付款周七」；另测 `large-v3_947MB` 时标点全丢且整段并成一句，已弃用。真实中文多人对话/真实人声尚未对照验收。
+  - 截图（已用最终构建重拍）：`docs/screenshots/v2-topics-first-draft/01-topics-home.png`（话题首页：演示模式提示、3 个话题、3 条待办）、`02-topic-expanded-sentences.png`（展开原话+回听入口）、`03-topic-no-action.png`（第三个话题无待办 → 不显示待办区）、`04-empty-state.png`（无演示参数的真实空态，`-uiScenario topics` 不再触发演示）。截图使用内存演示数据，非真实录音整理。
+- **未完成 / 风险**：
+  - ① 真实端侧语义整理未端到端验证：本机 macOS 与模拟器 `FoundationModels` 均不可用（`deviceNotEligible`）；Qwen3-4B/MLX 已于 2026-12-17 接入（见 §13.4），真机干净样例 smoke 通过，但**真实整日转写的话题整理仍未通过语义校验**（4B 模型在句子划分与待办证据上反复失败），因此第一稿仍未验收。
+  - ② 说话人分离/本人声纹未接入，`TopicStore.makeSentences` 中 `speaker` 暂为 `.unknown`（演示数据除外）；语义保护因此更保守（未知说话人时必须出现第一人称「我/咱」支持才生成待办），可能漏掉真实本人承诺，且多人对话中的责任归属仍未经真实样本核对。
+  - ③ WhisperKit 词级审计、`RecognitionQuality` 与候选质量比较已实现并模拟器复测，但真实人声准确率、回听定位与实际词时间一致性未人工对照；低置信度触发 Apple 补核、以及补核仍不可用时不标完整，目前只有逻辑/编译验证，未在模拟器或真机产出可核对证据；`R15` 性能优化仅做到按项签名缓存 + 日期版本号 + 受影响日期重建，主线程上的音频/繁简转换、全库扫描（每轮自动整理仍扫描全库）与大列表懒加载未系统压测；`R16–R21`（P2 建议，R17 建议提为 P1）未处理。
+  - ④ 自动整理触发依赖模型可用；缺失/重复/旧协议提示进入模型与界面，但 **WatchLink 实际构造的发送对象目前不携带 `sessionID/sequence/timelineSpans/wallEndedAt/timeZoneID/schemaVersion`（Round 3 X02，录制端也未生成这些字段），真机 V2 元数据链路尚未成立**；跨天索引按手机当前时区划分日期（产品口径待定，R08）；同一会话跨天上下文已注入模型提示，其指纹已进入 `ConversationDigest` 过期判定与日期版本（X04 本轮修复），但真机跨天整理未验证。
+  - ⑤ 删除录音后旧 digest 不再展示（快照按最新句子重建，无句子日期清空遗留 digest 并保存），同 ID 内容替换靠源文件指纹判 `recordReplaced`；但新增/删除/替换/重转的并发与落盘失败路径目前主要靠领域单测 + 代码审阅 + 模拟器冒烟，**iOS 侧 `AudioLibrary`/`PhoneLink`/`TopicStore`/`WhisperTranscription`/`LocalTranscriber` 尚无自动化单测或故障注入测试**（Round 2 报告第 6.1 节建议的依赖注入测试留待下轮），未做真机故障注入验证。
+  - ⑥ 新增文件与改动均未提交、未推送（用户未授权提交）。
+
+### 13.1 Round 1 审查整改记录（2026-12-17）
+
+Codex Round 1 独立审查结论为「需整改」（阻断 P0 5 项 / 应修 P1 10 项 / 建议 P2 6 项，报告归档于 `docs/design/asr-topic-first-draft-review-round1.md`）。本轮整改：
+
+- **R01 重转/接收覆盖 sidecar**：`SegmentDescriptor` 基础字段改 `var`；新增 `AudioLibrary.readSidecar/mergeSidecar`；`PhoneLink.accept` 与 `retranscribe` 合并已有 sidecar 保留 `sessionID/sequence/timelineSpans/wallEndedAt/timeZoneID/schemaVersion/digest`，新消息非空字段覆盖。
+- **R02 旧摘要/待办错位或残留**：句子 ID 绑定 `#r<revision>`；原话指纹变化或算法版本变化 `isStale` → 快照整天空、隐藏旧摘要与待办；缺句话题整条跳过；删除/重转后录音库变化触发过期日期自动重整理（模型可用时）。
+- **R03 自动整理竞争**：`organizeTasks` 单飞 + `needsReorganize` 待重跑；模型返回后重新同步索引并比对指纹，输入变化则丢弃旧结果用最新输入重跑。
+- **R04 保存失败仍报成功**：`storeDigest` 返回 `Bool`，仅落盘成功才 `.ready`；失败回滚内存并显示具体原因；损坏记录备份失败如实提示并只读。
+- **R05 真实语义整理闭环**：未接入 Qwen3（本轮不强制），但补齐服务层：短编号 `S1…Sn` 映射真实 ID；输入字符/句数预算 + 重叠窗口 + 跨窗同话题合并；输出标题/摘要/待办上限截断；解析/校验失败带问题说明有限次重试；模型不可用时界面明确说明保留转写与回听及恢复方式。**真实 Foundation Models 成功整理仍未验证（环境不可用）**，见上「未完成 / 风险」①。
+- **R06 时间边界/span 校验**：边界归后一段起点、最后终点归最后一段 wallEnd；负起点/重叠 span 过滤；溢出安全处理。
+- **R07 会话聚合/缺片**：`TopicStore` 接入 `ConversationSessionAssembler.assemble`，完整性 `integrity` 覆盖缺首片/重复/负序/缺 sequence/超大跨度溢出；缺片与旧协议提示进入模型提示词与页面提示（`TopicDaySnapshot.completenessNotes`）。
+- **R08 跨天/时区**：句子按映射后的墙上时间归日；`AudioLibrary.Item` 保留 `timeZoneID` 并传入 descriptor；录音变化刷新所有涉及日期。
+- **R09 Whisper 审计**：审计区间改用有效词级时间并校验有限性/范围/顺序；不再用 0.05s 兜底证明覆盖；无词时间/低置信度/异常与缺口结果保留候选、交 Apple 端侧补核并按质量比较；授权被拒时若有候选则返回候选。
+- **R10 模型缓存完整性**：模型目录写 `athos-model-manifest.json` 清单+大小校验，必需文件校验；加载失败隔离缓存到 `Quarantine/` 并只重下一次；旧缓存无清单时在必需文件齐全下补写完成一次性迁移。
+- **R11 状态表达**：话题页补齐 stale/failed/partial/等待转写/模型不可用/完整性提示状态。
+- **R12 演示隔离**：`-seedTopicDemo`/`-uiScenario topics` 不读真实 digest、不订阅录音库、不写盘、整理操作被拒；演示数据自身必须通过新校验器。
+- **R13 语义证据保护/演示数据**：新增 `TopicEvidenceGuard`（否定/未确定/疑问/对方证据、期限与待办/摘要中的数字与时间表达）；演示数据修订为无“排班系统”等无依据表述、第三话题改为纯闲聊无待办。
+- **R14 领域边界**：重复句子 ID 抛错不崩溃；全 ignored 合法空话题；话题连续性校验；排序后重编 order/id；算法版本与估算标记进入过期判定；严格顶层 JSON 对象提取。
+- **R15 性能（部分）**：按项签名缓存句子、只重建受影响日期与快照、合并录音库订阅刷新；未做异步化/懒加载/长录音峰值压测（列入下轮）。
+- **未处理**：P2 `R16–R21`（Dynamic Type/VoiceOver、播放/删除停止同步、下载进度管理 UI、错误类型保真、待办跳证据、截图参数文档）留待下一轮。
+
+### 13.2 Round 2 审查整改记录（2026-12-17）
+
+Codex Round 2 独立复审结论为「需整改（CHANGES REQUIRED）」（报告 `docs/design/asr-topic-first-draft-review-round2.md`，请求 `docs/design/asr-topic-first-draft-review-request-round2.md`）：R04 核心关闭，R09/R13/R14 仍为 P0，R01–R03/R05 有残留；新增 N01–N05；R06–R08、R10–R12 有缺口；R15 允许下轮；R16–R21 为下轮建议（R17 建议提为 P1）。本轮按报告 A/B 清单整改：
+
+**证据等级**：`[代码]` 代码路径已实现但无自动测试；`[单测]` 有确定性测试覆盖（本文件所列数字为 `make topiccheck` 等当前通过数）；`[构建]` 模拟器 `xcodebuild` 成功；`[冒烟]` 模拟器实跑/截图/探针；`[真机]` 真实设备（**本轮均无**）。同一行可同时标注；未标注的 B/C/D/E 项即未验证。
+
+| 编号 | 整改内容 | 证据等级 |
+|---|---|---|
+| R01-A | `PhoneLink.accept`「同文件仍在转写队列」与「已转写过」提前返回分支先合并保存 sidecar（失败不发回执）并 `AudioLibrary.reload()`，再补发落地回执 | `[代码][构建]` |
+| R01-B | `mergeSidecar` 仅新值非空/有效才覆盖 `wallEndedAt/timelineSpans/timeZoneID/schemaVersion/digest`；同 ID `digest` 不同直接采用 incoming，不继承旧映射 | `[代码][构建]` |
+| R01-C | `writeSidecar` 返回失败原因并记 `lastSidecarError`/日志；主路径与提前返回分支保存失败均不发落地回执（手表保留原件） | `[代码][构建]` |
+| R02-A | `AudioLibrary.Item` 带 `schemaVersion/sourceDigest/recordReplaced`；`reload()` 以源文件指纹对比已存 `sourceDigest`，同 ID 内容替换即不采用旧转写、状态回 `.pending` | `[代码][构建]` |
+| R02-B | `TopicStore` 某天无句子时清理该天遗留 digest 并保存（失败回滚）；`availableDays` 不再返回空日期 | `[代码][构建][冒烟空态]` |
+| R03-A | `runOrganize` 失败退出前同样重新同步并检查 `needsReorganize`/输入版本，变化则继续循环 | `[代码][构建]` |
+| R03-B | `synchronizeIndex` 仅对真正被引用变化的日期递增 `dayVersions`，不再提前消耗其他日期变更 | `[代码][构建]` |
+| R03-C | 模型不可用时不记自动失败；`refresh()`/回前台清理失败版本并重新调度缺失或过期日期 | `[代码][构建][冒烟空态]` |
+| R04 收尾 | `organize` 不清空全局 `lastError`；新增 `resetCorruptStore()` 备份→清空重建→失败再置只读 | `[代码][构建]` |
+| R05 | 未接入 Qwen3；真实 Foundation Models 在本机 macOS 与模拟器均不可用，仅确定性假模型验证服务层 | 真实设备未验证 |
+| N01 | `merge` 去除 `Dictionary(uniqueKeysWithValues:)`；服务入口预检重复 ID 抛 `.validation(.duplicateSentence)` | `[单测]` |
+| N02 | 共享句子同时命中多个已有话题视为边界争议，不合并；新句与待办证据按顺序距离就近归属 | `[单测]` |
+| N03 | 跨窗话题/边界争议把初步结果交模型最终核定（≤3600 字整篇，否则按跨窗话题分组）；待办按正文去重并合并证据、期限以后窗为准；核定失败且边界争议时保留拆分结果写 `reviewNotes` | `[单测]` |
+| N04 | 输出超预算（话题/待办数、标题/摘要/待办/期限长度）抛 `outputBudgetExceeded` 并带反馈重试，不再 prefix/截断；7 条待办用例触发错误并重试 2 次 | `[单测]` |
+| N05 | 系统指令、完整性提示、重试反馈、预留输出全部计入预算；反馈只暴露窗口内 `S` 编号；去掉句子 600 字截断，输入行用完整 `yyyy-MM-dd HH:mm:ss` | `[单测]` |
+| R06 | 句首精确边界归属（去掉 0.001 正向宽容，仅最后终点 ±0.001）；新增 `wallEndTime`（跨静默按时间定位/末段终点/无 timeline 标估算）；丢弃墙上时间倒退 span | `[单测]` |
+| R07 | `sessionStatuses(for:)` 全库按会话聚合一次再投影到涉及日期；缺失状态带会话归属与压缩序号 | `[单测][代码]` |
+| R08 | 句子携带 `timeZoneID` 并按采集时区渲染完整时间与解释相对时间；`sameSessionContext` 注入跨天同会话只读上下文；透传真实 `schemaVersion` | `[代码]`（仅提示词时区部分 `[单测]`） |
+| R09 | `RecognitionQuality` + segment/词级边界与乱序剔除 + 低置信度比例 > 0.4 或时间不可靠即 `requiresSecondaryRecognition`；`LocalTranscriber` 按质量打分；补核不可用时不标完整 | `[代码][构建]`（无单测、无补核冒烟） |
+| R10 | 模型目录必需文件非空校验、清单解码/大小校验、损坏 `Quarantine`（失败写 marker 排除）、下载到 Staging 校验后再切换（失败写 staging 覆写路径） | `[代码][构建][冒烟缓存加载]`（隔离/下载中断未注入） |
+| R11 | 页面独立整理中/失败卡、只读恢复卡、复核提示、pending/failed/partial 分别提示；有可用句子不被未完成录音阻断；`canOrganize` 要求非只读且模型可用；空态文案安全展开 | `[代码][构建][冒烟空态]` |
+| R12 | 演示仅 `-seedTopicDemo` 开启；话题页不再订阅 `AudioLibrary.shared`，`play` 仅查真实库且演示数据给提示；演示状态不读真实库 | `[代码][构建][冒烟]` |
+| R13 | 语义保护增加已完成/撤回/拒绝标记、未知说话人必须第一人称支持、`15≠5` 数字边界、`周五≠下周五` 期限边界、待办双字词须与原话有共同表述；演示数据第二个话题责任归属改为本人并消歧 | `[单测]` |
+| R14 | 服务入口校验重复 ID/非法偏移/非有限时间/时间倒退；顶层 JSON 数组拒绝；指纹加入 `wallEndTime/isEndTimeEstimated/timeZoneID/speaker`、模型 ID、会话完整性指纹、原始时区；算法版本 2 | `[单测]` |
+| R15 | 仅完成按项签名缓存 + 日期版本号 + 受影响日期重建；全库扫描/主线程归一化/懒加载/压测留待下轮 | 部分，`[代码][构建]` |
+
+**Round 3 复跑与遗留**：`make topiccheck` 113 / `make promises` 303 / `make watchcheck` 202 / `make enginecheck` 14 / `make segmentcheck` 73 / `make gate` 全过；模拟器构建成功、`-whisperProbe` 复测成功、4 张截图重拍（含真实空态）。Round 2 报告 B 清单中下列项**仍只有代码审阅、无确定性测试或模拟器注入证据**：23:57–00:07 跨午夜录音、同一会话跨午夜片序连续不误报缺片、采集时区与手机当前时区不同的端到端行为、删除唯一待办证据后的快照、JSON 损坏/读取失败/备份失败/编码失败/写盘失败各分支、模型清单损坏/截断/缺文件/隔离失败/下载中断、pending/failed/partial/stale/模型不可用/只读组合状态。真实设备 C/D 与上架 E 未做；R16–R21 未处理。iOS 侧状态机尚无自动化单测（Round 2 §6.1 建议）。
+
+### 13.3 Round 3 审查结论与 Round 4 首批整改（2026-12-17）
+
+Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报告 `docs/design/asr-topic-first-draft-review-round3.md`，请求 `...-request-round3.md`）。肯定句首/句尾独立时间映射、全库会话聚合、持久化回滚、低置信度进入补核路径、乱序词剔除、重复 ID 入口校验、取消静默截断、短输入最终核定与演示隔离；同时新增 P0/阻断发现：
+
+| 编号 | 发现 | 本轮（Round 4 首批）状态 |
+|---|---|---|
+| X01 | 长对话分组核定 `consolidateGroups` 只删后续成员、未删第一个旧话题 → 确定性重复覆盖 | **已修复**：删除全部成员旧话题再于最小原位置插入新结果；只替换完整落在组内的话题、清掉组内旧 ignored；新增 2 项强制分组测试（4 窗口合并 + 分组重拆为两话题，每句恰好覆盖一次）`[单测]` |
+| X02 | 手表生产发送链路（`WatchLink.readInfo` 及录制端）未生成/传递 `sessionID/sequence/timelineSpans/wallEndedAt/timeZoneID/schemaVersion` | **未修复**（需改录制端会话/片序/span 维护、sidecar 与 `WatchLink` 传输）——链路确认缺失，HANDOFF 已如实改写 |
+| X03 | 已转写重复投递保存 sidecar 后未 `reload`；sidecar 失败仍可能向即时通道回 `ok=true`；无摘要时内容一致性判定不足 | **部分修复**：`accept` 改为返回 `Bool`，即时通道 `ok` 取真实接收/保存结果；已转写分支补 `reload()`；**未修**：无摘要时按实际音频内容比对、安装前后摘要核验、历史无摘要/摘要读取失败的显式三分状态 |
+| X04 | 跨天上下文未进入输入指纹、`isStale`、版本与分组核定；上下文按默认时区格式化；固定取最早 1200 字 | **已修复**：`ConversationDigest.contextFingerprint` + `isStale(contextFingerprint:)`；`TopicStore` 计算按边界最近的跨天上下文（各自采集时区、双向各取至 1200 字），进入 `dayVersions`/同步指纹/整理前后比对；分组核定透传 `extra` 与上下文指纹 `[单测][构建]` |
+| X05 | 语义保护仍可错判责任人（「你明天把名单发给我」）、动作对象（「采购合同→提交采购合同」）、否定（「不发」）、单位（5 万元→5 元）、期限方向（周五之后→周五前）、撤回句仅靠模型主动引用 | **未修复**：需要结构化语义抽取与冲突校验（责任人/言语行为/动作/对象/状态/数量/时间/证据），不是继续扩词表；本轮未动，仍为 P0 |
+| X06 | 录音目录读取失败被当作空目录 → `purgeOrphanDigests` 误清有效派生数据 | **已修复（核心）**：`AudioLibrary.readState`（loaded/failed）扫描失败保留上次索引；`TopicStore.refreshFromLibrary` 在读取失败时直接保留索引与快照、不清理；**未修**：删除单条证据（日期仍有其他录音）后的依赖失效只靠过期隐藏/整日清理 |
+| X07/N05 | 请求预算未计跨天上下文、核定草稿/初步话题、时区说明等；单句超长直接装入；分组证据越界 `?? id` 暴露内部 ID | 未修复（P1） |
+| X08 | 页面移除录音库订阅后纯状态变化（pending→failed 等）可能不刷新；替换后失败优先于待转写 | **部分修复**：`AudioLibrary.reload` 状态判定改为失败优先于 `.pending`；`TopicStore.stateRevision` 每次同步/刷新递增供界面重算；**未修**：未按日期聚合发布页面状态、失败记录未绑定音频身份 |
+| X09/R10 | 清单未要求覆盖全部必需文件；无清单旧缓存可凭截断权重补写有效；缺文件只忽略不隔离；宽泛损坏判断；隔离与 marker 双重失败；`isCompleteCache` 隐式写清单 | **部分修复**：清单必须覆盖全部必需文件；缺必需文件的规范目录判 `.damaged`（暂存目录仍 `.incompleteDownload`）；`isCompleteCache` 只读（无清单直接 false）；隔离与 marker 都失败时进程内排除该目录；**未修**：下载中断暂存清理、临时错误误隔离词表收窄、可信来源大小/摘要 |
+| R06 收尾 | `wallEndTime` 超出最后 span 终点仍可能返回前段终点；`TopicStore` 句尾需保留估算标记 | **已修复**：越界/早于首段/不在空洞之间返回 nil 走估算；新增 2 项测试 `[单测]` |
+| R09 收尾 | Apple 候选无质量统计默认最优；无效 segment 的词仍计覆盖；日志仍按 `audit.completeness` 报「转写完整」 | **部分修复**：未知质量不再默认最优（reliableTiming=0、异常=1、低置信度=0.5）；`PhoneLink` 日志改用最终 `complete` 三态；**未修**：`allWords` 在过滤无效 segment 前生成、句子级顺序校验 |
+| R14 收尾 | 指纹秒级截断、`Int(Double)` 溢出风险；模型 ID/上下文/音频摘要未入 stale；`modelID` 未比较 | **部分修复**：指纹改安全毫秒精度编码（`nan`/`huge±` 兜底）、入口检查 `wallEndTime` 有限与派生结束时间溢出；**未修**：输入音频内容摘要入 stale |
+| R12 收尾 | `TopicStore.recordedDays()` 无演示防护（无调用点） | **已修复**：删除未使用方法 |
+| R03 调度 | 失败保存/写盘失败路径未登记 `autoFailureVersion`、调度注册窗口等 P1 | 未处理 |
+| R13 语义 | 同 X05，仍为 P0 | 未修复 |
+
+**Round 4 首批复跑结果**：`make topiccheck` **121 项全过**（新增 8 项 Round 3 回归：分组覆盖、上下文指纹 2 项、越界句尾 2 项、亚秒/极值指纹 2 项）；`make promises` 303 / `make watchcheck` 202 / `make enginecheck` 14 / `make segmentcheck` 73 / `make gate` 全过；手机模拟器 `xcodebuild` **BUILD SUCCEEDED**（未重装/未重拍截图）。
+
+**尚未关闭的阻断（下一轮必须继续）**：X02 手表 V2 元数据生产链路（录制端+`WatchLink`+消息测试 T03）；X05/R13 结构化语义证据与撤回保护（T07）；X03 剩余内容身份核验与三态（T01/T02）；X07 完整请求预算；以及 Round 3 报告 §9.1 的 T01–T13 状态机/故障注入测试组（`PhoneLink`/`AudioLibrary`/`TopicStore`/`LocalTranscriber`/`WhisperTranscription` 目前仅 `[代码][构建]`）。真实设备 C/D、R15 完整性能、R16–R21 仍按 Round 3 意见延后。**第一稿正式验收仍未通过，暂不可上架。**
+
+### 13.4 本机语义模型（Qwen3-4B/MLX）接入记录（2026-12-17，版本 1900261217）
+
+背景：iPhone 15 Pro Max 提示「本设备不支持 Apple Intelligence」（`deviceNotEligible`），语义整理不可用。用户确认接入不依赖 Apple Intelligence 的本机模型：**Qwen3-4B（4bit）/ MLX**，模型缓存在 App 内；用户指令「好，对接」。
+
+**依赖与构建**
+- `project.yml` 新增包：`mlx-swift-lm`（from 3.33.0，解析 mlx-swift 0.33.1 / swift-syntax 603.0.2）、`swift-huggingface`（from 0.9.0 → 0.13.0）、`swift-transformers`（from 1.3.0 → 1.4.0）；`AthosPhone` 新增产品 `MLXLLM`、`MLXLMCommon`、`HuggingFace`、`Tokenizers`，本轮再加 `MLXGuidedGeneration`（内置 C++ XGrammar）。**没有引入 `MLXHuggingFace` 宏及 FoundationModels 适配**，下载/分词/模板桥接手写在 `LocalTopicModelClient.swift`。
+- 构建前置：Xcode 27 缺 Metal Toolchain 时先 `xcodebuild -downloadComponent MetalToolchain`（曾报 `error: cannot execute tool 'metal' due to missing Metal Toolchain`）；编译需 `OTHER_SWIFT_FLAGS='$(inherited) -disable-sandbox' -skipPackagePluginValidation -skipMacroValidation ENABLE_USER_SCRIPT_SANDBOXING=NO -IDEPackageSupportDisableManifestSandbox=YES`（依赖解析同样需 `-IDEPackageSupportDisableManifestSandbox=YES`，分包目录 `-clonedSourcePackagesDirPath build-phone-v2/SourcePackages`）。缺 `$(inherited)` 会丢包内 flags 触发 `swift-collections … no such module 'Builtin'`；不加 `-disable-sandbox` 报 `SwiftMacros.TaskLocalMacro could not be found`。
+- 真机 `generic/platform=iOS` Debug **BUILD SUCCEEDED**，App 约 121 MB（Debug，含 XGrammar）；安装到 15 PM 成功（`devicectl device info apps`：`com.kakaqiang.athos.phone 1900261217`）。加入 `MLXGuidedGeneration` 后未重编模拟器目标。
+
+**模型与存储**（`Phone/Services/LocalTopicModelClient.swift`，新建）
+- 模型：`mlx-community/Qwen3-4B-4bit`（revision `main`），`model.safetensors` 2,263,022,529 字节（约 2.11 GiB；连同 tokenizer 提示「约 2.3 GB」）；完整性要求 `model.safetensors`（或 `model.safetensors.index.json`）+ `config.json` + `tokenizer.json` + `tokenizer_config.json`。
+- 目录：App 私有 `Application Support/LocalTopicModel`（`isExcludedFromBackup`），HF 缓存布局 `models--mlx-community--Qwen3-4B-4bit/snapshots/<commitHash>/` + `installed.json`（`{modelID, revision, commitHash, installedAt}`）；仅当清单存在且快照文件齐全才算已安装，否则回到未下载。
+- 下载：`HubClient` + `HubCache` 调 `downloadSnapshot(of:kind:revision:matching:progressHandler:)`（`*.safetensors/*.json/*.jinja`），完成后写清单；**载入始终走本地快照离线路径**（`LocalSnapshotDownloader` + `LocalHuggingFaceTokenizerLoader`，不经网络）。分词由 `Tokenizers.AutoTokenizer` 经自写 `HuggingFaceTokenizerBridge` 适配到 `MLXLMCommon.Tokenizer`（含 `applyChatTemplate`）。
+- **本机下载路径（用户在设置里点「下载模型」）尚未在真机端到端验证**：本次真机验证的模型快照是用 `devicectl device copy` 推入容器的；`downloadSnapshot` 的网络下载只做过代码审阅（模拟器曾因沙箱网络 TLS 失败，非代码路径）。
+
+**运行时**（`LocalTopicModelEngine` actor / `LocalTopicModelStore` @MainActor）
+- 单飞载入、生成门（串行，不并发推理）、在途计数；退后台时标记 `wantsUnload`，仅当没有生成任务时释放容器；回前台解除；删除模型时等待载入结束再丢弃容器并清空目录。
+- **内存修复（关键）**：MLX 默认缓冲池上限随设备内存，首次生成后第二次请求开始即被系统 `SIGKILL`（`--console` 打印 `App terminated due to signal 9`）。现设置 `Memory.cacheLimit = 256MB`，载入前后与每次生成后 `Memory.clearCache()`；日志记录 active/peak/cache：载入 active≈2159 MB，生成期 peak≈2782–2841 MB，稳定不再在正常生成中被杀。一次长时间无人值守运行（18:29 请求未完成、18:48 结束）仍出现 signal 9，期间设备锁屏/退后台，原因未取证（可能为挂起后回收）。
+- **约束解码（关键）**：接入 `MLXGuidedGeneration`（XGrammar），按 `TopicDigestDraft` 的 JSON Schema 约束每个 token；`LocalGuidedGrammar` 缓存 `GrammarTokenizer` 与编译好的 `GrammarConstraint`（每次 `freshMatcher()`），并传 `enable_thinking: false`、贪心（`temperature 0`）、`maxOutputTokens = 1600`。此前 Qwen3-4B 4bit 在多话题输出时频繁缺 `{`/括号错位/缺必填字段导致 JSON 解析失败（日志样例：`{"topics":[{"title":"会议安排",…},"title":"工作进展",…`），约束解码后**不再出现 JSON 语法/结构错误**。
+- 日志（`LinkLog`，`Documents/link.log`）：模型载入/就绪/请求开始/请求完成（耗时、输出字数）/失败、内存快照、话题整理开始/完成/失败；DEBUG 下解析或校验失败写模型原始输出开头 240 字（`TopicDigest` 内，仅 DEBUG）。
+- **供应商与界面**：
+  - `TopicModelProvider`（@MainActor）：已安装本机模型 → `LocalLLMTopicClient`；否则 iOS 26+ 且 FoundationModels 可用 → `FoundationModelsTopicClient`；否则按状态抛 `localModelNotDownloaded / localModelDownloading(percent) / localModelFailed(reason)`。文案改为「本机语义整理模型（Qwen3-4B，约 2.3 GB）…」，引导到「设置 → 语义整理」下载。
+  - `SettingsView` 新增「语义整理」区：说明（Qwen3-4B（4bit）用 MLX 在本机运行，不依赖 Apple Intelligence，原话不出手机）、未下载/下载进度条/载入/已就绪·离线可用/失败原因、下载模型（约 2.3 GB）/重试/删除本地模型（确认对话框，删除后话题整理停用、已整理记录保留）；模型就绪时 `TopicStore.shared.refresh()`。
+  - `TopicTimelineView` 在有原话但模型不可用时显示「本机语义模型尚未就绪」卡（下载/进度/重试），就绪时刷新；空态文案说明转写与回听仍可用。
+  - DEBUG `-smokeTopicModel`：独占模型队列（`TopicStore` 自动整理在 smoke 模式下跳过），写入 `Documents/topic-model-smoke.txt`（OK/ERROR + 原始输出 `RAW(xs):` + 最终 digest JSON）；样例为 6 句第一人称承诺对话。
+- **冷启动修复（真机实测发现）**：默认首屏「话题」Tab 不调用 `AudioLibrary.reload()`，冷启动 `items` 为空 → 首页无内容也不自动整理（之前只打开过录音/承诺页才会加载）。现 `TopicStore.init` 与 `refresh()` 开头先 `AudioLibrary.shared.reload()`；真机上冷启动即可看到 3 个有转写的日期并自动排队整理。
+- **真机验证结果**（iPhone 15 Pro Max，iOS 27.2.1，`00008130-001211900EF8001C`）：
+  - smoke（约束解码版）：`OK model=mlx-qwen3-4b-4bit elapsed=63.5s topics=3`（RAW 41.4s，整理 22.1s），3 个话题通过校验并落盘；该次最终 digest 的 `actionItems` 为空数组（模型第二次生成未输出待办；RAW 输出里有 2 条待办）。此前非约束版 smoke 为 `OK … 59.0s topics=3`。
+  - 真实数据（设备上已有 SpeechAnalyzer 转写共 516 句：12/11 17 句、12/15 330 句、12/17 169 句）：App 自动整理 3 天，体验证全失败，3 天均显示「整理结果未通过证据校验」。失败原因（约束解码后全部可解析）：摘要写了原话没有的数字「11」；句子编号重复（S1/S9/S10 被重复使用）；话题跨过别的话题句子（非连续 S4/S10/S11）；待办证据含否定/未确定表达。单次模型生成 24–146 s（多窗口、重试叠加，后期明显受发热/降频影响），3 天合计 7 分钟以上；峰值内存 2.84 GB 未崩。
+  - 模拟器：MLX Metal 设备名为 null，一进入推理即 `SIGABRT`（`~/Library/Logs/DiagnosticReports/Athos-2026-12-17-175315.ips`），**模拟器不能验证真实推理**；只验证了 UI 状态（把快照+`installed.json` 放入模拟器容器显示「已就绪·离线可用」，移走清单显示未下载）。
+- **结论与遗留**：MLX 对接、下载入口/状态机、约束解码、内存与冷启动修复、真机 smoke 通过；但**真实整日转写的自动整理未通过**——4B 4bit 模型难以同时满足「句子不重不漏且连续成话题 + 待办证据严格语义校验」，且整日多窗口串行耗时不可接受。下一步需产品/设计决策：把本地模型改为两阶段（先约束输出连续话题划分/标签，再按话题小批量生成标题摘要与待办，或改用更易校验的结构）；或调整/拆分 X05 语义校验规则；并补真机下载路径验证与性能压测（/tmp 中模拟器截图 `settings-ready.png`、`settings-notdownloaded.png` 未入 docs）。本轮未关闭 Round 4 阻断（X02/X03/X05/X07/X09、T01–T13）。
+
+## 14. 待办（跨阶段，供后续会话）
+- 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
+
+---

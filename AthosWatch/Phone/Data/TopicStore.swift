@@ -1,0 +1,924 @@
+import Combine
+import Foundation
+
+/// 手机端的话题整理主存储（V2 第一稿）。
+///
+/// 职责：
+///   - 把 `AudioLibrary` 里已转写的句子转成带媒体/墙上定位的 `TranscriptSentence`；
+///   - 按**实际映射后的句子墙上时间**分日（跨午夜录音归到真正说话的那天，R08）；
+///   - 用会话聚合器识别会话缺片/重复片序（全量会话口径，R07），提示交给模型与界面；
+///   - 用本机语义模型生成话题草稿，经 `TopicDigestValidator` 校验后才落盘；
+///   - 持久化「话题 digest」这一派生层，不改写原始转写与录音；
+///   - 向界面提供按天的话题时间线快照，只增量重建受影响的日期（R15）。
+///
+/// Round 2 整改（R02–R04/R07/R08/R11/R12/R15）：
+///   - 每日期维护输入版本号，索引同步与自动整理调度分离，失败退出路径也检查新版本；
+///   - 存储健康/备份错误（`lastError`）与分日期整理错误（`dayErrors`/`statusByDay`）分开；
+///   - 删除/替换音频后失去来源的 digest 同步清理；
+///   - 同会话跨天原话作为上下文传给模型，但不改变当日覆盖范围；
+///   - 演示模式完全不读取真实录音库/存储、不执行真实整理。
+@MainActor
+final class TopicStore: ObservableObject {
+
+    static let shared = TopicStore()
+
+    enum DayStatus: Equatable {
+        case idle
+        case organizing
+        case ready
+        case failed(String)
+
+        var isOrganizing: Bool { self == .organizing }
+    }
+
+    @Published private(set) var snapshots: [Date: TopicDaySnapshot] = [:]
+    @Published private(set) var statusByDay: [Date: DayStatus] = [:]
+    /// 存储健康/备份错误（损坏、只读、写盘失败等）；不再被每次整理开始清空（R04）
+    @Published private(set) var lastError: String?
+    /// 分日期整理错误（模型不可用/校验失败/保存失败等），互不覆盖
+    @Published private(set) var dayErrors: [Date: String] = [:]
+    /// 存储只读（损坏文件保护），界面据此展示恢复入口并避免无效整理
+    @Published private(set) var storeReadOnly = false
+    /// 页面刷新脉冲：任何一次同步/状态变化都会递增，供界面在无快照变化时也能重算状态提示（X08）。
+    @Published private(set) var stateRevision = 0
+    /// 演示数据模式（DEBUG 截图）：不读真实存储、不订阅录音库、不写盘、不执行真实整理（R12）。
+    private(set) var isDemoMode = false
+
+    private let calendar: Calendar
+    private let storeURL: URL
+    private var stored: [String: ConversationDigest] = [:]
+    private var cancellables = Set<AnyCancellable>()
+    private var organizeTasks: [Date: Task<Void, Never>] = [:]
+    /// 每个日期输入（原话或会话完整性）变化时递增（R03）
+    private var dayVersions: [Date: Int] = [:]
+    /// 等待重跑标记（运行中收到新触发 / 模型调用期间输入变化）
+    private var needsReorganize: Set<Date> = []
+    /// 同一版本自动整理失败后不再无限自动重试；手动整理/模型恢复/回前台时清除
+    private var autoFailureVersion: [Date: Int] = [:]
+
+    // MARK: 句子索引缓存（R15）
+
+    private struct CachedItem {
+        let signature: String
+        let sentences: [TranscriptSentence]
+    }
+
+    private var itemCache: [String: CachedItem] = [:]
+    private var descriptorsByItem: [String: SegmentDescriptor] = [:]
+    private var sentencesByDay: [Date: [TranscriptSentence]] = [:]
+    private var daysByItem: [String: Set<Date>] = [:]
+    private var statusesByDay: [Date: [TopicSessionStatus]] = [:]
+    private var statusFingerprintByDay: [Date: String] = [:]
+    private var notesByDay: [Date: [String]] = [:]
+    /// 每个日期实际使用的同会话跨天上下文指纹（X04：上下文原话变化也要使旧摘要过期并重跑）。
+    private var contextFingerprintByDay: [Date: String] = [:]
+
+    private static let emptyStatusFingerprint = TopicDigestFingerprint.make(statuses: [])
+    private static let emptyContextFingerprint = TopicDigestFingerprint.make([])
+
+    #if DEBUG
+    private var demoSnapshot: (day: Date, snapshot: TopicDaySnapshot)?
+    #endif
+
+    private init(
+        calendar: Calendar = {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.locale = Locale(identifier: "zh_CN")
+            calendar.timeZone = .current
+            return calendar
+        }(),
+        storeURL: URL? = nil
+    ) {
+        self.calendar = calendar
+        self.storeURL = storeURL ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("conversation-topics-v2.json")
+        let demo: Bool
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        // 只有显式 `-seedTopicDemo` 才进演示数据；`-uiScenario topics` 只是打开话题页，
+        // 仍走真实存储与真实录音库（空库时才能拍到真实的空状态）。
+        demo = args.contains("-seedTopicDemo")
+        #else
+        demo = false
+        #endif
+        isDemoMode = demo
+        if demo {
+            // 隔离真实存储：不读 loadDigests、不订阅录音库、不重建真实快照
+            #if DEBUG
+            seedDemoForPreview()
+            #endif
+        } else {
+            loadDigests()
+            // 冷启动默认停在话题页时，没有任何页面调用过录音库 reload；
+            // 不先重建索引，items 为空会导致首页看不到转写、也不会自动整理。
+            AudioLibrary.shared.reload()
+            observeLibrary()
+            refreshFromLibrary(triggerOrganize: true)
+        }
+    }
+
+    // MARK: - 句子索引与时间线读取
+
+    private func descriptor(for item: AudioLibrary.Item) -> SegmentDescriptor {
+        SegmentDescriptor(
+            id: item.id,
+            startedAt: item.startedAt,
+            duration: item.duration,
+            bytes: item.bytes,
+            digest: item.sourceDigest,
+            sessionID: item.sessionID,
+            sequence: item.sequence,
+            wallEndedAt: item.wallEndedAt,
+            timelineSpans: item.timelineSpans,
+            timeZoneID: item.timeZoneID,
+            schemaVersion: item.schemaVersion
+        )
+    }
+
+    /// 内容签名：转写内容/时间映射/会话元数据/音频内容身份真的变了才重新生成句子（R15/R02-A）。
+    private func signature(for item: AudioLibrary.Item) -> String {
+        var parts: [String] = [
+            item.id,
+            "\(item.startedAt.timeIntervalSince1970)",
+            "\(item.duration)",
+            "r\(item.revision)",
+            item.sessionID?.uuidString ?? "-",
+            item.sequence.map(String.init) ?? "-",
+            item.wallEndedAt.map { "\($0.timeIntervalSince1970)" } ?? "-",
+            item.timeZoneID ?? "-",
+            item.schemaVersion.map(String.init) ?? "-",
+            item.sourceDigest ?? "-",
+            item.recordReplaced ? "replaced" : "current"
+        ]
+        if let spans = item.timelineSpans {
+            parts.append(spans.map { "\($0.mediaStart)-\($0.mediaEnd)@\($0.wallStart.timeIntervalSince1970)" }.joined(separator: ","))
+        } else {
+            parts.append("nospans")
+        }
+        for chunk in item.chunks {
+            parts.append("\(chunk.start)+\(chunk.duration)|\(chunk.text)")
+        }
+        return parts.joined(separator: "\u{1F}")
+    }
+
+    /// 把一段已转写录音转成句子列表（ID 在同一转写版本内稳定：`段ID#r<revision>#句序号`）。
+    /// 句首/句尾分别映射，保存独立 `wallEndTime` 与估算标记（R06）；携带原始采集时区（R08）。
+    private func makeSentences(from item: AudioLibrary.Item) -> [TranscriptSentence] {
+        guard !item.chunks.isEmpty, !item.recordReplaced else { return [] }
+        let descriptor = descriptor(for: item)
+        return item.chunks.enumerated().map { index, chunk in
+            let startMapped = AssembledSession.wallTime(for: descriptor, mediaOffset: chunk.start)
+            let endMapped = AssembledSession.wallEndTime(
+                for: descriptor,
+                mediaOffset: chunk.start,
+                duration: chunk.duration
+            )
+            return TranscriptSentence(
+                id: "\(item.id)#r\(item.revision)#\(index)",
+                audioSegmentID: item.id,
+                audioOffset: chunk.start,
+                audioDuration: chunk.duration,
+                text: chunk.text,
+                wallTime: startMapped.date,
+                wallEndTime: endMapped.date >= startMapped.date ? endMapped.date : nil,
+                isEndTimeEstimated: endMapped.isEstimated,
+                isTimeEstimated: startMapped.isEstimated,
+                // 当前转写链路尚未接入说话人分离；不默认冒充「我」（R13 规则层保守处理）
+                speaker: .unknown,
+                timeZoneID: item.timeZoneID
+            )
+        }
+    }
+
+    /// 同步录音库到句子索引，返回句子内容/完整性提示发生变化的日期；同时递增这些日期的输入版本号（R03）。
+    @discardableResult
+    private func synchronizeIndex() -> Set<Date> {
+        let library = AudioLibrary.shared
+        let items = library.items
+        var newCache: [String: CachedItem] = [:]
+        var newDescriptors: [String: SegmentDescriptor] = [:]
+        for item in items {
+            let sig = signature(for: item)
+            newDescriptors[item.id] = descriptor(for: item)
+            if let cached = itemCache[item.id], cached.signature == sig {
+                newCache[item.id] = cached
+            } else {
+                newCache[item.id] = CachedItem(signature: sig, sentences: makeSentences(from: item))
+            }
+        }
+
+        var newByDay: [Date: [TranscriptSentence]] = [:]
+        var newDaysByItem: [String: Set<Date>] = [:]
+        for (id, cached) in newCache {
+            for sentence in cached.sentences {
+                let day = calendar.startOfDay(for: sentence.wallTime)
+                newByDay[day, default: []].append(sentence)
+                newDaysByItem[id, default: []].insert(day)
+            }
+        }
+        for day in newByDay.keys {
+            newByDay[day]?.sort { lhs, rhs in
+                if lhs.wallTime != rhs.wallTime { return lhs.wallTime < rhs.wallTime }
+                if lhs.audioSegmentID != rhs.audioSegmentID { return lhs.audioSegmentID < rhs.audioSegmentID }
+                return lhs.audioOffset < rhs.audioOffset
+            }
+        }
+
+        // R07：全量按会话聚合一次完整性，再把同一结果投影到它涉及的每一天，保留会话归属，
+        // 避免跨午夜会话按日截取 descriptor 后误判缺片。
+        let sessions = ConversationSessionAssembler.assemble(Array(newDescriptors.values))
+        var newStatusesByDay: [Date: [TopicSessionStatus]] = [:]
+        for session in sessions {
+            let status = session.topicSessionStatus()
+            var days = Set<Date>()
+            for segment in session.segments {
+                if let itemDays = newDaysByItem[segment.id], !itemDays.isEmpty {
+                    days.formUnion(itemDays)
+                } else {
+                    // 尚未转写/无句子的段按录音开始日期归日
+                    days.insert(calendar.startOfDay(for: segment.startedAt))
+                }
+            }
+            guard status.hasCompletenessIssue else { continue }
+            for day in days {
+                newStatusesByDay[day, default: []].append(status)
+            }
+        }
+        for day in newStatusesByDay.keys {
+            newStatusesByDay[day]?.sort { $0.sessionID < $1.sessionID }
+        }
+        let allStatusDays = Set(newStatusesByDay.keys).union(statusesByDay.keys)
+        var newStatusFP: [Date: String] = [:]
+        for day in allStatusDays {
+            newStatusFP[day] = TopicDigestFingerprint.make(statuses: newStatusesByDay[day] ?? [])
+        }
+        var newNotes: [Date: [String]] = [:]
+        for (day, statuses) in newStatusesByDay {
+            let notes = statuses.compactMap(\.note)
+            if !notes.isEmpty { newNotes[day] = notes }
+        }
+
+        // X04：同会话跨天上下文也参与输入指纹；任何一天的上下文变化都会让另一天重新整理
+        var newContextFP: [Date: String] = [:]
+        for day in newByDay.keys {
+            let context = contextSentences(forDay: day, byDay: newByDay, descriptors: newDescriptors)
+            newContextFP[day] = TopicDigestFingerprint.make(context)
+        }
+
+        // 哪些日期发生了变化：句子指纹、完整性提示、会话状态指纹或跨天上下文变化
+        let allDays = Set(sentencesByDay.keys).union(newByDay.keys)
+            .union(notesByDay.keys).union(newNotes.keys)
+            .union(statusFingerprintByDay.keys).union(newStatusFP.keys)
+            .union(contextFingerprintByDay.keys).union(newContextFP.keys)
+        var affected = Set<Date>()
+        for day in allDays {
+            let oldFP = sentencesByDay[day].map(TopicDigestFingerprint.make) ?? ""
+            let newFP = newByDay[day].map(TopicDigestFingerprint.make) ?? ""
+            let oldStatusFP = statusFingerprintByDay[day] ?? Self.emptyStatusFingerprint
+            let newStatus = newStatusFP[day] ?? Self.emptyStatusFingerprint
+            let oldContextFP = contextFingerprintByDay[day] ?? Self.emptyContextFingerprint
+            let newContext = newContextFP[day] ?? Self.emptyContextFingerprint
+            if oldFP != newFP || oldStatusFP != newStatus
+                || oldContextFP != newContext
+                || (notesByDay[day] ?? []) != (newNotes[day] ?? []) {
+                affected.insert(day)
+            }
+        }
+        for day in affected {
+            dayVersions[day, default: 0] += 1
+        }
+
+        itemCache = newCache
+        descriptorsByItem = newDescriptors
+        sentencesByDay = newByDay
+        daysByItem = newDaysByItem
+        statusesByDay = newStatusesByDay
+        statusFingerprintByDay = newStatusFP
+        notesByDay = newNotes
+        contextFingerprintByDay = newContextFP
+        return affected
+    }
+
+    /// R02-B：清理不再对应任何原话的派生 digest（录音删除/内容替换后失去来源），返回被清理的日期。
+    private func purgeOrphanDigests() -> Set<Date> {
+        var orphanKeys: [String] = []
+        var orphanDays = Set<Date>()
+        for key in stored.keys {
+            guard let day = parseDayKey(key) else { continue }
+            let dayStart = calendar.startOfDay(for: day)
+            if (sentencesByDay[dayStart] ?? []).isEmpty {
+                orphanKeys.append(key)
+                orphanDays.insert(dayStart)
+            }
+        }
+        guard !orphanKeys.isEmpty else { return [] }
+        var backup: [String: ConversationDigest] = [:]
+        for key in orphanKeys {
+            backup[key] = stored.removeValue(forKey: key)
+        }
+        if !saveDigests() {
+            // 写盘失败回滚，避免内存/磁盘不一致
+            for (key, digest) in backup {
+                stored[key] = digest
+            }
+            orphanDays.removeAll()
+        }
+        return orphanDays
+    }
+
+    /// 用最新索引重建受影响日期的快照；输入变化时清除该日期的旧失败状态，等待重新整理。
+    private func refreshFromLibrary(triggerOrganize: Bool) {
+        guard !isDemoMode else { return }
+        defer { stateRevision &+= 1 }
+        // X06：录音目录读取失败时保留上次可信索引与快照；「读不到」不等于「录音全被删除」，
+        // 此时禁止清理派生 digest 或把日期当作空日期。
+        guard AudioLibrary.shared.readState == .loaded else {
+            LinkLog.write("话题：录音目录读取失败，保留上次索引与话题快照（不清理派生记录）")
+            return
+        }
+        let affected = synchronizeIndex()
+        let purged = purgeOrphanDigests()
+        for day in affected.union(purged) {
+            if statusByDay[day] != .organizing {
+                statusByDay[day] = .idle
+            }
+            rebuildSnapshot(for: day)
+        }
+        for day in affected where statusByDay[day] == nil {
+            statusByDay[day] = .idle
+        }
+        guard triggerOrganize, TopicModelProvider.isAvailable, !storeReadOnly else { return }
+        scheduleAutoOrganize()
+    }
+
+    /// 自动整理调度：按日期版本号判断是否有原话但缺少有效 digest / digest 过期；
+    /// 同一版本失败不无限重试（R03）。索引同步不再消耗更新。
+    private func scheduleAutoOrganize() {
+        guard !isDemoMode, TopicModelProvider.isAvailable, !storeReadOnly else { return }
+        #if DEBUG
+        // `-smokeTopicModel` 验收要独占模型队列，不自动整理真实录音日期。
+        if ProcessInfo.processInfo.arguments.contains("-smokeTopicModel") { return }
+        #endif
+        let days = sentencesByDay.keys.filter { !(sentencesByDay[$0] ?? []).isEmpty }.sorted()
+        for day in days {
+            guard organizeTasks[day] == nil, statusByDay[day]?.isOrganizing != true else { continue }
+            let version = dayVersions[day] ?? 0
+            if autoFailureVersion[day] == version { continue }
+            let list = sentencesByDay[day] ?? []
+            let statuses = statusesByDay[day] ?? []
+            let fp = statusFingerprintByDay[day] ?? Self.emptyStatusFingerprint
+            let contextFP = contextFingerprintByDay[day] ?? Self.emptyContextFingerprint
+            let digest = stored[dayKey(day)]
+            let stale = digest == nil
+                || digest!.isStale(for: list, sessionStatusFingerprint: fp, contextFingerprint: contextFP)
+            guard stale else { continue }
+            Task { await self.organize(day: day) }
+        }
+    }
+
+    func sentences(on day: Date) -> [TranscriptSentence] {
+        let dayStart = calendar.startOfDay(for: day)
+        if isDemoMode {
+            #if DEBUG
+            if let demoSnapshot, calendar.isDate(demoSnapshot.day, inSameDayAs: dayStart) {
+                return demoSnapshot.snapshot.topics.flatMap(\.sentences)
+            }
+            #endif
+        }
+        return sentencesByDay[dayStart] ?? []
+    }
+
+    /// 话题页可选的日期：有句子的日子（按墙上时间）+ 有已存摘要的日子 + 待/失败转写录音的日子。
+    func availableDays() -> [Date] {
+        #if DEBUG
+        if let demoSnapshot { return [demoSnapshot.day] }
+        #endif
+        guard !isDemoMode else { return [] }
+        let pendingDays = AudioLibrary.shared.items
+            .filter { $0.chunks.isEmpty }
+            .map { calendar.startOfDay(for: $0.startedAt) }
+        let days = Set(sentencesByDay.keys)
+            .union(stored.keys.compactMap { parseDayKey($0) })
+            .union(pendingDays)
+        return days.sorted(by: >)
+    }
+
+    /// 会话完整性提示（展示与测试用）。
+    func completenessNotes(on day: Date) -> [String] {
+        notesByDay[calendar.startOfDay(for: day)] ?? []
+    }
+
+    /// 录音转写保存或更新后调用：刷新受影响日期（含跨天）；模型可用且话题缺失/过期时自动重新整理。
+    func transcriptionDidChange(for day: Date) {
+        guard !isDemoMode else { return }
+        refreshFromLibrary(triggerOrganize: true)
+    }
+
+    func snapshot(for day: Date) -> TopicDaySnapshot? {
+        let dayStart = calendar.startOfDay(for: day)
+        #if DEBUG
+        if let demoSnapshot, calendar.isDate(demoSnapshot.day, inSameDayAs: dayStart) {
+            return demoSnapshot.snapshot
+        }
+        #endif
+        return snapshots[dayStart]
+    }
+
+    func status(for day: Date) -> DayStatus {
+        statusByDay[calendar.startOfDay(for: day)] ?? .idle
+    }
+
+    func error(on day: Date) -> String? {
+        dayErrors[calendar.startOfDay(for: day)]
+    }
+
+    private func touches(_ item: AudioLibrary.Item, day dayStart: Date) -> Bool {
+        if isDemoMode { return false }
+        if daysByItem[item.id]?.contains(dayStart) == true { return true }
+        return calendar.isDate(item.startedAt, inSameDayAs: dayStart)
+    }
+
+    func hasPendingTranscription(on day: Date) -> Bool {
+        guard !isDemoMode else { return false }
+        let dayStart = calendar.startOfDay(for: day)
+        return AudioLibrary.shared.items.contains {
+            $0.status == .pending && touches($0, day: dayStart)
+        }
+    }
+
+    func hasFailedTranscription(on day: Date) -> Bool {
+        guard !isDemoMode else { return false }
+        let dayStart = calendar.startOfDay(for: day)
+        return AudioLibrary.shared.items.contains {
+            $0.status == .failed && touches($0, day: dayStart)
+        }
+    }
+
+    /// 兼容旧调用：未完成 = 待转写或转写失败。
+    func hasUnfinishedTranscription(on day: Date) -> Bool {
+        hasPendingTranscription(on: day) || hasFailedTranscription(on: day)
+    }
+
+    func hasPartialTranscription(on day: Date) -> Bool {
+        guard !isDemoMode else { return false }
+        let dayStart = calendar.startOfDay(for: day)
+        return AudioLibrary.shared.items.contains {
+            $0.status == .partial && touches($0, day: dayStart)
+        }
+    }
+
+    /// 会话完整性状态（全量会话口径，R07）。
+    private func sessionStatuses(for day: Date) -> [TopicSessionStatus] {
+        statusesByDay[calendar.startOfDay(for: day)] ?? []
+    }
+
+    /// 同一会话跨天原话（X04）：优先取紧邻当日边界的原话（当天之前由近到远 + 当天之后由近到远），
+    /// 上限 1200 字；不进入当日覆盖范围，只帮助模型理解承接、修改与撤回关系。
+    private func contextSentences(
+        forDay dayStart: Date,
+        byDay: [Date: [TranscriptSentence]],
+        descriptors: [String: SegmentDescriptor]
+    ) -> [TranscriptSentence] {
+        let daySegmentIDs = Set((byDay[dayStart] ?? []).map(\.audioSegmentID))
+        var sessionIDs = Set<UUID>()
+        for id in daySegmentIDs {
+            if let sid = descriptors[id]?.sessionID { sessionIDs.insert(sid) }
+        }
+        guard !sessionIDs.isEmpty else { return [] }
+        let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart)
+            ?? dayStart.addingTimeInterval(86_400)
+        var before: [TranscriptSentence] = []
+        var after: [TranscriptSentence] = []
+        for (otherDay, list) in byDay where otherDay != dayStart {
+            for sentence in list {
+                guard let sid = descriptors[sentence.audioSegmentID]?.sessionID,
+                      sessionIDs.contains(sid) else { continue }
+                if sentence.wallTime < dayStart {
+                    before.append(sentence)
+                } else if sentence.wallTime >= dayEnd {
+                    after.append(sentence)
+                }
+            }
+        }
+        before.sort { $0.wallTime > $1.wallTime }
+        after.sort { $0.wallTime < $1.wallTime }
+        var picked: [TranscriptSentence] = []
+        var chars = 0
+        let limit = 1200
+        for list in [before, after] {
+            for sentence in list {
+                let cost = sentence.text.count + 24
+                if chars + cost > limit { break }
+                picked.append(sentence)
+                chars += cost
+            }
+        }
+        return picked.sorted { lhs, rhs in
+            if lhs.wallTime != rhs.wallTime { return lhs.wallTime < rhs.wallTime }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private func contextText(for day: Date) -> (text: String, fingerprint: String)? {
+        let dayStart = calendar.startOfDay(for: day)
+        let context = contextSentences(
+            forDay: dayStart, byDay: sentencesByDay, descriptors: descriptorsByItem
+        )
+        guard !context.isEmpty else { return nil }
+        let lines = context.map { sentence in
+            "· \(Self.contextStamp(sentence.wallTime, timeZoneID: sentence.timeZoneID)) \(sentence.speaker.displayName)：\(sentence.text)"
+        }
+        let text = """
+        【同一会话跨天上下文】以下原话与今天属于同一场连续录音会话，但不在今天的时间线范围内：
+        \(lines.joined(separator: "\n"))
+        仅用于理解今天原话的承接、修改或撤回关系；不要为这些上下文原话生成今天的话题，也不要改变今天原话的句子编号与覆盖范围。
+        """
+        return (text, TopicDigestFingerprint.make(context))
+    }
+
+    private static func contextStamp(_ date: Date, timeZoneID: String?) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        formatter.timeZone = timeZoneID.flatMap(TimeZone.init(identifier:)) ?? .current
+        return formatter.string(from: date)
+    }
+
+    // MARK: - 组织话题
+
+    /// 回到前台 / 模型恢复可用时调用：清除自动失败标记并重新扫描有原话但缺有效 digest 的日期（R03-C）。
+    func refresh() {
+        guard !isDemoMode else { return }
+        AudioLibrary.shared.reload()
+        autoFailureVersion.removeAll()
+        refreshFromLibrary(triggerOrganize: true)
+    }
+
+    func organize(day: Date) async {
+        let dayStart = calendar.startOfDay(for: day)
+        if isDemoMode {
+            statusByDay[dayStart] = .failed("演示数据仅供预览，不执行真实整理")
+            return
+        }
+        if storeReadOnly {
+            let message = lastError ?? "话题记录当前只读，无法保存整理结果；请先处理存储恢复后再试"
+            dayErrors[dayStart] = message
+            statusByDay[dayStart] = .failed(message)
+            return
+        }
+        // 同一时间只允许一个整理任务；运行中再收到触发只记「待重跑」，结束后用最新输入再整理一次（R03）。
+        if let running = organizeTasks[dayStart] {
+            needsReorganize.insert(dayStart)
+            await running.value
+            return
+        }
+        autoFailureVersion.removeValue(forKey: dayStart)
+        let task = Task { @MainActor in
+            await self.runOrganize(day: dayStart)
+        }
+        organizeTasks[dayStart] = task
+        await task.value
+    }
+
+    private func runOrganize(day dayStart: Date) async {
+        defer { organizeTasks[dayStart] = nil }
+        repeat {
+            needsReorganize.remove(dayStart)
+            let startVersion = dayVersions[dayStart] ?? 0
+            statusByDay[dayStart] = .organizing
+            dayErrors[dayStart] = nil
+
+            refreshFromLibrary(triggerOrganize: false)
+            guard !storeReadOnly else {
+                let message = lastError ?? "话题记录当前只读，无法保存整理结果"
+                dayErrors[dayStart] = message
+                statusByDay[dayStart] = .failed(message)
+                return
+            }
+            let currentSentences = sentences(on: dayStart)
+            guard !currentSentences.isEmpty else {
+                let message = "这一天还没有可整理的转写内容"
+                dayErrors[dayStart] = message
+                statusByDay[dayStart] = .failed(message)
+                return
+            }
+            let statuses = sessionStatuses(for: dayStart)
+            let context = contextText(for: dayStart)
+            let contextFP = contextFingerprintByDay[dayStart] ?? Self.emptyContextFingerprint
+            let fingerprintBefore = TopicDigestFingerprint.make(currentSentences)
+                + "|" + TopicDigestFingerprint.make(statuses: statuses)
+                + "|" + contextFP
+
+            do {
+                let model = try TopicModelProvider.makeDefault()
+                LinkLog.write("话题：开始整理 \(dayKey(dayStart))，原话 \(currentSentences.count) 句")
+                let digest = try await TopicDigestService.organize(
+                    sentences: currentSentences,
+                    sessionStatuses: statuses,
+                    model: model,
+                    algorithmVersion: Self.algorithmVersion,
+                    calendar: calendar,
+                    extraInstructions: context?.text,
+                    contextFingerprint: contextFP
+                )
+                // 模型调用期间输入发生变化（新增/删除/重转/完整性或跨天上下文变化）：丢弃旧结果，用最新输入重跑（R03）。
+                refreshFromLibrary(triggerOrganize: false)
+                let latest = sentences(on: dayStart)
+                let latestStatuses = sessionStatuses(for: dayStart)
+                let latestContextFP = contextFingerprintByDay[dayStart] ?? Self.emptyContextFingerprint
+                let fingerprintAfter = TopicDigestFingerprint.make(latest)
+                    + "|" + TopicDigestFingerprint.make(statuses: latestStatuses)
+                    + "|" + latestContextFP
+                let versionAfter = dayVersions[dayStart] ?? 0
+                if fingerprintAfter != fingerprintBefore || versionAfter != startVersion
+                    || needsReorganize.contains(dayStart) {
+                    needsReorganize.insert(dayStart)
+                    continue
+                }
+                // 只有真正落盘成功才算 .ready（R04）
+                if storeDigest(digest, for: dayStart) {
+                    dayErrors[dayStart] = nil
+                    statusByDay[dayStart] = .ready
+                    autoFailureVersion.removeValue(forKey: dayStart)
+                    let actions = digest.topics.reduce(0) { $0 + $1.actionItems.count }
+                    LinkLog.write("话题：整理完成 \(dayKey(dayStart))，话题 \(digest.topics.count) 个，待办 \(actions) 条")
+                } else {
+                    let reason = lastError ?? "话题记录保存失败，旧记录未改动"
+                    dayErrors[dayStart] = reason
+                    statusByDay[dayStart] = .failed(reason)
+                    LinkLog.write("话题：整理结果保存失败 \(dayKey(dayStart))：\(reason)")
+                    return
+                }
+            } catch {
+                let message: String
+                if let unavailable = error as? TopicModelUnavailableError {
+                    message = unavailable.message
+                } else if let service = error as? TopicDigestServiceError {
+                    message = Self.describe(service)
+                } else {
+                    message = error.localizedDescription
+                }
+                // R03-A：失败前检查等待中的新版本/新输入；有新版本就继续重跑，不能直接吞掉更新
+                refreshFromLibrary(triggerOrganize: false)
+                let latestVersion = dayVersions[dayStart] ?? 0
+                if needsReorganize.contains(dayStart) || latestVersion != startVersion {
+                    needsReorganize.insert(dayStart)
+                    continue
+                }
+                autoFailureVersion[dayStart] = latestVersion
+                dayErrors[dayStart] = message
+                statusByDay[dayStart] = .failed(message)
+                LinkLog.write("话题：整理失败 \(dayKey(dayStart))：\(message)")
+                return
+            }
+        } while needsReorganize.contains(dayStart)
+    }
+
+    private static let algorithmVersion = TopicDigestValidator.currentAlgorithmVersion
+
+    private static func describe(_ error: TopicDigestServiceError) -> String {
+        switch error {
+        case .unavailable:
+            return "本机语义模型暂时不可用"
+        case .generationFailed(let reason):
+            return "本机整理失败：\(reason)"
+        case .parsing:
+            return "整理结果格式异常，已丢弃本次结果，请重试"
+        case .invalidInput(_, let reason):
+            return "转写时间或定位数据异常（\(reason)），已跳过本次整理"
+        case .validation(let validation):
+            switch validation {
+            case .uncoveredSentences(let ids):
+                return "整理结果漏掉了 \(ids.count) 句原话，已丢弃本次结果"
+            case .actionWithoutEvidence, .actionUnknownEvidence, .actionEvidenceOutsideTopic:
+                return "整理结果里有缺少原话依据的待办，已丢弃本次结果"
+            case .actionUnsupportedEvidence(let i, let a, let reason):
+                return "第 \(i + 1) 个话题第 \(a + 1) 条待办的证据不成立（\(reason)），已丢弃本次结果"
+            case .summaryUnsupportedToken(let i, let token):
+                return "第 \(i + 1) 个话题的摘要出现原话没有的「\(token)」，已丢弃本次结果"
+            case .outputBudgetExceeded(let reason):
+                return "整理结果超出输出预算（\(reason)），已丢弃本次结果，请重试"
+            default:
+                return "整理结果未通过证据校验，已丢弃本次结果"
+            }
+        }
+    }
+
+    // MARK: - 落盘
+
+    private struct StoredDigest: Codable {
+        let dayKey: String
+        var digest: ConversationDigest
+    }
+
+    private func dayKey(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: day)
+    }
+
+    private func loadDigests() {
+        guard FileManager.default.fileExists(atPath: storeURL.path) else {
+            stored = [:]
+            return
+        }
+        guard let data = try? Data(contentsOf: storeURL) else {
+            storeReadOnly = true
+            lastError = "话题记录读取失败，已暂停写入以免覆盖历史（可重建话题记录，原文件会先备份）"
+            return
+        }
+        do {
+            let list = try LinkPayload.decoder.decode([StoredDigest].self, from: data)
+            stored = Dictionary(list.map { ($0.dayKey, $0.digest) }, uniquingKeysWith: { _, latest in latest })
+        } catch {
+            storeReadOnly = true
+            // 保留损坏文件副本，方便后续恢复；本次不覆盖。备份失败也要如实提示（R04）。
+            let backup = storeURL.appendingPathExtension("corrupt-\(Int(Date().timeIntervalSince1970))")
+            do {
+                try FileManager.default.copyItem(at: storeURL, to: backup)
+                lastError = "话题记录损坏，已备份到 \(backup.lastPathComponent)，暂不覆盖（可重建话题记录）"
+            } catch {
+                lastError = "话题记录损坏，且备份失败（\(error.localizedDescription)），已暂停写入"
+            }
+        }
+    }
+
+    /// 明确由用户触发的恢复入口（R04）：先备份原文件，再重建空的派生记录并退出只读。
+    @discardableResult
+    func resetCorruptStore() -> Bool {
+        guard !isDemoMode else { return false }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: storeURL.path) {
+            let backup = storeURL.appendingPathExtension("recovery-\(Int(Date().timeIntervalSince1970))")
+            do {
+                try fm.copyItem(at: storeURL, to: backup)
+                lastError = "已备份原话题记录到 \(backup.lastPathComponent)，正在重建"
+            } catch {
+                lastError = "恢复失败：无法备份原话题记录（\(error.localizedDescription)）"
+                return false
+            }
+        }
+        stored = [:]
+        snapshots = [:]
+        statusByDay = [:]
+        dayErrors = [:]
+        storeReadOnly = false
+        if !saveDigests() {
+            storeReadOnly = true
+            lastError = "恢复失败：新话题记录写入失败（\(lastError ?? "未知原因")）"
+            return false
+        }
+        lastError = nil
+        autoFailureVersion.removeAll()
+        refreshFromLibrary(triggerOrganize: true)
+        return true
+    }
+
+    private func saveDigests() -> Bool {
+        guard !storeReadOnly else {
+            lastError = "话题记录当前为只读（读取失败保护），未写入新结果"
+            return false
+        }
+        let list = stored.map { StoredDigest(dayKey: $0.key, digest: $0.value) }
+            .sorted { $0.dayKey < $1.dayKey }
+        let data: Data
+        do {
+            data = try LinkPayload.encoder.encode(list)
+        } catch {
+            lastError = "话题记录编码失败（\(error.localizedDescription)），未写入"
+            return false
+        }
+        do {
+            try data.write(to: storeURL, options: .atomic)
+            return true
+        } catch {
+            lastError = "话题记录写入失败（\(error.localizedDescription)）"
+            return false
+        }
+    }
+
+    /// 返回是否落盘成功；失败时回滚内存并保留具体原因（R04）。
+    @discardableResult
+    private func storeDigest(_ digest: ConversationDigest, for day: Date) -> Bool {
+        let key = dayKey(day)
+        let old = stored[key]
+        stored[key] = digest
+        if !saveDigests() {
+            if let old { stored[key] = old } else { stored.removeValue(forKey: key) }
+            if lastError == nil { lastError = "话题记录写入失败" }
+            return false
+        }
+        if !storeReadOnly { lastError = nil }
+        rebuildSnapshot(for: day)
+        return true
+    }
+
+    private func rebuildSnapshot(for day: Date) {
+        let dayStart = calendar.startOfDay(for: day)
+        let list = sentencesByDay[dayStart] ?? []
+        guard !list.isEmpty, let digest = stored[dayKey(dayStart)] else {
+            snapshots.removeValue(forKey: dayStart)
+            return
+        }
+        let sessionFingerprint = statusFingerprintByDay[dayStart] ?? Self.emptyStatusFingerprint
+        snapshots[dayStart] = TopicTimelineLayout.snapshot(
+            for: dayStart,
+            sentences: list,
+            digest: digest,
+            calendar: calendar,
+            completenessNotes: notesByDay[dayStart] ?? [],
+            sessionStatusFingerprint: sessionFingerprint
+        )
+    }
+
+    private func parseDayKey(_ key: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.date(from: key)
+    }
+
+    private func observeLibrary() {
+        AudioLibrary.shared.$items
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, !self.isDemoMode else { return }
+                self.refreshFromLibrary(triggerOrganize: true)
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - DEBUG 截图用演示数据（不写盘、不参与真实转写）
+
+    #if DEBUG
+    private func seedDemoForPreview() {
+        let day = calendar.startOfDay(for: Date())
+        func at(_ hour: Int, _ minute: Int, _ second: Int = 0) -> Date {
+            calendar.date(byAdding: .second, value: second,
+                          to: calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day)!)!
+        }
+        func line(_ id: String, _ text: String, _ time: Date, _ speaker: Speaker, offset: Double) -> TranscriptSentence {
+            TranscriptSentence(
+                id: id, audioSegmentID: "seg-demo-session", audioOffset: offset, audioDuration: 4,
+                text: text, wallTime: time, isTimeEstimated: false, speaker: speaker
+            )
+        }
+        let sentences: [TranscriptSentence] = [
+            line("d1", "试点门店名单你确定了吗？", at(9, 32, 15), .other(name: "同事 A"), offset: 0),
+            line("d2", "北京先选五家，望京和国贸各一家。", at(9, 32, 21), .me, offset: 6),
+            line("d3", "那周五之前能给我完整名单吗？", at(9, 32, 31), .other(name: "同事 A"), offset: 16),
+            line("d4", "可以，我周五之前把试点名单发给你。", at(9, 32, 38), .me, offset: 23),
+            line("d5", "培训安排谁来跟？", at(9, 34, 5), .other(name: "同事 B"), offset: 50),
+            line("d6", "我负责约下周的门店培训，周一下午先对一版流程。", at(9, 34, 12), .me, offset: 57),
+            line("d7", "供应商那边报价调整确认了吗？", at(14, 20, 10), .other(name: "供应商 张总"), offset: 0),
+            line("d8", "我周四前确认付款周期，并让对方重新报价。", at(14, 20, 18), .me, offset: 8),
+            line("d9", "行，我让财务核对一下，明天下午回复你最终报价。", at(14, 20, 26), .other(name: "供应商 张总"), offset: 16),
+            line("d10", "周末天气怎么样？", at(19, 5, 3), .other(name: "家人"), offset: 0),
+            line("d11", "预报说周六晴天，温度挺舒服的。", at(19, 5, 11), .other(name: "家人"), offset: 8),
+            line("d12", "那周末在家晒晒太阳，挺好的。", at(19, 5, 20), .me, offset: 17)
+        ]
+        let draft = TopicDigestDraft(
+            topics: [
+                TopicDraft(
+                    title: "北京门店试点名单与培训安排",
+                    summary: "确定北京先选五家门店试点（望京、国贸各一家），我周五前把名单发给同事A；周一下午先对培训流程，再约下周门店培训。",
+                    sentenceIDs: ["d1", "d2", "d3", "d4", "d5", "d6"],
+                    actionItems: [
+                        TopicActionDraft(text: "周五前把试点门店名单发给同事A", evidenceSentenceIDs: ["d3", "d4"], deadlineText: "周五之前"),
+                        TopicActionDraft(text: "周一下午先对一版培训流程，并约下周门店培训", evidenceSentenceIDs: ["d6"], deadlineText: "下周一下午")
+                    ]
+                ),
+                TopicDraft(
+                    title: "供应商报价调整与付款周期",
+                    summary: "我周四前确认付款周期并请供应商重新报价；对方让财务核对后，明天下午回复最终报价。",
+                    sentenceIDs: ["d7", "d8", "d9"],
+                    actionItems: [
+                        TopicActionDraft(text: "周四前确认付款周期", evidenceSentenceIDs: ["d8"], deadlineText: "周四前")
+                    ]
+                ),
+                TopicDraft(
+                    title: "周末天气与休闲安排",
+                    summary: "聊了周末天气：预报周六晴天、温度舒服，适合在家晒太阳，只是闲聊，没有约定要做的事。",
+                    sentenceIDs: ["d10", "d11", "d12"],
+                    actionItems: []
+                )
+            ]
+        )
+        guard let digest = try? TopicDigestValidator.validate(draft: draft, sentences: sentences, modelID: "demo-preview") else {
+            // 演示数据必须自身通过证据校验；不通过时宁可空着也不展示伪造的演示摘要。
+            return
+        }
+        let snapshot = TopicTimelineLayout.snapshot(
+            for: day, sentences: sentences, digest: digest, calendar: calendar,
+            completenessNotes: ["演示数据：仅用于预览话题时间线布局，非真实录音"]
+        )
+        demoSnapshot = (day, snapshot)
+    }
+    #endif
+}

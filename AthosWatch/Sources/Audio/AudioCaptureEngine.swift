@@ -5,7 +5,7 @@ import Foundation
 ///
 /// 关键设计：
 /// 1. 音频线程只做「转换 + 分帧 + 判定 + 入队」，不做磁盘 I/O；
-/// 2. 所有写盘操作在独立串行队列执行，队列积压时丢弃最旧的缓冲并计数；
+/// 2. 所有写盘操作、以及**整轮会话的结算**都在独立串行队列执行；
 /// 3. 维护 1.5s 预录环形缓冲，开门瞬间回吐，保证第一个字不被切掉。
 final class AudioCaptureEngine {
 
@@ -23,6 +23,15 @@ final class AudioCaptureEngine {
         }
     }
 
+    /// 停止时的整轮结算结果（P1-R2-01）：包含本轮已经轮换过的全部有效片段，
+    /// 不再依赖还挂在主线程队列上的异步回调。
+    struct StopResult {
+        let segments: [SegmentInfo]
+        let issue: SegmentSaveIssue?
+
+        var saveFailed: Bool { issue != nil }
+    }
+
     private let engine = AVAudioEngine()
     private let gate: SonicGate
     private let writerQueue = DispatchQueue(label: "com.athos.writer", qos: .utility)
@@ -36,6 +45,25 @@ final class AudioCaptureEngine {
     private var pendingWrites = 0
     private var frameCounter = 0
     private(set) var droppedBuffers = 0
+
+    // MARK: 会话身份与回调隔离（P1-R2-01 / P1-R3-01）
+    //
+    // `sessionSequence` 只在 `writerQueue` 上读写：`lastIssued` 单调递增、永不复位，
+    // `current` 是当前有效会话，停止/作废只清 `current`，所以每一轮会话的 token 都不同。
+    // `captureToken` 由 `captureLock` 保护（音频线程读取、主线程在开始/停止时替换），
+    // tap 与合成信号在创建时捕获不可变的会话 token，不再在每次回调里重新读取。
+    // `deliveryToken` 只在主线程读写，主线程投递用 `== token` 校验旧回调。
+    private var sessionSequence = SessionTokenSequence()
+    private var captureToken: UInt64 = 0
+    private let captureLock = NSLock()
+    private var deliveryToken: UInt64 = 0
+    private var sessionSegments: [SegmentInfo] = []
+    /// 会话累计（成功片段数/时长/最严重保存问题）由纯逻辑结算器维护。
+    private var settlement = SegmentSessionSettlement()
+
+    /// 输入 tap 是否已经安装。不能用 `engine.isRunning` 推断：
+    /// 音频中断后引擎可能已停止，但 tap 仍然挂着（P1-R2-03）。
+    private var tapInstalled = false
 
     // MARK: 后台存活心跳
     //
@@ -72,9 +100,18 @@ final class AudioCaptureEngine {
         interleaved: false
     )
 
-    init(gate: SonicGate = SonicGate()) {
+    /// 写入故障配置：生产走 `configuredWriterFault()`（Release 恒为 `.none`），
+    /// 测试可显式注入。
+    private let writerFault: SegmentWriterFault
+
+    init(
+        gate: SonicGate = SonicGate(),
+        directory: URL = SegmentInfo.directory,
+        writerFault: SegmentWriterFault? = nil
+    ) {
         self.gate = gate
-        self.directory = SegmentInfo.directory
+        self.directory = directory
+        self.writerFault = writerFault ?? Self.configuredWriterFault()
         // 预录窗口在这里就确定，而不是等 start()：合成信号通路不启动引擎，
         // 若留到 start() 里设置，预录缓冲会永远被裁成 0。
         self.preRollLimitFrames = AVAudioFramePosition(
@@ -87,6 +124,40 @@ final class AudioCaptureEngine {
     }
 
     // MARK: - 生命周期
+
+    /// 开启新一轮会话：重置本轮结算统计并换发一个**从未使用过**的 token。
+    /// 必须在安装 tap / 开始灌入合成信号**之前**调用；返回本次会话标识。
+    @discardableResult
+    func beginSession() -> UInt64 {
+        var token: UInt64 = 0
+        writerQueue.sync {
+            token = sessionSequence.begin()
+            sessionSegments.removeAll()
+            settlement.reset()
+        }
+        setCaptureToken(token)
+        deliveryToken = token
+        return token
+    }
+
+    private func setCaptureToken(_ value: UInt64) {
+        captureLock.lock()
+        captureToken = value
+        captureLock.unlock()
+    }
+
+    private func currentCaptureToken() -> UInt64 {
+        captureLock.lock()
+        defer { captureLock.unlock() }
+        return captureToken
+    }
+
+    /// 该 token 是否仍是当前采集会话（音频线程读取 tap 回调前校验）。
+    private func isCaptureTokenActive(_ token: UInt64) -> Bool {
+        captureLock.lock()
+        defer { captureLock.unlock() }
+        return token != 0 && captureToken == token
+    }
 
     func start() throws {
         guard let targetFormat = Self.targetFormat else {
@@ -104,20 +175,36 @@ final class AudioCaptureEngine {
         }
         converter = conv
         preRollLimitFrames = AVAudioFramePosition(1.5 * targetFormat.sampleRate)
+        preRoll.removeAll()
+        preRollFrames = 0
 
         // 上次被强杀留下的「正在写」占位必须在这里清掉：新进程里没有 writer，
         // 留着它们等于把这些分片判成永远发不出去，白占手表存储。
         SegmentWriter.sweepStaleMarkers(in: directory)
 
-        input.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
-            self?.handle(buffer: buffer, targetFormat: targetFormat)
+        // 上一轮若因异常没有清理 tap，先摘掉再安装，避免重复 tap（P1-R2-03）。
+        if tapInstalled {
+            input.removeTap(onBus: 0)
+            tapInstalled = false
         }
+        let sessionToken = beginSession()
+        gate.reset()
+        // tap 回调绑定创建时的会话标识（不可变），停止/重启后旧 tap 投递的缓冲
+        // 一律被 `isCaptureTokenActive` 拒绝，不会重新读取新会话的标识。
+        input.installTap(onBus: 0, bufferSize: 1600, format: inputFormat) { [weak self] buffer, _ in
+            self?.handle(buffer: buffer, targetFormat: targetFormat, token: sessionToken)
+        }
+        tapInstalled = true
 
         engine.prepare()
         do {
             try engine.start()
         } catch {
-            input.removeTap(onBus: 0)
+            if tapInstalled {
+                input.removeTap(onBus: 0)
+                tapInstalled = false
+            }
+            abandonSession()
             throw CaptureError.engineStartFailed(error.localizedDescription)
         }
 
@@ -126,52 +213,89 @@ final class AudioCaptureEngine {
         Self.writeHeartbeat("session start")
     }
 
-    /// 停止采集，并**同步**收尾当前切片。
+    /// 启动失败时作废刚开启的会话，避免残留 token。
+    private func abandonSession() {
+        deliveryToken = 0
+        setCaptureToken(0)
+        writerQueue.sync {
+            _ = sessionSequence.endCurrent()
+            sessionSegments.removeAll()
+            settlement.reset()
+        }
+    }
+
+    /// 停止采集，并**同步**结算整轮会话。
     ///
-    /// 返回值是最后一片的元数据。这里必须同步返回而不是走 `onSegment` 回调：
-    /// 调用方（`RecordingController.stop()`）紧接着就要判断「这一轮到底录到没有」，
-    /// 异步回调赶到之前它只能看到旧计数，于是明明录了一大段却报「没听到人声」。
-    ///
-    /// 更要紧的是：切片改按 10 分钟收尾后，**用户按下停止就是最常见的收片时机**。
-    /// 之前 `flushWriter()` 只 close 不返回 info，最后一片永远不会登记、不会传，
-    /// 等于每次手动停止都丢一段。
-    @discardableResult
-    func stop() -> SegmentInfo? {
-        if engine.isRunning {
+    /// 返回值包含本轮所有有效片段（含此前轮换过的）与最严重的保存问题。
+    /// 停止前先作废投递 token，之后到达的旧回调不会再影响调用方；
+    /// 所有写盘闭包在 `writerQueue` 上先于本次结算执行，因此不会漏算或错算。
+    func stop() -> StopResult {
+        deliveryToken = 0
+        if tapInstalled {
             engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning {
             engine.stop()
         }
         Self.writeHeartbeat("session stop frames=\(processedFrames)")
         processedFrames = 0
         framesSinceHeartbeat = 0
-        let flushed = finishOpenChunk()
+
+        setCaptureToken(0)
+        let settled: StopResult = writerQueue.sync {
+            guard sessionSequence.endCurrent() != nil else { return StopResult(segments: [], issue: nil) }
+            if let finished = writer {
+                writer = nil
+                let outcome = finished.close()
+                apply(outcome, token: 0, notify: false)
+            }
+            let result = StopResult(segments: sessionSegments, issue: settlement.issue)
+            sessionSegments.removeAll()
+            settlement.reset()
+            return result
+        }
+
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         gate.reset()
         preRoll.removeAll()
         preRollFrames = 0
-        return flushed
+        return settled
     }
 
     /// 被来电等中断抢占后恢复。不重建 tap，只重启引擎。
-    func resumeAfterInterruption() {
-        guard !engine.isRunning else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        try? engine.start()
-        gate.reset()
+    /// 明确返回是否恢复成功：上层只有拿到 true 才能切回监听/录音（P1-09）。
+    @discardableResult
+    func resumeAfterInterruption() -> Bool {
+        if engine.isRunning { return true }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.record, mode: .measurement, options: [])
+            try session.setActive(true)
+            try engine.start()
+        } catch {
+            return false
+        }
+        guard engine.isRunning else { return false }
+        // 只清连续帧判定，保留当前切片的墙钟进度，避免 10 分钟边界被中断清零（P1-R2-03）。
+        gate.resetForResume()
         preRoll.removeAll()
         preRollFrames = 0
+        return true
     }
 
     // MARK: - 音频线程
 
-    private func handle(buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat) {
+    private func handle(buffer: AVAudioPCMBuffer, targetFormat: AVAudioFormat, token: UInt64) {
         guard let converted = convert(buffer, to: targetFormat) else { return }
-        process(converted: converted)
+        process(converted: converted, token: token)
     }
 
     /// 把已转换好的 16k 单声道缓冲送入门控与写盘流程。
     /// 抽出来是为了让合成信号（模拟器验证）走完全相同的链路。
-    func process(converted: AVAudioPCMBuffer) {
+    /// `token` 是产生该缓冲的会话标识，必须由调用方在会话创建时捕获并原样传入。
+    func process(converted: AVAudioPCMBuffer, token: UInt64) {
+        guard isCaptureTokenActive(token) else { return }
 
         // 逐 20ms 帧送入门控
         let framesPerStep = Int(converted.format.sampleRate * 0.02)
@@ -192,46 +316,51 @@ final class AudioCaptureEngine {
 
             switch event {
             case .opened:
+                #if DEBUG
                 Self.trace("gate opened")
-                flushPreRollThenOpenSegment(format: converted.format)
+                #endif
+                flushPreRollThenOpenSegment(format: converted.format, token: token)
                 recordedInThisBuffer = true
             case .closed:
+                #if DEBUG
                 Self.trace("gate closed（只暂停写盘，不收片）")
+                #endif
                 // 不再 closeSegment()。收片（关文件 → 触发传输 → 手机转写）
                 // 只发生在切片满 10 分钟或用户手动停止时，见 `.rotated` 与 `stop()`。
-                // 之前在这里收片，等于每静默 45 秒就发半句话给手机去转写，
-                // 待办只能从碎片里抽，这就是「仍然马上转写并传过去」的来源。
                 recordedInThisBuffer = true
             case .rotated:
+                #if DEBUG
                 Self.trace("gate rotated（满一片，收尾并开新片）")
+                #endif
                 recordedInThisBuffer = true
-                rotateChunk(format: converted.format)
+                rotateChunk(format: converted.format, token: token)
             case .level:
                 break
             }
 
             frameCounter += 1
-            // 记住最近一帧的读数，给心跳用。心跳里带 dBFS 是有原因的：
-            // 「数字不动」有两种可能——麦克风没输入（-140 dBFS 死值），
-            // 或者有输入但一直是环境噪声（比如 -55 dBFS 附近浮动）。
-            // 只看门控状态分不出来，看这一对数一眼就能分。
             lastReading = event.reading
             if frameCounter % 5 == 0 {
                 let captured = event
-                DispatchQueue.main.async { [weak self] in self?.onEvent?(captured) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.deliveryToken == token else { return }
+                    self.onEvent?(captured)
+                }
             }
+            #if DEBUG
             if frameCounter % 50 == 0 {
                 let reading = event.reading
                 Self.trace(String(format: "lvl=%.1f floor=%.1f open=%.1f zcr=%.3f state=%@",
                                   reading.levelDBFS, reading.noiseFloorDBFS, reading.openThresholdDBFS,
                                   reading.zeroCrossingRate, reading.state.rawValue))
             }
+            #endif
             offset += count
         }
 
         // 整块只写一次：录过就写，没录过就只进预录缓冲。
         if recordedInThisBuffer || gate.state == .recording {
-            enqueueWrite(converted)
+            enqueueWrite(converted, token: token)
         }
 
         // 未开门时维护预录环形缓冲
@@ -335,18 +464,16 @@ final class AudioCaptureEngine {
         return copy
     }
 
-    private func flushPreRollThenOpenSegment(format: AVAudioFormat) {
+    private func flushPreRollThenOpenSegment(format: AVAudioFormat, token: UInt64) {
         let buffered = preRoll
         preRoll.removeAll()
         preRollFrames = 0
 
         writerQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionSequence.isCurrent(token) else { return }
             // **关键**：同一片里反复开口（说一段 → 静默 → 接着说）不能新建文件。
-            // 之前无条件 openSegmentLocked，而它第一件事是 `writer?.close()`，
-            // 于是每次重新开口都把前一半音频关进一个不再有人认领的文件里。
             if self.writer == nil {
-                self.openSegmentLocked(format: format)
+                self.openSegmentLocked(format: format, token: token)
             }
             for buffer in buffered {
                 self.writer?.write(buffer)
@@ -356,35 +483,79 @@ final class AudioCaptureEngine {
 
     /// 满一片：收尾当前文件（触发 `onSegment` → 传输 → 手机转写），
     /// 若此刻正在说话则顺手开新片，让下一分钟的内容直接进新文件。
-    private func rotateChunk(format: AVAudioFormat) {
+    private func rotateChunk(format: AVAudioFormat, token: UInt64) {
         let stillRecording = gate.state == .recording
-        closeSegment()
+        closeSegment(token: token)
         if stillRecording {
-            openSegment(format: format)
+            openSegment(format: format, token: token)
         }
     }
 
     // MARK: - 写盘（仅在 writerQueue 上调用）
 
-    private func openSegment(format: AVAudioFormat) {
+    private func openSegment(format: AVAudioFormat, token: UInt64) {
         writerQueue.async { [weak self] in
-            self?.openSegmentLocked(format: format)
+            guard let self, self.sessionSequence.isCurrent(token) else { return }
+            self.openSegmentLocked(format: format, token: token)
         }
     }
 
-    private func openSegmentLocked(format: AVAudioFormat) {
-        writer?.close()
+    /// 调试 / 测试用写入故障注入，由启动参数配置；Release 恒为 `.none`。
+    private static func configuredWriterFault() -> SegmentWriterFault {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-simulateMarkerFailure") {
+            return SegmentWriterFault(failMarkerCreation: true)
+        }
+        if let index = args.firstIndex(of: "-simulateWriteFailureAfter"),
+           index + 1 < args.count,
+           let succeedCount = Int(args[index + 1]) {
+            return SegmentWriterFault(failFlushFromIndex: max(1, succeedCount + 1))
+        }
+        if args.contains("-simulateWriteFailure") {
+            return SegmentWriterFault(failFlushFromIndex: 1)
+        }
+        if args.contains("-simulateFileInfoUnavailable") {
+            return SegmentWriterFault(failAttributeRead: true)
+        }
+        if args.contains("-simulateRecoveryMarkerFailure") {
+            return SegmentWriterFault(failRecoveryMarkerCreation: true)
+        }
+        if args.contains("-simulateSidecarFailure") {
+            return SegmentWriterFault(failSidecarWrite: true)
+        }
+        if args.contains("-simulateMarkerRemovalFailure") {
+            return SegmentWriterFault(failMarkerRemoval: true)
+        }
+        if args.contains("-simulateUnreadableAudio") {
+            return SegmentWriterFault(injectUnreadableAudio: true)
+        }
+        #endif
+        return .none
+    }
+
+    private func openSegmentLocked(format: AVAudioFormat, token: UInt64) {
+        if let existing = writer {
+            writer = nil
+            apply(existing.close(), token: token, notify: true)
+        }
         do {
-            writer = try SegmentWriter(directory: directory, format: format)
+            writer = try SegmentWriter(
+                directory: directory,
+                format: format,
+                fault: writerFault
+            )
         } catch {
             writer = nil
-            DispatchQueue.main.async { [weak self] in
-                self?.onError?("无法创建录音文件：\(error.localizedDescription)")
+            // 创建失败（含 `.writing` 占位失败）必须进入本轮失败结算（P0-01 / P1-R2-01）。
+            let first = settlement.recordFailure(.nothingWritten)
+            if first {
+                deliverError("无法创建录音文件：\(error.localizedDescription)", token: token)
             }
         }
     }
 
-    private func enqueueWrite(_ buffer: AVAudioPCMBuffer) {
+    private func enqueueWrite(_ buffer: AVAudioPCMBuffer, token: UInt64) {
         // 队列积压过多说明磁盘跟不上，丢弃本缓冲而不是无限堆积
         guard pendingWrites < 40, let copy = copyBuffer(buffer) else {
             droppedBuffers += 1
@@ -393,40 +564,66 @@ final class AudioCaptureEngine {
         pendingWrites += 1
         writerQueue.async { [weak self] in
             guard let self else { return }
+            defer { self.pendingWrites -= 1 }
+            guard self.sessionSequence.isCurrent(token) else { return }
             self.writer?.write(copy)
-            self.pendingWrites -= 1
         }
     }
 
-    private func closeSegment() {
+    private func closeSegment(token: UInt64) {
         writerQueue.async { [weak self] in
-            guard let self, let finished = self.writer else { return }
-            let info = finished.close()
+            guard let self, self.sessionSequence.isCurrent(token), let finished = self.writer else { return }
             self.writer = nil
+            let outcome = finished.close()
+            self.apply(outcome, token: token, notify: true)
+        }
+    }
+
+    /// 在 `writerQueue` 上把一次收尾结果并入当前会话统计。
+    private func apply(_ outcome: SegmentCloseOutcome, token: UInt64, notify: Bool) {
+        switch outcome {
+        case .saved(let info):
             guard info.duration >= 0.5 else {
-                try? FileManager.default.removeItem(at: info.url)
+                discardShort(info)
                 return
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.onSegment?(info)
+            sessionSegments.append(info)
+            settlement.recordSaved(duration: info.duration)
+            if notify {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.deliveryToken == token, token != 0 else { return }
+                    self.onSegment?(info)
+                }
+            }
+        case .empty:
+            break
+        case .failed(let issue):
+            // 首次出现或后发生的问题更严重时才即时更新提示（P1-R4-02）：
+            // 较早的轻度异常不会阻止后续内容损失提示送达。
+            let changed = settlement.recordFailure(issue)
+            if notify, changed {
+                let current = settlement.issue ?? issue
+                let message = SegmentSaveIssuePolicy.message(current, producedCount: settlement.producedCount)
+                deliverError(message, token: token)
             }
         }
     }
 
-    /// 同步收尾当前切片并返回元数据。时长 < 0.5 秒的当作噪声，删掉不登记。
-    private func finishOpenChunk() -> SegmentInfo? {
-        writerQueue.sync { () -> SegmentInfo? in
-            guard let finished = self.writer else { return nil }
-            let info = finished.close()
-            self.writer = nil
-            guard info.duration >= 0.5 else {
-                try? FileManager.default.removeItem(at: info.url)
-                return nil
-            }
-            return info
+    private func deliverError(_ message: String, token: UInt64) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.deliveryToken == token, token != 0 else { return }
+            self.onError?(message)
         }
     }
-    // MARK: - 合成信号（仅模拟器验证用）
+
+    private func discardShort(_ info: SegmentInfo) {
+        let sidecar = info.url.deletingPathExtension().appendingPathExtension("json")
+        try? FileManager.default.removeItem(at: info.url)
+        try? FileManager.default.removeItem(at: sidecar)
+    }
+
+    #if DEBUG
+    // MARK: - 合成信号（仅模拟器 / 调试验证用，Release 不编译）
 
     /// 诊断输出：写到 Documents/athos-trace.log，便于模拟器自动化验证后回读。
     ///
@@ -455,7 +652,11 @@ final class AudioCaptureEngine {
     /// 结构：2s 静音 → 3s 语音 → 4s 静音 → 3s 语音
     func runSyntheticPass(totalSeconds: Double = 12, speed: Double = 1.0) {
         guard let format = Self.targetFormat else { return }
-        Self.trace("synthetic pass begin, total=\(totalSeconds)s speed=\(speed)")
+        // 合成信号同样绑定创建时的会话标识：停止/重启后旧合成流不再写入，
+        // 延迟的结束回调也不会作用到新会话（P1-R3-01）。
+        let sessionToken = currentCaptureToken()
+        guard sessionToken != 0 else { return }
+        Self.trace("synthetic pass begin, total=\(totalSeconds)s speed=\(speed) token=\(sessionToken)")
         let sampleRate = format.sampleRate
         let frameLength = Int(sampleRate * 0.02)
         let frameInterval = 0.02 / max(speed, 0.1)
@@ -466,6 +667,10 @@ final class AudioCaptureEngine {
             guard let self else { return }
             var time: Double = 0
             while time < totalSeconds {
+                guard self.isCaptureTokenActive(sessionToken) else {
+                    Self.trace("synthetic pass aborted: session \(sessionToken) ended")
+                    return
+                }
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: format,
                                                     frameCapacity: AVAudioFrameCount(frameLength)) else { break }
                 buffer.frameLength = AVAudioFrameCount(frameLength)
@@ -481,16 +686,17 @@ final class AudioCaptureEngine {
                         }
                     }
                 }
-                self.process(converted: buffer)
+                self.process(converted: buffer, token: sessionToken)
                 time += 0.02
                 usleep(useconds_t(frameInterval * 1_000_000))
             }
-            if self.gate.state == .recording {
-                self.closeSegment()
-            }
+            // 不再在这里异步 closeSegment：收尾统一交给 stop() 在 writerQueue 上同步结算，
+            // 避免「先关片、后停止」之间的结果竞争（P1-R2-01）。
             Self.trace("synthetic pass end, dropped=\(self.droppedBuffers)")
             let done = self.onSyntheticFinished
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                // 结束回调只对原会话生效：会话已停止或被新会话替换时丢弃。
+                guard let self, self.deliveryToken == sessionToken, sessionToken != 0 else { return }
                 done?()
             }
         }
@@ -498,7 +704,7 @@ final class AudioCaptureEngine {
 
     /// 合成信号跑完后回调（主线程），供界面提示
     var onSyntheticFinished: (() -> Void)?
-
+    #endif
 }
 
 extension GateEvent {

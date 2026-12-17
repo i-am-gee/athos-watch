@@ -1846,6 +1846,22 @@ do {
     check("AppVersion.current 是合法版本号", VersionStamp(value: AppVersion.current) != nil, AppVersion.current)
 }
 
+do {
+    // 转写术语表解析：分隔符 / 去空白引号 / 去重（忽略大小写）/ 限长 / 限数
+    let parsed = TranscriptionGlossary.parse(" CD，MAU\ncd、SLA;\t\"H5\" ; 堂食 , 这个术语特别特别特别特别特别特别特别特别长超过上限的词条 , 外卖 ")
+    check("术语表按换行/逗号/顿号/分号切分、去重忽略大小写并保留首次写法",
+          parsed == ["CD", "MAU", "SLA", "H5", "堂食", "外卖"], "\(parsed)")
+    check("术语表默认文本可解析且条数等于默认词条",
+          TranscriptionGlossary.parse(TranscriptionGlossary.defaultText) == TranscriptionGlossary.defaultTerms,
+          "\(TranscriptionGlossary.parse(TranscriptionGlossary.defaultText))")
+    let many = (0..<150).map { "术语\($0)" }.joined(separator: "\n")
+    check("术语表最多生效 100 个",
+          TranscriptionGlossary.parse(many).count == TranscriptionGlossary.maxTerms,
+          "\(TranscriptionGlossary.parse(many).count)")
+    check("空文本解析为空数组", TranscriptionGlossary.parse(" \n , ， ").isEmpty, "")
+    check("超长词条被丢弃", TranscriptionGlossary.parse(String(repeating: "字", count: 25)).isEmpty, "")
+}
+
 print()
 print("---------------------------------------------")
 if failures == 0 {

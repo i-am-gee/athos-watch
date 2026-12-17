@@ -23,10 +23,10 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-17 23 时该小时第二版：话题粒度改为「一场连续对话 = 1 个话题」，
-    /// 按静默间隔确定性归并；长话题分段提炼后汇总总标题/总摘要，纯寒暄兜底保留实词原句；
-    /// 待办证据不成立时不再整段重试直接降级，合并后待办上限按分段数累加）
-    public static let current = "2301261217"
+    /// （2026-12-18 00时 该小时首版：接入转写术语表设置（Apple SpeechAnalyzer 上下文词 /
+    /// SFSpeechRecognizer contextualStrings），SpeechAnalyzer 开启置信度与多候选并记录质量，
+    /// 低置信度样本与 WhisperKit 候选按统一口径比较）
+    public static let current = "0000261218"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

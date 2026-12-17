@@ -10,6 +10,9 @@ import Foundation
 ///   （默认全天，避免晚上的话被藏起来）；可切 08:00-18:00 / 09:00-21:00。
 /// - `autoSyncCommitments`：默认关闭。用户主动开启后，新记下的承诺自动写入
 ///   Apple 提醒事项；已记录的历史承诺不批量写入。关闭后停止后续同步，不删已有提醒。
+/// - `transcriptionGlossary`：转写术语表（每行/逗号分隔，最多 100 个）。作为 Apple
+///   端侧识别（SpeechAnalyzer / SFSpeechRecognizer）的上下文提示，减少专有名词、
+///   英文缩写与同音字的误识别；WhisperKit 不走 promptTokens（会破坏词级时间戳）。
 @MainActor
 final class AppSettings: ObservableObject {
 
@@ -101,11 +104,25 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    /// 转写术语表原文（设置页直接编辑；解析规则见 `TranscriptionGlossary.parse`）。
+    @Published var transcriptionGlossary: String {
+        didSet {
+            guard oldValue != transcriptionGlossary else { return }
+            defaults.set(transcriptionGlossary, forKey: Keys.glossary)
+        }
+    }
+
+    /// 当前生效的术语（去重、限长、限数）。
+    var transcriptionTerms: [String] {
+        TranscriptionGlossary.parse(transcriptionGlossary)
+    }
+
     private enum Keys {
         static let mode = "athos.settings.transcriptionMode"
         static let auto = "athos.settings.autoTranscribe"
         static let range = "athos.settings.memoryRange"
         static let autoSync = "athos.settings.autoSyncCommitments"
+        static let glossary = "athos.settings.transcriptionGlossary"
     }
 
     private init(defaults: UserDefaults = .standard) {
@@ -114,5 +131,6 @@ final class AppSettings: ObservableObject {
         autoTranscribe = defaults.object(forKey: Keys.auto) as? Bool ?? true
         memoryRange = MemoryRange(rawValue: defaults.string(forKey: Keys.range) ?? "") ?? .allDay
         autoSyncCommitments = defaults.object(forKey: Keys.autoSync) as? Bool ?? false
+        transcriptionGlossary = defaults.string(forKey: Keys.glossary) ?? TranscriptionGlossary.defaultText
     }
 }

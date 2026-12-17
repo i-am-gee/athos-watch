@@ -22,7 +22,11 @@ struct AthosPhoneApp: App {
         guard let index = args.firstIndex(of: "-whisperProbe"), index + 1 < args.count else { return }
         let name = args[index + 1]
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let source = documents.appendingPathComponent("Probe").appendingPathComponent(name)
+        let probe = documents.appendingPathComponent("Probe").appendingPathComponent(name)
+        // 没建 Probe 目录时回退到 Inbox 副本，便于直接用真实录音做引擎对比
+        let source = FileManager.default.fileExists(atPath: probe.path)
+            ? probe
+            : documents.appendingPathComponent("Received").appendingPathComponent(name)
         let output = documents.appendingPathComponent("whisper-probe.txt")
         Task { @MainActor in
             do {

@@ -175,6 +175,45 @@ struct SettingsView: View {
             }
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
+                    rowIcon("character.book.closed")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("转写术语表")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Theme.ink)
+                        Text("每行或逗号分隔一个词，最多 \(TranscriptionGlossary.maxTerms) 个；帮助本机识别英文缩写、人名与产品名（当前生效 \(settings.transcriptionTerms.count) 个）。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    Button("恢复默认") {
+                        settings.transcriptionGlossary = TranscriptionGlossary.defaultText
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("恢复默认转写术语表")
+                }
+                TextEditor(text: $settings.transcriptionGlossary)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.ink)
+                    .frame(minHeight: 92, maxHeight: 132)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color(.separator).opacity(0.25), lineWidth: 0.5)
+                    )
+                    .accessibilityLabel("转写术语表")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
         }
     }
 

@@ -452,17 +452,38 @@ enum WhisperTranscription {
 
     /// 下载到独立暂存目录 → 校验必需文件非空完整 → 写清单并再次校验 → 再切换为生效目录；
     /// 规范目录被损坏缓存占用且隔离失败时，直接使用独立目录并在下次启动继续使用（R10）。
+    /// 备用下载端点：默认 Hugging Face 直连在国内网络可能超时（真机实测 60 秒超时回退 Apple）。
+    /// 镜像只用于下载公开模型权重，成功后同样落规范缓存目录并做完整性校验。
+    private static let mirrorEndpoint = "https://hf-mirror.com"
+
     private static func downloadModel() async throws -> URL {
-        LinkLog.write("手机：WhisperKit 首次使用，开始下载模型 \(modelVariant)（约 620MB，来自 \(modelRepo)）")
+        do {
+            return try await downloadModel(endpoint: Constants.defaultRemoteEndpoint, label: "默认端点")
+        } catch {
+            LinkLog.write("手机：WhisperKit 默认端点下载失败（\(error.localizedDescription)），改试镜像 \(mirrorEndpoint)")
+            return try await downloadModel(endpoint: mirrorEndpoint, label: "镜像")
+        }
+    }
+
+    private static func downloadModel(endpoint: String, label: String) async throws -> URL {
+        LinkLog.write("手机：WhisperKit 开始下载模型 \(modelVariant)（约 620MB，来自 \(modelRepo) · \(label) \(endpoint)）")
         let logger = DownloadProgressLogger()
-        let stagingBase = modelBase.appendingPathComponent("Staging-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
+        let stagingBase = modelBase.appendingPathComponent("Staging-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))", isDirectory: true)
         try? FileManager.default.createDirectory(at: stagingBase, withIntermediateDirectories: true)
-        let downloaded = try await WhisperKit.download(
-            variant: modelVariant,
-            downloadBase: stagingBase,
-            from: modelRepo
-        ) { progress in
-            logger.update(progress)
+        let downloaded: URL
+        do {
+            downloaded = try await WhisperKit.download(
+                variant: modelVariant,
+                downloadBase: stagingBase,
+                from: modelRepo,
+                endpoint: endpoint
+            ) { progress in
+                logger.update(progress)
+            }
+        } catch {
+            // 失败（超时/中断）时清掉这次暂存，避免残留半份 620MB 缓存占空间
+            try? FileManager.default.removeItem(at: stagingBase)
+            throw error
         }
         LinkLog.write("手机：WhisperKit 模型下载完成 \(downloaded.lastPathComponent)，校验完整性")
         guard cacheState(of: downloaded) == .valid else {

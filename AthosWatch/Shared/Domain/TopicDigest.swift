@@ -212,12 +212,51 @@ public enum TopicEvidenceGuard {
 
     private static let chineseNumerals = Set("零一二三四五六七八九十百千万两")
 
+    /// 寒暄/语气词短语表：一个去掉标点空白后的短句若能被这些短语完整拼出，才算「纯寒暄」。
+    private static let fillerPhrases: Set<String> = [
+        "嗯", "恩", "啊", "哦", "噢", "喔", "呃", "唉", "呀", "哈", "呵", "嘿", "喂", "诶", "欸",
+        "哼", "唔", "呐", "哟", "哎", "嗷", "咦", "对", "好", "行", "是", "吧", "呢", "了", "啦", "嘛", "吗", "的",
+        "好的", "好吧", "好嘞", "好呀", "行吧", "可以", "没有", "没事", "谢谢", "稍等", "等一下", "我看看",
+        "然后呢", "是吧", "对吧", "对啊", "对呀", "是的", "知道", "知道了", "明白", "明白了", "收到", "了解",
+        "没问题", "不客气", "没关系", "再见", "拜拜", "辛苦", "辛苦了", "这样", "这样子", "原来", "原来如此", "没事的"
+    ]
+
+    /// 模型把一句标成「忽略」时的确定性兜底：只有去掉标点空白后能完全由寒暄短语拼出的短句才真的忽略；
+    /// 带数字/字母、含实词或拿不准的句子一律保留。避免语音转写里不完整但有内容的句子被当噪声丢掉，
+    /// 也保证「一场会议」的话题原话覆盖整场对话（v4 语义完整性）。
+    public static func isIgnorableFiller(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        var compact = String.UnicodeScalarView()
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) { continue }
+            if CharacterSet.punctuationCharacters.contains(scalar) { continue }
+            if CharacterSet.symbols.contains(scalar) { continue }
+            if CharacterSet.decimalDigits.contains(scalar) { return false }
+            if scalar.value < 128, CharacterSet.letters.contains(scalar) { return false }
+            compact.append(scalar)
+        }
+        let chars = Array(String(compact))
+        guard !chars.isEmpty else { return true }
+        let maxPhrase = 4
+        var reachable = Array(repeating: false, count: chars.count + 1)
+        reachable[0] = true
+        for start in 0..<chars.count where reachable[start] {
+            for length in 1...maxPhrase where start + length <= chars.count {
+                if fillerPhrases.contains(String(chars[start..<(start + length)])) {
+                    reachable[start + length] = true
+                }
+            }
+        }
+        return reachable[chars.count]
+    }
+
     /// 提取需要原话支撑的数字与时间表达。
     public static func semanticTokens(in text: String) -> [String] {
         let patterns = [
             "\\d+(?:\\.\\d+)?",
             "(?:下周|上周|本周|这周|下个月?|这个?月|上个月?|月底|月初|年底|去年|今年|明年)",
-            "(?:下周|上周|本周|这周)?(?:周|礼拜)[一二三四五六日天]",
+            "(?:下|上|本|这)?(?:周|礼拜)[一二三四五六日天]",
             "(?:今天|明天|后天|大后天|昨天|前天)",
             "(?:上午|中午|下午|晚上|凌晨|早上|傍晚)",
             "[零一二三四五六七八九十两]+(?:家|个|份|条|次|台|人|元|块|万|千|百|点|天|周|月|年|号)"
@@ -653,7 +692,9 @@ public enum TopicDigestValidator {
 
     /// 当前算法版本。算法语义变化时递增；旧版本 digest 一律视为过期（R14）。
     /// v3：两阶段整理（逐句标签分段 → 逐话题生成内容），单次整篇草稿的输出契约作废。
-    public static let currentAlgorithmVersion = 3
+    /// v4：话题改为「同一场连续对话 = 1 个话题」——阶段一只判断保留/忽略，话题边界按静默间隔确定性切分；
+    ///     长话题按段提炼后用汇总阶段合成总标题/总摘要，避免一场会议被拆碎、摘要只覆盖碎片。
+    public static let currentAlgorithmVersion = 4
 
     public static func validate(
         draft: TopicDigestDraft,
@@ -1052,6 +1093,14 @@ public struct TopicDigestBudget: Equatable {
     public var reservedOutputCharacters: Int
     /// 单次请求预留：校验反馈重试文本空间
     public var reservedFeedbackCharacters: Int
+    /// 同一场连续对话的最大静默间隔（秒）：相邻保留原话的间隔不超过该值就归入同一个话题；
+    /// 超过才切成另一个话题。默认 15 分钟（900s）：一场会议里换议题、换说话人、短暂停顿都不拆，
+    /// 上下午分开的录音/长时间休息才拆成不同话题。
+    public var maxConversationGapSeconds: TimeInterval
+    /// 长话题内容阶段单段最多句子数（与分段窗口句数上限分开：测试会调小分段窗但仍希望短话题一次生成）
+    public var maxSentencesPerContentChunk: Int
+    /// 汇总阶段单次最多吃几段标题/摘要（超过就分批汇总再合并，避免长话题把所有段一次塞给小模型）
+    public var maxOverviewBatchSize: Int
 
     public init(
         // 真机实测：窗口/话题原话提示到 6000 字级时 KV cache 显著增长（peak > 3GB）被系统 signal 9 回收；
@@ -1061,14 +1110,17 @@ public struct TopicDigestBudget: Equatable {
         overlapSentences: Int = 2,
         maxAttempts: Int = 3,
         maxTitleCharacters: Int = 24,
-        maxSummaryCharacters: Int = 160,
+        maxSummaryCharacters: Int = 200,
         maxActionCharacters: Int = 60,
         maxDeadlineCharacters: Int = 24,
         maxActionsPerTopic: Int = 6,
         maxTopicsPerWindow: Int = 12,
         maxConsolidationCharacters: Int = 3600,
-        reservedOutputCharacters: Int = 600,
-        reservedFeedbackCharacters: Int = 300
+        reservedOutputCharacters: Int = 700,
+        reservedFeedbackCharacters: Int = 300,
+        maxConversationGapSeconds: TimeInterval = 900,
+        maxSentencesPerContentChunk: Int = 40,
+        maxOverviewBatchSize: Int = 8
     ) {
         self.maxWindowCharacters = maxWindowCharacters
         self.maxSentencesPerWindow = maxSentencesPerWindow
@@ -1083,6 +1135,9 @@ public struct TopicDigestBudget: Equatable {
         self.maxConsolidationCharacters = maxConsolidationCharacters
         self.reservedOutputCharacters = reservedOutputCharacters
         self.reservedFeedbackCharacters = reservedFeedbackCharacters
+        self.maxConversationGapSeconds = maxConversationGapSeconds
+        self.maxSentencesPerContentChunk = maxSentencesPerContentChunk
+        self.maxOverviewBatchSize = maxOverviewBatchSize
     }
 }
 
@@ -1212,42 +1267,62 @@ public enum TopicDigestPrompt {
         )
     }
 
-    // MARK: - 两阶段整理提示词（v3）
+    // MARK: - 两阶段整理提示词（v4）
 
-    /// 用户提示词中的阶段标记：便于测试/假模型与日志区分「逐句分段」与「单话题内容」。
-    public static let segmentationMarker = "【任务：逐句标注话题归属】"
+    /// 用户提示词中的阶段标记：便于测试/假模型与日志区分「逐句保留/忽略」「单话题内容」与「长话题汇总」。
+    public static let segmentationMarker = "【任务：逐句标注保留或忽略】"
     public static let contentMarker = "【任务：为这个话题生成标题、摘要与待办】"
+    public static let synthesisMarker = "【任务：汇总整个话题的标题与摘要】"
 
-    /// 阶段一系统指令：每句只给一个标签（N 新话题 / K 继续 / I 忽略）。
-    /// 3 个单字母标签的受约束输出让「连续、不重不漏」成为结构保证，而不是靠模型一次性写长 JSON 编号。
+    /// 阶段一系统指令：每句只判断保留（K）还是忽略纯寒暄（I）。
+    /// v4：话题边界不再由模型逐句切分——同一场连续对话整体算 1 个话题，边界由系统按静默间隔确定性切分。
     public static let segmentationSystemInstructions = """
-    你是 Athos 的对话整理助手。用户会给出一场聊天按时间顺序排列的原话，每句都有唯一编号 [S1]、[S2]…，每次输入都从 S1 重新编号。
-    你的唯一任务：给每一句标注它在话题上的归属，每句恰好一个标签：
-    - "N"：开启一个新话题。这句话开始一件新的事情（新的目标、对象、决定或安排），或者前面的话题已经结束、现在谈到另一件事。
-    - "K"：继续前一个话题。这句话仍在讨论同一件具体事情：补充信息、回答、确认、修改、撤回、改期、延续安排都算继续。
-    - "I"：忽略。寒暄、问候、语气词、单纯附和（嗯、好的、收到）、玩笑、与任何事项无关的闲话。
+    你是 Athos 的对话整理助手。用户会给出按时间顺序排列的原话，每句都有唯一编号 [S1]、[S2]…（每次输入都从 S1 重新编号）。
+    你的任务：判断每句是「有内容的对话」还是「可忽略的纯寒暄」，每句恰好一个标签：
+    - "K"：保留。这句话在谈事情、说明情况、提问题、给信息、确认、承诺、安排、反对、补充，或属于同一场对话里不能省略的内容。
+    - "I"：忽略。只标纯粹的语气词、附和、笑声、寒暄应答、与任何事项都无关的短闲话（如「嗯」「啊」「好的」「对」「哈哈哈」「稍等」）。
     判断规则：
     1. 标签数量必须等于输入句子数，按句子顺序一一对应，不能遗漏、重复或调换顺序。
-    2. 第一句如果已在谈正事就标 "N"；话题开始前若只有寒暄可标 "I"。
-    3. 同一件具体事情连续讨论只算一个话题：不要因为换了说话人、中间夹了「嗯/好的/行」或把一件事分几步说就标 "N"。
-    4. 同一件事被别的事情打断、之后又回来继续：回来后标 "N"（作为新时段的新话题）。
-    5. 宁可将同一目标下的相关安排合在一个话题，也不要每句都开新话题；但不同对象、不同目标的两件事不要合并。
-    6. 判断某句是继续还是新话题，看它是否在推进同一件具体事情；单纯回应、确认前一句用 "K"，纯附和可用 "I"。
+    2. 话题边界不由你决定：同一场连续对话（哪怕谈了多个问题、换了说话人、被打断后回来继续）整体只算一个话题，系统会按时间间隔自动切分；你不需要区分「新话题」或「继续」。
+    3. 拿不准、句子包含任何信息、或者原话是语音转写（可能有错字或不完整）时，一律标 "K"，不要标 "I"；只有确定是纯寒暄/语气词才标 "I"。
     只输出符合 JSON Schema 的 JSON，不要解释或 Markdown。
     """
 
-    /// 阶段二系统指令：只针对一个小话题生成标题、摘要、待办。
+    /// 阶段二系统指令：为话题（或话题的一段）生成标题、摘要、待办。
     public static let contentSystemInstructions = """
-    你是 Athos 的对话整理助手。用户会给你一个话题对应的连续原话，每句有唯一编号 [S1]、[S2]…（每次输入从 S1 重新编号）。请为这个话题生成标题、摘要与待办：
-    1. title：简洁、具体的标题（不超过 20 个汉字），说明这个话题实际谈了什么，不要「关于某事的讨论」这类空泛标题。
-    2. summary：1–3 句摘要（不超过 120 个汉字），只写这些原话能支持的事实。原话里没有出现的数字、日期、数量、人名一律不写、不推算、不统计；只写原话正文里说过的时间（如「明天下午三点」「周五之前」），不要写录音日期或时间戳；区分已确定和未确定的事。
-    3. actionItems：只列本人（「我/咱」）明确答应或安排要做、且尚未完成的事。对方说的话、提问、请求、否定、撤回、取消、未确定、已完成的事都不是待办；没有待办就输出空数组 []。对方明确答应的事不要写成本人的待办。
+    你是 Athos 的对话整理助手。用户会给你一个话题对应的连续原话（话题较长时会按时间顺序分段给出其中一段），每句有唯一编号 [S1]、[S2]…（每次输入从 S1 重新编号）。请生成标题、摘要与待办：
+    1. title：简洁、具体的标题（不超过 20 个汉字），概括这个话题的整体内容或主要目的。话题里可能包含多个相关的问题或安排，标题要点出共同主题，不要只写其中一句，不要把某句原话碎片原样当标题，也不要写「未知说话人提到N」「关于某事的讨论」这类空泛或残缺的标题。
+    2. summary：1–3 句摘要（不超过 180 个汉字），概括这个（段）话题讨论的主要事项、结论与安排，要综合全部原话，不要只写开头或某一两句；区分已确定和未确定的事。只写这些原话能支持的事实：原话里没有出现的数字、日期、数量、人名一律不写、不推算、不统计；只写原话正文里说过的时间（如「明天下午三点」「周五之前」），不要写录音日期或时间戳。
+    3. 原话来自语音转写，可能有同音错字、漏字或不通顺。请结合上下文理解，用通顺、语义完整的说法概括；明显是同音误写的词可以按上下文写成正确的常用词，但不得改变事实、数字、日期、人名、数量，也不得添加原话没有的内容。
+    4. actionItems：只列本人（「我/咱」）明确答应或安排要做、且尚未完成的事。对方说的话、提问、请求、否定、撤回、取消、未确定、已完成的事都不是待办；没有待办就输出空数组 []。对方明确答应的事不要写成本人的待办。
        - text：待办正文（不超过 40 个汉字），尽量沿用原话里的说法，主体是本人时用「我」，不要改写时间或数量；
        - evidenceSentenceIDs：支撑这条待办的原话编号（只能引用本次输入里的编号）；
        - deadlineText：原话正文里明确说出的期限（没有就不写这个字段），照抄原话正文里的时间说法（如「周五」「明天下午三点」）；不要用任何日期时间戳或自行推断的日期。
-    4. 同一件事后文修改、撤回、取消或改期时，以后面的话为准：不保留已撤回或已取消的待办，摘要反映最新结论。
-    5. 如果给了【补充要求】，它仅用于理解上下文（例如跨天承接、修改或撤回）；不要为其中的原话生成待办，也不要把其中未在本话题原话出现的内容写进摘要。
-    6. 只输出符合 JSON Schema 的 JSON，不要输出解释或 Markdown 代码块。
+    5. 同一件事后文修改、撤回、取消或改期时，以后面的话为准：不保留已撤回或已取消的待办，摘要反映最新结论。
+    6. 如果给出了【分段整理】，说明这只是整个话题按时间顺序分成的若干段中的一段：只提炼本段的标题、要点摘要与待办，之后会与其他段合并成整个话题的总标题与总摘要；摘要仍要覆盖本段的主要事项，不要只写其中一句。
+    7. 【补充要求】仅用于理解上下文（例如跨天承接、修改或撤回）；不要为其中的原话生成待办，也不要把其中未在本话题原话出现的内容写进摘要。
+    8. 只输出符合 JSON Schema 的 JSON，不要输出解释或 Markdown 代码块。
+    """
+
+    /// 阶段二（长话题汇总）系统指令：把各段标题/摘要综合成整个话题的总标题与总摘要。
+    public static let synthesisSystemInstructions = """
+    你是 Athos 的对话整理助手。同一个话题因为原话较长被按时间顺序分成若干段，用户会给出各段的标题与摘要（[P1]、[P2]…）。请综合全部段落，为整个话题写一个总标题和总摘要：
+    1. title：简洁、具体的标题（不超过 20 个汉字），概括整个话题的核心主题或目的（可能包含多个相关问题或安排），不要只写其中某一段，不要写「未知说话人提到N」这类无信息标题。
+    2. summary：1–4 句摘要（不超过 180 个汉字），综合所有段落，覆盖话题里讨论的主要事项、结论与安排；不要只写第一段或前几段；各段说法冲突时以后面段为准。
+    3. 只使用各段标题与摘要里已有的信息，不得新增任何数字、日期、数量、人名、地点或结论；明显的语音转写同音错字可以按上下文写成正确的常用词，但不得改变事实与数量。
+    4. 只输出符合 JSON Schema 的 JSON：{"title":"...","summary":"..."}，不要解释或 Markdown。
+    """
+
+    /// 阶段二汇总输出 Schema。
+    public static let synthesisJSONSchema = """
+    {
+      "type": "object",
+      "properties": {
+        "title": {"type": "string"},
+        "summary": {"type": "string"}
+      },
+      "required": ["title", "summary"]
+    }
     """
 
     /// 阶段二 JSON Schema：标题、摘要、待办数组（每项必须有正文与证据编号；期限可选）。
@@ -1274,7 +1349,7 @@ public enum TopicDigestPrompt {
     }
     """
 
-    /// 阶段一 JSON Schema：固定长度的标签数组，元素只能是 N / K / I。
+    /// 阶段一 JSON Schema：固定长度的标签数组，元素只能是 K（保留）/ I（纯寒暄忽略）。
     public static func segmentationJSONSchema(count: Int) -> String {
         let n = max(0, count)
         return """
@@ -1283,7 +1358,7 @@ public enum TopicDigestPrompt {
           "properties": {
             "labels": {
               "type": "array",
-              "items": {"type": "string", "enum": ["N", "K", "I"]},
+              "items": {"type": "string", "enum": ["K", "I"]},
               "minItems": \(n),
               "maxItems": \(n)
             }
@@ -1342,7 +1417,7 @@ public enum TopicDigestPrompt {
     ) -> String {
         var sections: [String] = []
         sections.append(
-            "\(segmentationMarker)\n共 \(sentences.count) 句，请按顺序给出恰好 \(sentences.count) 个标签（\"N\" 新话题开始 / \"K\" 继续前一个话题 / \"I\" 忽略寒暄或语气）：\n"
+            "\(segmentationMarker)\n共 \(sentences.count) 句，请按顺序给出恰好 \(sentences.count) 个标签（\"K\" 保留有内容的对话 / \"I\" 忽略纯寒暄或语气词）：\n"
                 + numberedLines(for: sentences, calendar: calendar)
         )
         sections.append(contentsOf: commonSections(
@@ -1360,7 +1435,8 @@ public enum TopicDigestPrompt {
         calendar: Calendar = .current,
         completenessNotes: [String] = [],
         feedback: String? = nil,
-        extraInstructions: String? = nil
+        extraInstructions: String? = nil,
+        chunkInstruction: String? = nil
     ) -> String {
         var sections: [String] = []
         // 内容阶段只给说话人与原话正文，不给每行的日期时间戳：
@@ -1369,6 +1445,9 @@ public enum TopicDigestPrompt {
             "\(contentMarker)\n共 \(sentences.count) 句原话：\n"
                 + numberedLines(for: sentences, calendar: calendar, includeTimestamp: false)
         )
+        if let chunkInstruction, !chunkInstruction.isEmpty {
+            sections.append(chunkInstruction)
+        }
         sections.append(contentsOf: commonSections(
             sentences: sentences,
             extraInstructions: extraInstructions,
@@ -1378,11 +1457,59 @@ public enum TopicDigestPrompt {
         return sections.joined(separator: "\n\n")
     }
 
+    /// 阶段二汇总用户提示：只给各段的标题与摘要（不含原话），短输出便于 4B 模型稳定生成。
+    public static func synthesisUserPrompt(chunkDrafts: [TopicDraft]) -> String {
+        let lines = chunkDrafts.enumerated().map { index, draft in
+            "[P\(index + 1)] 标题：\(draft.title.trimmingCharacters(in: .whitespacesAndNewlines))\n摘要：\(draft.summary.trimmingCharacters(in: .whitespacesAndNewlines))"
+        }
+        return "\(synthesisMarker)\n共 \(chunkDrafts.count) 段：\n" + lines.joined(separator: "\n")
+    }
+
+    /// 内容阶段单行原话的近似字符数（不含时间戳）。
+    public static func contentLineCharacterCount(for sentence: TranscriptSentence) -> Int {
+        let text = sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let speaker = sentence.speaker.displayName
+        // [S123] 说话人：正文
+        return 8 + speaker.count + 1 + text.count + 1
+    }
+
+    /// 阶段二汇总输出（标题 + 摘要）。
+    public struct TopicOverviewDraft: Codable, Equatable {
+        public var title: String
+        public var summary: String
+        public init(title: String, summary: String) {
+            self.title = title
+            self.summary = summary
+        }
+    }
+
+    /// 解析阶段二汇总输出（严格 JSON 对象，复用顶层对象提取：允许字符串里出现花括号）。
+    public static func parseOverview(from raw: String) throws -> TopicOverviewDraft {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = text
+        if body.hasPrefix("```") {
+            if let firstNewline = body.firstIndex(of: "\n") {
+                body = String(body[body.index(after: firstNewline)...])
+            }
+            if let fence = body.range(of: "```", options: .backwards) {
+                body = String(body[..<fence.lowerBound])
+            }
+            body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let object = try extractFirstObject(from: body)
+        do {
+            return try JSONDecoder().decode(TopicOverviewDraft.self, from: Data(object.utf8))
+        } catch {
+            throw TopicDigestParseError.invalidJSON("汇总结果缺少 title/summary 或字段类型不符")
+        }
+    }
+
     private struct SegmentationDraft: Codable {
         var labels: [String]
     }
 
-    /// 解析逐句标签并做确定性校验：数量必须与句子数一致，取值只能是 N / K / I（归一化大写）。
+    /// 解析逐句标签并做确定性校验：数量必须与句子数一致，取值 K（保留）或 I（忽略），归一化大写；
+    /// 旧标签 N 按保留处理（兼容旧断点/旧假模型，但新 schema 不再输出 N）。
     public static func parseSegmentation(from raw: String, expectedCount: Int) throws -> [String] {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let object: String
@@ -1399,13 +1526,16 @@ public enum TopicDigestPrompt {
         } catch {
             throw TopicDigestParseError.invalidJSON("缺少 labels 数组")
         }
-        let labels = decoded.labels.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+        let labels = decoded.labels.map { raw -> String in
+            let label = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            return label == "N" ? "K" : label
+        }
         guard labels.count == expectedCount else {
             throw TopicDigestParseError.invalidJSON(
                 "labels 数量 \(labels.count) 与句子数 \(expectedCount) 不一致"
             )
         }
-        for label in labels where !["N", "K", "I"].contains(label) {
+        for label in labels where !["K", "I"].contains(label) {
             throw TopicDigestParseError.invalidJSON("出现未知标签 \(label)")
         }
         return labels
@@ -1552,11 +1682,6 @@ public enum TopicDigestService {
         var actions: [TopicActionDraft]
     }
 
-    struct PartitionMergeResult: Equatable {
-        var groups: [[String]]
-        var boundaryConflict: Bool
-    }
-
     /// 整理断点：本机模型整理一天可能数分钟，期间 App 被挂起/回收时从已完成的部分继续，
     /// 不把整天的分段与内容生成重做一遍。调用方按「日期 + 输入指纹 + 算法版本 + 模型」决定是否采用。
     public struct OrganizeCheckpoint: Codable, Equatable {
@@ -1572,14 +1697,30 @@ public enum TopicDigestService {
             }
         }
 
-        /// 已完成的窗口分段结果（窗口顺序）
-        public var partitions: [[[String]]]
-        /// 已完成的话题内容（按合并后的分组 `sentenceIDs` 对应）
-        public var topics: [Topic]
+        /// 长话题分段提炼的中间结果（一段一份；都完成后才汇总成最终话题）。
+        public struct Chunk: Codable, Equatable {
+            public var sentenceIDs: [String]
+            public var draft: TopicDraft
+            public var notes: [String]
 
-        public init(partitions: [[[String]]] = [], topics: [Topic] = []) {
+            public init(sentenceIDs: [String], draft: TopicDraft, notes: [String]) {
+                self.sentenceIDs = sentenceIDs
+                self.draft = draft
+                self.notes = notes
+            }
+        }
+
+        /// 已完成的窗口标签结果（窗口顺序：每窗是「保留句数组」的数组，至多一组）
+        public var partitions: [[[String]]]
+        /// 已完成的话题内容（按归并后的分组 `sentenceIDs` 对应）
+        public var topics: [Topic]
+        /// 已完成的长话题分段内容（按段 `sentenceIDs` 对应）
+        public var chunks: [Chunk]
+
+        public init(partitions: [[[String]]] = [], topics: [Topic] = [], chunks: [Chunk] = []) {
             self.partitions = partitions
             self.topics = topics
+            self.chunks = chunks
         }
     }
 
@@ -1628,9 +1769,11 @@ public enum TopicDigestService {
         let statusFingerprint = TopicDigestFingerprint.make(statuses: sessionStatuses)
         let windows = makeWindows(sentences: sentences, budget: budget, notes: notes)
 
-        // 阶段一：逐窗逐句标注（N / K / I）。结构由约束解码 + 确定性归一化保证。
-        // 断点：只采用与当前窗口 id 集合一致、不重不漏的已完成分段；任一段不合法就丢弃它及其后的断点。
+        // 阶段一（v4）：逐窗逐句只判断「保留（K）/纯寒暄忽略（I）」，只为控制单次输入规模而分窗。
+        // 话题边界不在阶段一决定：稍后按「同一场连续对话 = 1 个话题」确定性切分（见 topicBlocks）。
+        // 断点：只采用与当前窗口 id 集合一致、不重不漏的已完成结果；任一段不合法就丢弃它及其后的断点。
         var saved = OrganizeCheckpoint()
+        var resumedChunks: [OrganizeCheckpoint.Chunk] = []
         if let checkpoint {
             let attempted = min(checkpoint.partitions.count, windows.count)
             for index in 0..<attempted {
@@ -1644,17 +1787,21 @@ public enum TopicDigestService {
                 guard valid else { break }
                 saved.partitions.append(groups)
             }
-            // 分段断点被截断过（或不完整）：之前基于旧分段生成的话题内容可能对不上合并结果，一律不用
             if saved.partitions.count == attempted && attempted > 0 {
                 saved.topics = checkpoint.topics
+                // 长话题分段内容只在所有窗口标签都有效时复用（按句子 id 精确对齐）。
+                if attempted == windows.count {
+                    saved.chunks = checkpoint.chunks
+                    resumedChunks = checkpoint.chunks
+                }
             }
         }
         let resumedPartitionCount = saved.partitions.count
         let resumedTopics = saved.topics
-        progress?("正在切分话题：共 \(windows.count) 段原话")
+        progress?("正在识别原话：共 \(windows.count) 段窗口")
         for (index, window) in windows.enumerated() {
             if index < resumedPartitionCount { continue }
-            progress?("正在切分话题（\(index + 1)/\(windows.count)）")
+            progress?("正在识别原话（\(index + 1)/\(windows.count)）")
             let groups = try await segmentWindow(
                 window,
                 allNotes: notes,
@@ -1668,19 +1815,24 @@ public enum TopicDigestService {
         }
         let partitions = saved.partitions
 
-        // 确定性合并：共享重叠句的话题并成一个；边界争议时保守保留并提示复核。
-        progress?("正在合并跨段时间线")
-        let merged = mergePartitions(sentences: sentences, partitions: partitions)
-        var reviewNotes: [String] = []
-        if merged.boundaryConflict {
-            reviewNotes.append("跨段话题边界存在争议，已按时间就近保留不同话题，请复核")
-        }
+        // 确定性归并：同一场连续对话（相邻保留句的静默间隔不超过预算阈值）整体算 1 个话题；
+        // 超过阈值（默认 15 分钟）才算另一场对话/另一个话题。一场会议谈多个问题也只产生 1 个话题。
+        progress?("正在按时段归并话题")
+        let blocks = topicBlocks(
+            sentences: sentences,
+            partitions: partitions,
+            maxGapSeconds: budget.maxConversationGapSeconds
+        )
+        let groups = blocks.groups
+        let ignored = blocks.ignored
 
-        // 阶段二：每个话题独立生成内容、独立校验、独立降级。
+        // 阶段二：每个话题独立整理。长话题先按输入预算分段提炼，再汇总总标题/总摘要；
+        // 逐段、逐话题独立校验与降级，个别问题不拖垮整天。
+        var reviewNotes: [String] = []
         var topicDrafts: [TopicDraft] = []
-        let total = merged.groups.count
-        for (index, ids) in merged.groups.enumerated() {
-            // 断点复用：合并分组与已完成话题的句子 id 完全一致（且内容曾通过单话题校验）
+        let total = groups.count
+        for (index, ids) in groups.enumerated() {
+            // 断点复用：归并分组与已完成话题的句子 id 完全一致
             if let done = resumedTopics.first(where: { $0.sentenceIDs == ids }) {
                 reviewNotes.append(contentsOf: done.notes)
                 topicDrafts.append(done.draft)
@@ -1688,7 +1840,7 @@ public enum TopicDigestService {
             }
             progress?("正在整理话题（\(index + 1)/\(total)）")
             let group = orderedSentences(ids, in: sentences)
-            let (draft, topicNotes) = try await makeTopic(
+            let (draft, topicNotes) = try await makeTopicContent(
                 group,
                 ordinal: index + 1,
                 allNotes: notes,
@@ -1696,7 +1848,14 @@ public enum TopicDigestService {
                 algorithmVersion: algorithmVersion,
                 calendar: calendar,
                 budget: budget,
-                extraInstructions: extraInstructions
+                extraInstructions: extraInstructions,
+                resumedChunks: resumedChunks,
+                onChunk: { chunk in
+                    saved.chunks.append(chunk)
+                    onCheckpoint?(saved)
+                },
+                progress: progress,
+                progressPrefix: "正在整理话题（\(index + 1)/\(total)）"
             )
             reviewNotes.append(contentsOf: topicNotes)
             topicDrafts.append(draft)
@@ -1704,8 +1863,6 @@ public enum TopicDigestService {
             onCheckpoint?(saved)
         }
 
-        let covered = Set(merged.groups.flatMap { $0 })
-        let ignored = sentences.map(\.id).filter { !covered.contains($0) }
         let finalDraft = TopicDigestDraft(
             topics: topicDrafts,
             ignoredSentenceIDs: ignored.isEmpty ? nil : ignored
@@ -1722,7 +1879,7 @@ public enum TopicDigestService {
         )
     }
 
-    // MARK: - 阶段一：逐句分段
+    // MARK: - 阶段一：逐句保留/忽略
 
     private static func segmentWindow(
         _ window: [TranscriptSentence],
@@ -1735,7 +1892,7 @@ public enum TopicDigestService {
         let maxAttempts = max(1, budget.maxAttempts)
         let schema = TopicDigestPrompt.segmentationJSONSchema(count: window.count)
         var feedback: String?
-        var lastError: TopicDigestServiceError = .generationFailed("模型没有返回话题标签")
+        var lastError: TopicDigestServiceError = .generationFailed("模型没有返回原话标签")
         for attempt in 1...maxAttempts {
             let user = TopicDigestPrompt.segmentationUserPrompt(
                 sentences: window,
@@ -1759,20 +1916,31 @@ public enum TopicDigestService {
             }
             do {
                 let labels = try TopicDigestPrompt.parseSegmentation(from: raw, expectedCount: window.count)
-                // 全为 I 是合法的「这一窗全是寒暄/噪声」：这些句子进入 ignoredSentenceIDs（R14 允许空话题），
-                // 不能因此让整天失败。真机 12/15 曾有窗口被模型全标 I，重试 3 次整日判失败。
-                let topics = try topicGroups(from: labels, window: window, budget: budget)
+                var kept: [String] = []
+                for (index, label) in labels.enumerated() {
+                    switch label {
+                    case "K":
+                        kept.append(window[index].id)
+                    case "I":
+                        // 确定性兜底：模型标 I 但句子含实词/数字/转写内容（非纯寒暄）时仍保留，
+                        // 不把语音转写里不完整但有内容的句子当噪声丢掉（v4 语义完整）。
+                        if !TopicEvidenceGuard.isIgnorableFiller(window[index].text) {
+                            kept.append(window[index].id)
+                        }
+                    default:
+                        throw TopicDigestParseError.invalidJSON("出现未知标签 \(label)")
+                    }
+                }
                 #if DEBUG
-                let covered = topics.reduce(0) { $0 + $1.count }
-                LinkLog.write("话题：分段完成 \(window.count) 句 → \(topics.count) 个话题（忽略 \(window.count - covered) 句，第 \(attempt) 次通过）")
+                LinkLog.write("话题：原话标记完成 \(window.count) 句 → 保留 \(kept.count) 句（忽略 \(window.count - kept.count) 句，第 \(attempt) 次通过）")
                 #endif
-                return topics
+                return kept.isEmpty ? [] : [kept]
             } catch let error as TopicDigestParseError {
                 lastError = .parsing(error)
-                feedback = "上一次的标签不符合要求：请为这 \(window.count) 句按顺序各给一个标签（\"N\"/\"K\"/\"I\"），标签数量必须等于句子数"
+                feedback = "上一次的标签不符合要求：请为这 \(window.count) 句按顺序各给一个标签（\"K\" 保留 / \"I\" 忽略），标签数量必须等于句子数"
                 #if DEBUG
                 let sample = raw.prefix(160).replacingOccurrences(of: "\n", with: "⏎")
-                LinkLog.write("话题：分段输出不符（\(raw.count) 字，\(error)）开头：\(sample)")
+                LinkLog.write("话题：原话标记输出不符（\(raw.count) 字，\(error)）开头：\(sample)")
                 #endif
             } catch let error as TopicDigestError {
                 lastError = .validation(error)
@@ -1783,173 +1951,37 @@ public enum TopicDigestService {
         throw lastError
     }
 
-    /// 把逐句标签确定性归一化为话题分组（结构保证：每个话题是按时间连续的一段，句子不重不漏）：
-    ///   - `N` 开启新话题（若前面没有话题则直接开始）；`K` 延续当前话题（前面还没有话题时视为开启）；
-    ///   - `I` 忽略该句（不进入任何话题；话题遇到 `I` 后继续用 `K` 仍属于同一话题，中间被忽略的句子
-    ///     在校验器里允许作为寒暄跳过）；
-    ///   - 话题数超过 `maxTopicsPerWindow` 时，把相邻句数最少的一对合并，直到不超上限。
-    static func topicGroups(
-        from labels: [String],
-        window: [TranscriptSentence],
-        budget: TopicDigestBudget
-    ) throws -> [[String]] {
-        guard labels.count == window.count else {
-            throw TopicDigestParseError.invalidJSON("labels 数量 \(labels.count) 与句子数 \(window.count) 不一致")
-        }
+    /// 把各窗口的「保留句」并集按时间顺序切成话题（v4 核心）：
+    /// - 同一场连续对话 = 1 个话题：相邻保留句（前一句句尾到后一句句首）的静默间隔不超过
+    ///   `maxGapSeconds` 就归入同一个话题，不管中间换了多少议题、多少说话人、被模型标了多少 N；
+    /// - 超过 `maxGapSeconds`（默认 15 分钟）才开启下一个话题（另一场会议/另一段独立对话）；
+    /// - 每个保留句恰好进入一个话题；未保留句进入 ignored，不打断话题。
+    static func topicBlocks(
+        sentences: [TranscriptSentence],
+        partitions: [[[String]]],
+        maxGapSeconds: TimeInterval
+    ) -> (groups: [[String]], ignored: [String]) {
+        let kept = Set(partitions.flatMap { $0.flatMap { $0 } })
         var groups: [[String]] = []
+        var ignored: [String] = []
         var current: [String] = []
-        for (index, rawLabel) in labels.enumerated() {
-            let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-            let id = window[index].id
-            switch label {
-            case "N":
+        var lastEnd: Date?
+        for sentence in sentences {
+            guard kept.contains(sentence.id) else {
+                ignored.append(sentence.id)
+                continue
+            }
+            if let lastEnd, sentence.wallTime.timeIntervalSince(lastEnd) > maxGapSeconds {
                 if !current.isEmpty {
                     groups.append(current)
                     current = []
                 }
-                current = [id]
-            case "K":
-                if current.isEmpty {
-                    current = [id]
-                } else {
-                    current.append(id)
-                }
-            case "I":
-                continue
-            default:
-                throw TopicDigestParseError.invalidJSON("出现未知标签 \(rawLabel)")
             }
+            current.append(sentence.id)
+            lastEnd = sentence.endWallTime
         }
         if !current.isEmpty { groups.append(current) }
-
-        let cap = max(1, budget.maxTopicsPerWindow)
-        while groups.count > cap {
-            var bestIndex = 0
-            var bestCount = Int.max
-            for index in 0..<(groups.count - 1) {
-                let count = groups[index].count + groups[index + 1].count
-                if count < bestCount {
-                    bestCount = count
-                    bestIndex = index
-                }
-            }
-            groups[bestIndex].append(contentsOf: groups[bestIndex + 1])
-            groups.remove(at: bestIndex + 1)
-        }
-        return groups
-    }
-
-    /// 把各窗口的分段结果合并为全局话题分组。
-    ///
-    /// 相邻窗口有重叠句：两个话题只要有共享的句子就视为同一话题并合并；若某个窗口的话题同时命中
-    /// 多个已有话题（边界争议），不强行合并它们，只把未覆盖的新句子按与原话题的时间距离就近归入，
-    /// 并置 `boundaryConflict`。最后做一次确定性修复：若某话题的句子之间夹着别的话题的句子，
-    /// 按断点把该话题拆开（被忽略的句子不算断点），保证最终分组一定连续。
-    static func mergePartitions(
-        sentences: [TranscriptSentence],
-        partitions: [[[String]]]
-    ) -> PartitionMergeResult {
-        var order: [String: Int] = [:]
-        for (index, sentence) in sentences.enumerated() where order[sentence.id] == nil {
-            order[sentence.id] = index
-        }
-        let idByPosition = sentences.map(\.id)
-        struct Group {
-            var ids: Set<String>
-            var first: Int
-            var last: Int
-        }
-        var groups: [Group] = []
-        var boundaryConflict = false
-
-        func span(of ids: Set<String>) -> (Int, Int) {
-            let positions = ids.compactMap { order[$0] }
-            return (positions.min() ?? Int.max, positions.max() ?? -1)
-        }
-        func distance(from position: Int, to group: Group) -> Int {
-            if position < group.first { return group.first - position }
-            if position > group.last { return position - group.last }
-            return 0
-        }
-
-        for topics in partitions {
-            for topicIDs in topics where !topicIDs.isEmpty {
-                let incoming = Set(topicIDs)
-                let matches = groups.indices.filter { !groups[$0].ids.isDisjoint(with: incoming) }
-                if matches.isEmpty {
-                    let (first, last) = span(of: incoming)
-                    groups.append(Group(ids: incoming, first: first, last: last))
-                    continue
-                }
-                if matches.count == 1 {
-                    let index = matches[0]
-                    groups[index].ids.formUnion(incoming)
-                    let (first, last) = span(of: groups[index].ids)
-                    groups[index].first = first
-                    groups[index].last = last
-                    continue
-                }
-                // N02：一个话题同时命中多个已有话题 → 不强行合并，未覆盖句子按时间距离就近归入
-                boundaryConflict = true
-                var covered = Set<String>()
-                for index in matches { covered.formUnion(groups[index].ids) }
-                for id in topicIDs where !covered.contains(id) {
-                    guard let position = order[id] else { continue }
-                    let best = matches.min {
-                        distance(from: position, to: groups[$0]) < distance(from: position, to: groups[$1])
-                    } ?? matches[0]
-                    groups[best].ids.insert(id)
-                }
-                for index in matches {
-                    let (first, last) = span(of: groups[index].ids)
-                    groups[index].first = first
-                    groups[index].last = last
-                }
-            }
-        }
-
-        // 安全修复：某话题的句子之间若夹着别的话题的句子，按断点拆成多个连续话题（忽略句不算断点）
-        var owner: [Int: Int] = [:]
-        for (index, group) in groups.enumerated() {
-            for id in group.ids {
-                if let position = order[id] { owner[position] = index }
-            }
-        }
-        var finalGroups: [[String]] = []
-        for (index, group) in groups.enumerated() {
-            let positions = group.ids.compactMap { order[$0] }.sorted()
-            guard !positions.isEmpty else { continue }
-            var run: [Int] = [positions[0]]
-            func flush() {
-                guard !run.isEmpty else { return }
-                finalGroups.append(run.map { idByPosition[$0] })
-                run = []
-            }
-            for position in positions.dropFirst() {
-                let previous = run.last ?? position
-                if position > previous + 1 {
-                    var blockedByOtherTopic = false
-                    for middle in (previous + 1)..<position
-                    where owner[middle] != nil && owner[middle] != index {
-                        blockedByOtherTopic = true
-                        break
-                    }
-                    if blockedByOtherTopic {
-                        flush()
-                        boundaryConflict = true
-                    }
-                }
-                run.append(position)
-            }
-            flush()
-        }
-        let ordered = finalGroups
-            .map { ids -> ([String], Int) in
-                (ids, ids.compactMap { order[$0] }.min() ?? Int.max)
-            }
-            .sorted { $0.1 < $1.1 }
-            .map { $0.0 }
-        return PartitionMergeResult(groups: ordered, boundaryConflict: boundaryConflict)
+        return (groups, ignored)
     }
 
     // MARK: - 阶段二：单话题内容
@@ -1959,6 +1991,165 @@ public enum TopicDigestService {
         return sentences.filter { set.contains($0.id) }
     }
 
+    /// 把长话题的原话按「完整请求字符预算」切成不重叠的若干段（内容阶段每段单独提炼）。
+    /// 与原话行不同，内容提示不带时间戳，按 `contentLineCharacterCount` 计；每段至少一句。
+    static func contentChunks(
+        sentences: [TranscriptSentence],
+        notes: [String] = [],
+        budget: TopicDigestBudget = TopicDigestBudget()
+    ) -> [[TranscriptSentence]] {
+        guard !sentences.isEmpty else { return [] }
+        let notesChars = notes.reduce(0) { $0 + $1.count + 3 }
+        let overhead = TopicDigestPrompt.contentSystemInstructions.count
+            + max(0, budget.reservedOutputCharacters)
+            + max(0, budget.reservedFeedbackCharacters)
+            + notesChars + 160
+        let maxLineChars = max(1, budget.maxWindowCharacters - overhead)
+        let maxCount = max(1, budget.maxSentencesPerContentChunk)
+        var chunks: [[TranscriptSentence]] = []
+        var start = 0
+        while start < sentences.count {
+            var end = start
+            var chars = 0
+            while end < sentences.count {
+                let line = TopicDigestPrompt.contentLineCharacterCount(for: sentences[end])
+                let wouldBe = end == start ? line : chars + line
+                if end > start && (wouldBe > maxLineChars || end - start >= maxCount) {
+                    break
+                }
+                chars = wouldBe
+                end += 1
+            }
+            chunks.append(Array(sentences[start..<end]))
+            start = end
+        }
+        return chunks
+    }
+
+    /// 阶段二入口：短话题一次生成；长话题先分段提炼（每段独立校验、可断点续跑），
+    /// 再汇总总标题/总摘要并合并待办。长话题按「整场对话 = 1 个话题」合并后可能上百句，
+    /// 绝不能整段塞给 4B 模型（提示过长会被系统回收），所以按输入预算分段。
+    private static func makeTopicContent(
+        _ group: [TranscriptSentence],
+        ordinal: Int,
+        allNotes: [String],
+        model: TopicLanguageModel,
+        algorithmVersion: Int,
+        calendar: Calendar,
+        budget: TopicDigestBudget,
+        extraInstructions: String?,
+        resumedChunks: [OrganizeCheckpoint.Chunk],
+        onChunk: (OrganizeCheckpoint.Chunk) -> Void,
+        progress: ProgressHandler?,
+        progressPrefix: String
+    ) async throws -> (TopicDraft, [String]) {
+        let chunks = contentChunks(sentences: group, notes: allNotes, budget: budget)
+        guard chunks.count > 1 else {
+            return try await makeTopic(
+                group,
+                ordinal: ordinal,
+                allNotes: allNotes,
+                model: model,
+                algorithmVersion: algorithmVersion,
+                calendar: calendar,
+                budget: budget,
+                extraInstructions: extraInstructions
+            )
+        }
+        let total = chunks.count
+        var parts: [(chunk: [TranscriptSentence], draft: TopicDraft, notes: [String])] = []
+        for (index, chunk) in chunks.enumerated() {
+            let ids = chunk.map(\.id)
+            if let cached = resumedChunks.first(where: { $0.sentenceIDs == ids }) {
+                parts.append((chunk, cached.draft, cached.notes))
+                continue
+            }
+            progress?("\(progressPrefix) · 第 \(index + 1)/\(total) 段")
+            let subject = "第 \(ordinal) 个话题第 \(index + 1) 段"
+            let (draft, notes) = try await makeTopic(
+                chunk,
+                ordinal: ordinal,
+                allNotes: allNotes,
+                model: model,
+                algorithmVersion: algorithmVersion,
+                calendar: calendar,
+                budget: budget,
+                extraInstructions: extraInstructions,
+                chunkOrdinal: index + 1,
+                chunkCount: total,
+                salvageSubject: subject
+            )
+            onChunk(OrganizeCheckpoint.Chunk(sentenceIDs: ids, draft: draft, notes: notes))
+            parts.append((chunk, draft, notes))
+        }
+        var notes: [String] = []
+        for part in parts {
+            for note in part.notes where !notes.contains(note) { notes.append(note) }
+        }
+        // 待办：按时间顺序合并各段，去重。每段在生成时已按 maxActionsPerTopic 限过条数；
+        // 长话题（整天会议 = 1 个话题）合并后按段数累加上限，避免几十段的有效待办被截到只剩 6 条。
+        let cap: Int
+        if budget.maxActionsPerTopic > 0 {
+            cap = budget.maxActionsPerTopic * max(1, parts.count)
+        } else {
+            cap = Int.max
+        }
+        var actions: [TopicActionDraft] = []
+        var droppedByCap = 0
+        for part in parts {
+            for action in part.draft.actionItems ?? [] {
+                let duplicate = actions.contains {
+                    $0.text == action.text
+                        && $0.evidenceSentenceIDs == action.evidenceSentenceIDs
+                        && $0.deadlineText == action.deadlineText
+                }
+                if duplicate { continue }
+                if actions.count >= cap {
+                    droppedByCap += 1
+                    continue
+                }
+                actions.append(action)
+            }
+        }
+        if droppedByCap > 0 {
+            notes.append("第 \(ordinal) 个话题有 \(droppedByCap) 条待办超过单话题数量上限，已略去")
+        }
+        progress?("\(progressPrefix) · 汇总总标题与摘要")
+        let (overview, overviewNotes) = try await synthesizeHierarchically(
+            parts: parts.map { (draft: $0.draft, sentences: $0.chunk) },
+            ordinal: ordinal,
+            model: model,
+            calendar: calendar,
+            budget: budget
+        )
+        for note in overviewNotes where !notes.contains(note) { notes.append(note) }
+        let draft = TopicDraft(
+            title: overview.title,
+            summary: overview.summary,
+            sentenceIDs: group.map(\.id),
+            actionItems: actions.isEmpty ? nil : actions
+        )
+        // 各段与总览都已校验；这里再按整话题原话做一次最终校验（防止跨段组合出意外问题），
+        // 真不过就走统一降级修复，绝不让整天失败。
+        do {
+            _ = try validateSingle(draft, sentences: group, algorithmVersion: algorithmVersion, modelID: model.modelID)
+            return (draft, notes)
+        } catch let error as TopicDigestError {
+            #if DEBUG
+            LinkLog.write("话题：第 \(ordinal) 个话题汇总后校验未通过：\(describe(error, shortID: { shortID(for: $0, in: group) }))")
+            #endif
+            let salvaged = salvageContent(
+                MappedTopicContent(title: overview.title, summary: overview.summary, actions: actions),
+                sentences: group,
+                ordinal: ordinal,
+                budget: budget
+            )
+            for note in salvaged.notes where !notes.contains(note) { notes.append(note) }
+            return (makeTopicDraft(salvaged.content, sentences: group), notes)
+        }
+    }
+
+    /// 单话题（或长话题的一段）内容生成：解析→校验→最多重试一次→失败降级。
     private static func makeTopic(
         _ group: [TranscriptSentence],
         ordinal: Int,
@@ -1967,12 +2158,19 @@ public enum TopicDigestService {
         algorithmVersion: Int,
         calendar: Calendar,
         budget: TopicDigestBudget,
-        extraInstructions: String?
+        extraInstructions: String?,
+        chunkOrdinal: Int? = nil,
+        chunkCount: Int? = nil,
+        salvageSubject: String? = nil
     ) async throws -> (TopicDraft, [String]) {
         let maxAttempts = max(1, budget.maxAttempts)
         var feedback: String?
         var lastError: TopicDigestServiceError = .generationFailed("模型没有返回话题内容")
         var lastMapped: MappedTopicContent?
+        let subject = salvageSubject ?? "第 \(ordinal) 个话题"
+        let chunkInstruction: String? = chunkOrdinal.map { index in
+            "【分段整理】这是整个话题按时间顺序分成的 \(chunkCount ?? 0) 段中的第 \(index) 段：只提炼本段的标题、要点摘要与待办，之后会与其他段合并成整个话题的总标题与总摘要；摘要要覆盖本段的主要事项，不要只写其中一句。"
+        }
 
         for attempt in 1...maxAttempts {
             let user = TopicDigestPrompt.contentUserPrompt(
@@ -1980,7 +2178,8 @@ public enum TopicDigestService {
                 calendar: calendar,
                 completenessNotes: allNotes,
                 feedback: feedback,
-                extraInstructions: extraInstructions
+                extraInstructions: extraInstructions,
+                chunkInstruction: chunkInstruction
             )
             let raw: String
             do {
@@ -2012,7 +2211,7 @@ public enum TopicDigestService {
                 )
                 #if DEBUG
                 if attempt > 1 {
-                    LinkLog.write("话题：第 \(ordinal) 个话题第 \(attempt) 次生成通过校验")
+                    LinkLog.write("话题：\(subject)第 \(attempt) 次生成通过校验")
                 }
                 #endif
                 return (draft, [])
@@ -2021,15 +2220,19 @@ public enum TopicDigestService {
                 feedback = "输出不是符合要求的 JSON：请只输出包含 title、summary、actionItems 的 JSON 对象"
                 #if DEBUG
                 let sample = raw.prefix(200).replacingOccurrences(of: "\n", with: "⏎")
-                LinkLog.write("话题：第 \(ordinal) 个话题内容无法解析（\(raw.count) 字，\(error)）开头：\(sample)")
+                LinkLog.write("话题：\(subject)内容无法解析（\(raw.count) 字，\(error)）开头：\(sample)")
                 #endif
             } catch let error as TopicDigestError {
                 lastError = .validation(error)
                 let message = describe(error, shortID: { shortID(for: $0, in: group) })
                 feedback = message
                 #if DEBUG
-                LinkLog.write("话题：第 \(ordinal) 个话题内容未通过校验（\(raw.count) 字）：\(message)")
+                LinkLog.write("话题：\(subject)内容未通过校验（\(raw.count) 字）：\(message)")
                 #endif
+                // 待办证据不成立（原话存在但不支持这条待办）由降级路径确定性修复或略去，
+                // 整段重试几乎不会改出合格待办，只会再空耗一次 25–30 秒的模型调用；
+                // 其他校验问题（格式、摘要编造、标题超长等）仍保留一次重试机会。
+                if case .actionUnsupportedEvidence = error { break }
                 // 校验类问题最多重试一次（第 2 次仍不过就进入降级修复），不再用 3 次整段重试空耗时间
                 if attempt >= min(2, maxAttempts) {
                     break
@@ -2040,14 +2243,224 @@ public enum TopicDigestService {
 
         // 解析成功但多次校验仍不过：保留能通过证据校验的部分，其余降级为原话摘录，不让整天卡在失败
         if let mapped = lastMapped {
-            let salvaged = salvageContent(mapped, sentences: group, ordinal: ordinal, budget: budget)
+            let salvaged = salvageContent(mapped, sentences: group, ordinal: ordinal, budget: budget, subject: subject)
             let draft = makeTopicDraft(salvaged.content, sentences: group)
             #if DEBUG
-            LinkLog.write("话题：第 \(ordinal) 个话题降级完成：\(salvaged.notes.joined(separator: "；"))")
+            LinkLog.write("话题：\(subject)降级完成：\(salvaged.notes.joined(separator: "；"))")
             #endif
             return (draft, salvaged.notes)
         }
         throw lastError
+    }
+
+    /// 分层汇总：每次最多让模型看 `maxOverviewBatchSize` 段标题/摘要，超过就分批汇总、
+    /// 再把批次结果作为上一层输入继续汇总，直到只剩 1 个总标题/总摘要。
+    /// 这样长话题（几十段）的汇总请求仍然很短，不会因提示过长被端侧内存限制回收；
+    /// 每层都按该批对应的原话做证据校验，跨层不会凭空多出数字/时间。
+    private static func synthesizeHierarchically(
+        parts: [(draft: TopicDraft, sentences: [TranscriptSentence])],
+        ordinal: Int,
+        model: TopicLanguageModel,
+        calendar: Calendar,
+        budget: TopicDigestBudget
+    ) async throws -> (TopicDigestPrompt.TopicOverviewDraft, [String]) {
+        struct Node {
+            var draft: TopicDigestPrompt.TopicOverviewDraft
+            var sentences: [TranscriptSentence]
+        }
+        var level: [Node] = parts.map {
+            Node(
+                draft: TopicDigestPrompt.TopicOverviewDraft(title: $0.draft.title, summary: $0.draft.summary),
+                sentences: $0.sentences
+            )
+        }
+        guard !level.isEmpty else {
+            return (TopicDigestPrompt.TopicOverviewDraft(title: "对话", summary: "无内容"), [])
+        }
+        let batchSize = max(1, budget.maxOverviewBatchSize)
+        var notes: [String] = []
+        while level.count > 1 {
+            var next: [Node] = []
+            var start = 0
+            while start < level.count {
+                let end = min(start + batchSize, level.count)
+                let batch = Array(level[start..<end])
+                if batch.count == 1 {
+                    next.append(batch[0])
+                } else {
+                    let inputs = batch.map { node in
+                        TopicDraft(
+                            title: node.draft.title,
+                            summary: node.draft.summary,
+                            sentenceIDs: node.sentences.map(\.id)
+                        )
+                    }
+                    let combinedSentences = batch.flatMap(\.sentences)
+                    let (overview, batchNotes) = try await synthesizeOverview(
+                        chunkDrafts: inputs,
+                        group: combinedSentences,
+                        ordinal: ordinal,
+                        model: model,
+                        calendar: calendar,
+                        budget: budget
+                    )
+                    for note in batchNotes where !notes.contains(note) { notes.append(note) }
+                    next.append(Node(draft: overview, sentences: combinedSentences))
+                }
+                start = end
+            }
+            level = next
+        }
+        return (level[0].draft, notes)
+    }
+
+    /// 长话题汇总：把各段标题/摘要综合成整个话题的总标题/总摘要并校验；
+    /// 解析或校验失败按反馈重试，仍不过则确定性降级（各段摘要合并 → 原话摘录）。
+    private static func synthesizeOverview(
+        chunkDrafts: [TopicDraft],
+        group: [TranscriptSentence],
+        ordinal: Int,
+        model: TopicLanguageModel,
+        calendar: Calendar,
+        budget: TopicDigestBudget
+    ) async throws -> (TopicDigestPrompt.TopicOverviewDraft, [String]) {
+        let maxAttempts = max(1, budget.maxAttempts)
+        let baseUser = TopicDigestPrompt.synthesisUserPrompt(chunkDrafts: chunkDrafts)
+        let maxTitle = budget.maxTitleCharacters > 0 ? budget.maxTitleCharacters : Int.max
+        let maxSummary = budget.maxSummaryCharacters > 0 ? budget.maxSummaryCharacters : Int.max
+        var feedback: String?
+        var lastParsed: TopicDigestPrompt.TopicOverviewDraft?
+        var lastError: TopicDigestServiceError = .generationFailed("模型没有返回汇总标题与摘要")
+
+        for attempt in 1...maxAttempts {
+            let user: String
+            if let feedback, !feedback.isEmpty {
+                user = baseUser + "\n\n【上次输出问题】\(feedback)\n请修正后只输出符合 JSON Schema 的 JSON。"
+            } else {
+                user = baseUser
+            }
+            let raw: String
+            do {
+                raw = try await model.complete(
+                    system: TopicDigestPrompt.synthesisSystemInstructions,
+                    user: user,
+                    jsonSchema: TopicDigestPrompt.synthesisJSONSchema
+                )
+            } catch {
+                lastError = .generationFailed(error.localizedDescription)
+                feedback = "上一次生成失败，请按格式输出包含 title、summary 的 JSON"
+                if attempt == maxAttempts {
+                    if lastParsed == nil { throw lastError }
+                    break
+                }
+                continue
+            }
+            do {
+                let parsed = try TopicDigestPrompt.parseOverview(from: raw)
+                let trimmed = TopicDigestPrompt.TopicOverviewDraft(
+                    title: parsed.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                    summary: parsed.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                lastParsed = trimmed
+                try validateOverview(trimmed, sentences: group, ordinal: ordinal, budget: budget)
+                return (trimmed, [])
+            } catch let error as TopicDigestParseError {
+                lastError = .parsing(error)
+                feedback = "输出不是符合要求的 JSON：请只输出包含 title、summary 的 JSON 对象"
+                #if DEBUG
+                let sample = raw.prefix(160).replacingOccurrences(of: "\n", with: "⏎")
+                LinkLog.write("话题：第 \(ordinal) 个话题汇总无法解析（\(raw.count) 字）：\(sample)")
+                #endif
+            } catch let error as TopicDigestError {
+                lastError = .validation(error)
+                feedback = describe(error)
+                #if DEBUG
+                LinkLog.write("话题：第 \(ordinal) 个话题汇总未通过校验：\(feedback ?? "")")
+                #endif
+                if attempt >= min(2, maxAttempts) { break }
+            }
+            if attempt == maxAttempts { break }
+        }
+
+        // 降级：已解析过就先按分句修复；修不出再用各段标题/摘要确定性合并，最后回退原话摘录。
+        var notes: [String] = []
+        let title: String
+        if let parsed = lastParsed,
+           let repaired = TopicEvidenceGuard.repairedText(parsed.title, limit: maxTitle, sentences: group) {
+            title = repaired
+        } else {
+            title = fallbackChunkTitle(from: chunkDrafts, sentences: group, limit: maxTitle)
+            notes.append("第 \(ordinal) 个话题的总标题未通过校验，已改用各段标题或原话摘录")
+        }
+        let summary: String
+        if let parsed = lastParsed,
+           let repaired = TopicEvidenceGuard.repairedText(parsed.summary, limit: maxSummary, sentences: group) {
+            summary = repaired
+            notes.append("第 \(ordinal) 个话题的总摘要未通过校验，已去掉无原话依据的内容")
+        } else if let merged = combineChunkSummaries(chunkDrafts, sentences: group, limit: maxSummary) {
+            summary = merged
+            notes.append("第 \(ordinal) 个话题的总摘要未通过校验，已改为各段摘要合并")
+        } else {
+            summary = TopicEvidenceGuard.excerpt(from: group, limit: maxSummary)
+            notes.append("第 \(ordinal) 个话题的总摘要未通过校验，已改为原话摘录")
+        }
+        return (TopicDigestPrompt.TopicOverviewDraft(title: title, summary: summary), notes)
+    }
+
+    private static func validateOverview(
+        _ overview: TopicDigestPrompt.TopicOverviewDraft,
+        sentences: [TranscriptSentence],
+        ordinal: Int,
+        budget: TopicDigestBudget
+    ) throws {
+        let title = overview.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = overview.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { throw TopicDigestError.emptyTitle(topicIndex: ordinal - 1) }
+        guard !summary.isEmpty else { throw TopicDigestError.emptySummary(topicIndex: ordinal - 1) }
+        if budget.maxTitleCharacters > 0, title.count > budget.maxTitleCharacters {
+            throw TopicDigestError.outputBudgetExceeded("汇总标题超过 \(budget.maxTitleCharacters) 字，请精简表述")
+        }
+        if budget.maxSummaryCharacters > 0, summary.count > budget.maxSummaryCharacters {
+            throw TopicDigestError.outputBudgetExceeded("汇总摘要超过 \(budget.maxSummaryCharacters) 字，请精简表述")
+        }
+        if let token = TopicEvidenceGuard.unsupportedSummaryToken(title: title, summary: summary, sentences: sentences) {
+            throw TopicDigestError.summaryUnsupportedToken(topicIndex: ordinal - 1, token: token)
+        }
+    }
+
+    private static func fallbackChunkTitle(
+        from drafts: [TopicDraft],
+        sentences: [TranscriptSentence],
+        limit: Int
+    ) -> String {
+        for draft in drafts {
+            if let repaired = TopicEvidenceGuard.repairedText(draft.title, limit: limit, sentences: sentences) {
+                return repaired
+            }
+        }
+        return TopicEvidenceGuard.excerpt(from: sentences, limit: limit)
+    }
+
+    private static func combineChunkSummaries(
+        _ drafts: [TopicDraft],
+        sentences: [TranscriptSentence],
+        limit: Int
+    ) -> String? {
+        let effective = max(1, limit)
+        var joined = ""
+        for draft in drafts {
+            let part = draft.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !part.isEmpty else { continue }
+            guard TopicEvidenceGuard.unsupportedSummaryToken(title: "", summary: part, sentences: sentences) == nil else { continue }
+            let separator = joined.isEmpty ? "" : (joined.last.map { "。！？!?；;，,.".contains($0) } == true ? "" : "；")
+            let candidate = joined + separator + part
+            if candidate.count <= effective {
+                joined = candidate
+            } else {
+                break
+            }
+        }
+        return joined.isEmpty ? nil : joined
     }
 
     private static func makeTopicDraft(_ content: MappedTopicContent, sentences: [TranscriptSentence]) -> TopicDraft {
@@ -2124,8 +2537,10 @@ public enum TopicDigestService {
         _ content: MappedTopicContent,
         sentences: [TranscriptSentence],
         ordinal: Int,
-        budget: TopicDigestBudget
+        budget: TopicDigestBudget,
+        subject: String? = nil
     ) -> (content: MappedTopicContent, notes: [String]) {
+        let label = subject ?? "第 \(ordinal) 个话题"
         var notes: [String] = []
         let maxTitle = budget.maxTitleCharacters > 0 ? budget.maxTitleCharacters : Int.max
         let maxSummary = budget.maxSummaryCharacters > 0 ? budget.maxSummaryCharacters : Int.max
@@ -2138,14 +2553,14 @@ public enum TopicDigestService {
             title = repaired
         } else {
             title = TopicEvidenceGuard.excerpt(from: sentences, limit: maxTitle)
-            notes.append("第 \(ordinal) 个话题的标题未通过证据校验，已改为原话摘录")
+            notes.append("\(label)的标题未通过证据校验，已改为原话摘录")
         }
         let summary: String
         if let repaired = TopicEvidenceGuard.repairedText(content.summary, limit: maxSummary, sentences: sentences) {
             summary = repaired
         } else {
             summary = TopicEvidenceGuard.excerpt(from: sentences, limit: maxSummary)
-            notes.append("第 \(ordinal) 个话题的摘要未通过证据校验，已改为原话摘录")
+            notes.append("\(label)的摘要未通过证据校验，已改为原话摘录")
         }
 
         var kept: [TopicActionDraft] = []
@@ -2195,7 +2610,7 @@ public enum TopicDigestService {
                 if !fixed {
                     droppedActions += 1
                     #if DEBUG
-                    LinkLog.write("话题：第 \(ordinal) 个话题略去待办「\(text)」：\(problem)")
+                    LinkLog.write("话题：\(label)略去待办「\(text)」：\(problem)")
                     #endif
                     continue
                 }
@@ -2211,13 +2626,13 @@ public enum TopicDigestService {
             ))
         }
         if droppedActions > 0 {
-            notes.append("第 \(ordinal) 个话题有 \(droppedActions) 条待办未通过证据校验，已略去")
+            notes.append("\(label)有 \(droppedActions) 条待办未通过证据校验，已略去")
         }
         if droppedDueToCap > 0 {
-            notes.append("第 \(ordinal) 个话题有 \(droppedDueToCap) 条待办超过单话题数量上限，已略去")
+            notes.append("\(label)有 \(droppedDueToCap) 条待办超过单话题数量上限，已略去")
         }
         if droppedDeadlines > 0 {
-            notes.append("第 \(ordinal) 个话题有 \(droppedDeadlines) 条待办的期限超长或无原话依据，已去掉期限表述")
+            notes.append("\(label)有 \(droppedDeadlines) 条待办的期限超长或无原话依据，已去掉期限表述")
         }
         return (MappedTopicContent(title: title, summary: summary, actions: kept), notes)
     }

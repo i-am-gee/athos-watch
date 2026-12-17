@@ -23,9 +23,10 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-17 21 时该小时首版：话题整理改为两阶段——逐句标签分段 + 逐话题内容生成，
-    /// 失败版本不再自动重跑，优先整理当前日期）
-    public static let current = "2100261217"
+    /// （2026-12-17 23 时该小时第二版：话题粒度改为「一场连续对话 = 1 个话题」，
+    /// 按静默间隔确定性归并；长话题分段提炼后汇总总标题/总摘要，纯寒暄兜底保留实词原句；
+    /// 待办证据不成立时不再整段重试直接降级，合并后待办上限按分段数累加）
+    public static let current = "2301261217"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

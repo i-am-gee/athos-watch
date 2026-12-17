@@ -58,7 +58,7 @@ final class TopicStore: ObservableObject {
     private var autoFailureVersion: [Date: Int] = [:]
     /// 用户当前在话题页查看的日期：自动整理优先处理它，其次按日期从新到旧
     private(set) var preferredDay: Date?
-    /// 正在整理日期的进度说明（如「正在切分话题（2/9）」），只用于界面提示
+    /// 正在整理日期的进度说明（如「正在识别原话（2/9）」「正在整理话题（1/2）」），只用于界面提示
     @Published private(set) var organizingProgress: [Date: String] = [:]
 
     // MARK: 句子索引缓存（R15）

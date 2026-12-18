@@ -35,7 +35,6 @@ struct TopicTimelineView: View {
                 dayStrip
                 localModelCard
                 content
-                versionFooter
             }
             .padding(.horizontal, 18)
             .padding(.top, 6)
@@ -79,13 +78,14 @@ struct TopicTimelineView: View {
                 selected = first
             }
             topics.focus(on: selected)
-            topics.refresh()
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-expandFirstTopic"),
                let first = topics.snapshot(for: selected)?.topics.first {
                 expanded.insert(first.id)
             }
-            if ProcessInfo.processInfo.arguments.contains("-showSettings") {
+            // 设置入口统一在话题页：兼容旧的 `-openSettings` 验收参数。
+            if ProcessInfo.processInfo.arguments.contains("-showSettings")
+                || ProcessInfo.processInfo.arguments.contains("-openSettings") {
                 showSettings = true
             }
             #endif
@@ -129,15 +129,9 @@ struct TopicTimelineView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(dayTitle(selected))
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundStyle(Theme.ink)
-            Text("按真实聊天话题整理，不再按录音文件切段；只有存在待办的话题才列出待办。")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
+        Text(dayTitle(selected))
+            .font(.system(size: 20, weight: .semibold))
+            .foregroundStyle(Theme.ink)
     }
 
     private var dayStrip: some View {
@@ -230,12 +224,6 @@ struct TopicTimelineView: View {
                 } else {
                     ForEach(snapshot.topics) { topic in
                         topicCard(topic)
-                    }
-                    if !snapshot.ignoredSentenceIDs.isEmpty {
-                        Text("另有 \(snapshot.ignoredSentenceIDs.count) 句寒暄或语气词未归入话题")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -607,13 +595,7 @@ struct TopicTimelineView: View {
                 Text(timeRangeText(topic))
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                Text("·")
-                Text(durationText(topic.duration))
                 Spacer(minLength: 4)
-                if !topic.speakers.isEmpty {
-                    Text(topic.speakers.joined(separator: "、"))
-                        .lineLimit(1)
-                }
             }
             .font(.system(size: 12))
             .foregroundStyle(Theme.bar)
@@ -732,19 +714,16 @@ struct TopicTimelineView: View {
                     .frame(width: 38, alignment: .leading)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(sentence.speaker.displayName)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(sentence.speaker.isMe ? Theme.accent : .secondary)
+                    if sentence.speaker != .unknown {
+                        Text(sentence.speaker.displayName)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(sentence.speaker.isMe ? Theme.accent : .secondary)
+                    }
                     Text(sentence.text)
                         .font(.system(size: 14))
                         .foregroundStyle(.primary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
-                    if sentence.isTimeEstimated {
-                        Text("时间为估算")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
-                    }
                 }
                 Spacer(minLength: 4)
                 Image(systemName: isPlaying ? "waveform" : "play.circle")
@@ -761,17 +740,8 @@ struct TopicTimelineView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(sentence.speaker.displayName)，\(clockText(sentence.wallTime))，\(sentence.text)")
+        .accessibilityLabel(sentence.text)
         .accessibilityHint(isPlaying ? "点按停止播放" : "点按回听这句原话")
-    }
-
-    private var versionFooter: some View {
-        Text("Athos \(AppVersion.display)")
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.tertiary)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 4)
-            .accessibilityLabel("Athos 版本 \(AppVersion.current)")
     }
 
     // MARK: - 操作
@@ -844,13 +814,4 @@ struct TopicTimelineView: View {
         return start == end ? start : "\(start)–\(end)"
     }
 
-    private func durationText(_ seconds: TimeInterval) -> String {
-        let total = Int(seconds.rounded())
-        if total < 60 { return "\(max(total, 1)) 秒" }
-        let minutes = total / 60
-        if minutes < 60 { return "\(minutes) 分钟" }
-        let hours = minutes / 60
-        let rest = minutes % 60
-        return rest == 0 ? "\(hours) 小时" : "\(hours) 小时 \(rest) 分钟"
-    }
 }

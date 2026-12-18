@@ -88,7 +88,7 @@ struct RootTabView: View {
                 .tag(0)
 
             PromiseHomeView()
-                .tabItem { Label("答应了什么", systemImage: "checkmark.seal.fill") }
+                .tabItem { Label("承诺", systemImage: "checkmark.seal.fill") }
                 .tag(1)
 
             // 录音放在中间：它是每天都会翻的东西，不是设置项。

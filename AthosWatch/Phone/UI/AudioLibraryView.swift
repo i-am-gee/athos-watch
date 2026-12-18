@@ -1,11 +1,9 @@
 import AVFoundation
 import SwiftUI
+import UIKit
 
-/// 录音页：同步状态 + 按日期回放 + 事项提醒。
-///
-/// 这一页存在的理由很具体：音频从手表过来以后落在 `Documents/Inbox`，
-/// 此前它完全不可见——用户没法确认「到底传过来了没有」，也没法回听。
-/// 现在它是一张能点能听的日历。
+/// 录音页：一张卡看同步状态与转写进度，月历选日，下面列出当日录音。
+/// 点开一段可回听、查看转写、分享导出、重新转写、写成提醒事项或删除。
 struct AudioLibraryView: View {
 
     @ObservedObject private var library = AudioLibrary.shared
@@ -24,77 +22,71 @@ struct AudioLibraryView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 14) {
-                    // 先答「能不能连上」，再答「传过来多少」——
-                    // 没连上的时候，下面那张卡的数字全都不动，会让人误以为卡住了。
-                    LinkStatusCard(link: link)
-                    // 后台正在传的段必须看得见：这是用户打开这一页最想问的问题。
-                    TransferProgressCard(
-                        link: link,
-                        watchPending: store.watchPendingSegments
-                    )
-                    SyncStatusCard(
-                        library: library,
-                        watchPending: store.watchPendingSegments
-                    )
-                    MonthCalendar(
-                        month: $month,
-                        selected: $selected,
-                        marked: library.markedDays,
-                        calendar: calendar
-                    )
-                    daySection
-
-                    Text("Athos \(AppVersion.display)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 2)
-                        .accessibilityLabel("Athos 版本 \(AppVersion.current)")
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                // 浮起的 TabBar 会盖住最后一行，而且底栏是半透明的，
-                // 不给这一截留白，最后一条录音看上去就像被裁掉了。
-                .padding(.bottom, 72)
-            }
-            .background(Theme.page)
-            .navigationTitle("录音")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        library.reload()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-            }
-            .sheet(item: $detail) { item in
-                // 用当前库里的版本而不是弹窗时的值拷贝：补转/重转保存后，
-                // 详情里的「完整转写」和缺口提示要立刻跟着刷新。
-                AudioDetailSheet(
-                    item: library.items.first { $0.id == item.id } ?? item,
-                    library: library
+        ScrollView {
+            VStack(spacing: 14) {
+                topBar
+                AudioSyncCard(link: link, library: library, watchPending: store.watchPendingSegments)
+                MonthCalendar(
+                    month: $month,
+                    selected: $selected,
+                    marked: library.markedDays,
+                    calendar: calendar
                 )
-                .presentationDetents([.medium, .large])
+                daySection
             }
-            .onAppear {
-                library.reload()
-                #if DEBUG
-                // 验收用：模拟器没有点击接口，直接打开一条有文本的详情，
-                // 否则「播放 + 写提醒」这一屏拍不到，等于没验。
-                // 延迟一拍再弹，onAppear 当场设 sheet 会被导航转场吃掉。
-                if ProcessInfo.processInfo.arguments.contains("-openFirstAudio"), detail == nil {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 700_000_000)
-                        detail = library.items.first { $0.status == .transcribed }
-                            ?? library.items.first
-                    }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            // 浮起的 TabBar 会盖住最后一行，给底部留出空间。
+            .padding(.bottom, 96)
+        }
+        .scrollIndicators(.hidden)
+        .background {
+            LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+        }
+        .sheet(item: $detail) { item in
+            // 用当前库里的版本而不是弹窗时的值拷贝：补转/重转保存后，
+            // 详情里的转写与缺口提示要立刻跟着刷新。
+            AudioDetailSheet(
+                item: library.items.first { $0.id == item.id } ?? item,
+                library: library
+            )
+            .presentationDetents([.medium, .large])
+        }
+        .onAppear {
+            #if DEBUG
+            // 验收用：模拟器没有点击接口，直接打开一条有文本的详情。
+            // 延迟一拍再弹，onAppear 当场设 sheet 会被转场吃掉。
+            if ProcessInfo.processInfo.arguments.contains("-openFirstAudio"), detail == nil {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    detail = library.items.first { $0.status == .transcribed }
+                        ?? library.items.first
                 }
-                #endif
             }
+            #endif
+        }
+    }
+
+    private var topBar: some View {
+        HStack(alignment: .center) {
+            Text("录音")
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(Theme.ink)
+            Spacer()
+            Button {
+                library.reload()
+                if !store.isDemoMode { link.activate() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.ink.opacity(0.82))
+                    .frame(width: 34, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(Theme.card.opacity(0.82), in: Capsule())
+            .accessibilityLabel("检查同步")
         }
     }
 
@@ -162,142 +154,65 @@ struct AudioLibraryView: View {
 
 // MARK: - 同步状态
 
-/// 「手表正把音频传过来」的实时进度。
-///
-/// 为什么手机自己画不出这条进度条：`WCSession.transferFile` 只有发送方拿得到
-/// `Progress`，接收方要等整份文件落盘才收到 `didReceive file:`。所以由手表把
-/// `TransferStatus` 写进 applicationContext（系统只保留最新一份），手机激活时
-/// 就能读到当前进度；`TimelineView` 每秒重新判断一次「这条进度还新鲜吗」，
-/// 手表没声了超过 15 秒就自动收起，不会卡在 63%。
-struct TransferProgressCard: View {
+/// 把原来的「链路卡 / 传输进度卡 / 同步统计卡」三张并成一张：
+/// 一行链路状态 + 转写计数；只有正在传输、链路异常或保存失败时才展开细节。
+struct AudioSyncCard: View {
 
     @ObservedObject var link: PhoneLink
+    @ObservedObject var library: AudioLibrary
     let watchPending: Int?
 
     var body: some View {
+        // 传输进度与「手表是否还在报进度」需要每秒重判；正常时这里只是一张轻量小卡。
         TimelineView(.periodic(from: .now, by: 1)) { context in
             content(now: context.date)
         }
     }
 
-    @ViewBuilder
     private func content(now: Date) -> some View {
-        if let active = link.activeTransfer(at: now) {
-            activeCard(active)
-        } else if let queued = link.liveQueued(at: now) ?? watchPending, queued > 0 {
-            queuedCard(queued)
-        }
-    }
-
-    private func activeCard(_ active: TransferStatus) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(active.phase == .sending ? "正在接收手表录音" : "等待蓝牙通道")
-                    .font(.system(size: 15, weight: .medium))
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(linkTint)
+                    .frame(width: 8, height: 8)
+                Text(linkTitle)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.ink)
                 Spacer()
-                if active.phase == .sending {
-                    Text("\(Int((active.fraction * 100).rounded()))%")
-                        .font(.system(size: 19, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Theme.accent)
+                if !library.items.isEmpty {
+                    Text("\(library.items.count) 段")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
                 }
             }
 
-            if active.phase == .sending {
-                ProgressView(value: max(0.02, min(1, active.fraction)))
-                    .tint(Theme.accent)
-            } else {
-                ProgressView()
-                    .tint(Theme.accent)
+            if let active = link.activeTransfer(at: now) {
+                transferRow(active)
+            } else if let queued = link.liveQueued(at: now) ?? watchPending, queued > 0 {
+                Text("手表上还有 \(queued) 段等待传输")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
 
-            Text(activeDetail(active))
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-    }
-
-    private func queuedCard(_ queued: Int) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            ProgressView()
-                .tint(Theme.pending)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("手表上还有 \(queued) 段等待传输")
-                    .font(.system(size: 14, weight: .medium))
-                Text("手表在后台录着，切片会排队等蓝牙通道空闲后自动传来，不用打开手表 App。")
+            if !countsText.isEmpty {
+                Text(countsText)
                     .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            if let guidance = linkGuidance {
+                Text(guidance)
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
-    }
 
-    private func activeDetail(_ status: TransferStatus) -> String {
-        var parts: [String] = []
-        parts.append(segmentLabel(status.segmentID))
-        if status.totalBytes > 0 {
-            let sent = Double(status.sentBytes) / 1024
-            let total = Double(status.totalBytes) / 1024 / 1024
-            parts.append(String(format: "已传 %.0f KB / %.1f MB", sent, total))
-        }
-        let others = status.queued - 1
-        if others > 0 {
-            parts.append("手表上还有 \(others) 段排队")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private func segmentLabel(_ identifier: String?) -> String {
-        guard let identifier, let date = SegmentStamp.date(from: identifier) else { return "录音段" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "HH:mm"
-        return "\(formatter.string(from: date)) 开始的那段"
-    }
-}
-
-struct SyncStatusCard: View {
-
-    @ObservedObject var library: AudioLibrary
-    let watchPending: Int?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("同步到手机")
-                    .font(.system(size: 15, weight: .medium))
-                Spacer()
-                Text(summary)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+            if case .failed(let reason) = library.readState {
+                Label("读取录音目录失败：\(reason)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-
-            HStack(spacing: 0) {
-                metric("\(library.items.count)", "段", Theme.accent)
-                divider
-                metric("\(library.transcribedCount)", "已转写", .green)
-            if library.partialCount > 0 {
-                divider
-                metric("\(library.partialCount)", "部分", .orange)
-            }
-            divider
-            metric("\(library.pendingCount)", "待转写", Theme.pending)
-            if library.failedCount > 0 {
-                    divider
-                    metric("\(library.failedCount)", "失败", .red)
-                }
-            }
-
-            Text(note)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
 
             // 保存失败（记录/失败原因/删除墓碑写盘失败）必须持续可见，不能只写日志（R10）。
             if let saveError = library.lastSaveError {
@@ -308,59 +223,72 @@ struct SyncStatusCard: View {
             }
         }
         .padding(14)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private var divider: some View {
-        Rectangle()
-            .fill(Color.secondary.opacity(0.15))
-            .frame(width: 0.5, height: 26)
-    }
-
-    private func metric(_ value: String, _ label: String, _ color: Color) -> some View {
-        VStack(spacing: 2) {
-            Text(value)
-                .font(.system(size: 19, weight: .medium, design: .rounded))
-                .foregroundStyle(color)
-            Text(label)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var summary: String {
-        if library.items.isEmpty { return "还没有" }
-        let mb = Double(library.totalBytes) / 1024 / 1024
-        if mb < 1 {
-            return String(format: "共 %.0f KB", Double(library.totalBytes) / 1024)
-        }
-        return String(format: "共 %.1f MB", mb)
-    }
-
-    private var note: String {
-        if library.items.isEmpty {
-            if let watchPending, watchPending > 0 {
-                return "手表上还有 \(watchPending) 段在排队，连上后会自动传过来。"
+    @ViewBuilder
+    private func transferRow(_ active: TransferStatus) -> some View {
+        if active.phase == .sending {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("正在接收手表录音")
+                        .font(.system(size: 12, weight: .medium))
+                    Spacer()
+                    Text("\(Int((active.fraction * 100).rounded()))%")
+                        .font(.system(size: 17, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                }
+                ProgressView(value: max(0.02, min(1, active.fraction)))
+                    .tint(Theme.accent)
             }
-            return "手表每录满 10 分钟切一段传过来，到达后会出现在这里并自动转写。"
+        } else {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("等待蓝牙通道")
+                    .font(.system(size: 12, weight: .medium))
+            }
         }
+    }
 
-        // 只写手机自己核实过的事实。以前这里会写「手表上已清空」——
-        // 依据是账本快照里的 pendingSegments，而那份快照可能已经过时，
-        // 说错比不说更糟。
-        var parts: [String] = []
-        parts.append("\(library.items.count) 段已安全存在这台手机上")
-        if library.failedCount > 0 {
-            parts.append("\(library.failedCount) 段没转出文字，点开能看到原因")
-        }
-        if library.partialCount > 0 {
-            parts.append("\(library.partialCount) 段只转出部分内容，点开能看到缺口位置")
-        }
-        if let last = library.items.first?.startedAt {
-            parts.append("最近一段录于 \(DueText.stamp(last))")
-        }
+    private var countsText: String {
+        guard !library.items.isEmpty else { return "" }
+        var parts = ["\(library.transcribedCount) 段已转写"]
+        if library.pendingCount > 0 { parts.append("\(library.pendingCount) 段待转写") }
+        if library.partialCount > 0 { parts.append("\(library.partialCount) 段部分转写") }
+        if library.failedCount > 0 { parts.append("\(library.failedCount) 段转写失败") }
         return parts.joined(separator: " · ")
+    }
+
+    private var linkTitle: String {
+        switch link.health {
+        case .ready: return "手表已连接"
+        case .away: return "已配对 · 手表在后台"
+        case .notPaired: return "没有已配对的手表"
+        case .watchAppMissing: return "手表上还没装 Athos"
+        case .activating: return "正在连接手表…"
+        case .unsupported: return "此设备不支持手表通道"
+        }
+    }
+
+    /// 只在链路真的需要用户处理时给一句做法；正常的「手表在后台」不解释。
+    private var linkGuidance: String? {
+        switch link.health {
+        case .notPaired: return "在 iPhone 的 Watch App 里配对后，录音会自动传过来。"
+        case .watchAppMissing: return "在 iPhone 的 Watch App 里安装 Athos。"
+        case .unsupported: return "这台设备无法接收手表录音。"
+        case .ready, .away, .activating: return nil
+        }
+    }
+
+    private var linkTint: Color {
+        switch link.health {
+        case .ready: return .green
+        case .away: return Theme.accent
+        case .notPaired, .watchAppMissing: return Theme.pending
+        case .activating, .unsupported: return Theme.done
+        }
     }
 }
 
@@ -447,7 +375,7 @@ struct MonthCalendar: View {
 
         return Button {
             selected = start
-            // 选到别的月份的日子时，把月份也跟过去，否则高亮在视野外
+            // 选到别的月份的日子时，把月份也跟过去，否则高亮在视野外。
             if !calendar.isDate(start, equalTo: month, toGranularity: .month) {
                 month = start
             }
@@ -479,7 +407,7 @@ struct MonthCalendar: View {
         return isToday ? Theme.accent : .primary
     }
 
-    /// 当月所有格子，前面补空格对齐到周一
+    /// 当月所有格子，前面补空格对齐到周一。
     private var cells: [Date?] {
         guard let range = calendar.range(of: .day, in: .month, for: month),
               let first = calendar.date(from: calendar.dateComponents([.year, .month], from: month))
@@ -522,17 +450,17 @@ struct AudioRow: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
-                HStack(spacing: 6) {
+                // 已转写是常态，不再给每行挂「已转写」徽标；只在待处理/异常时提示。
+                if item.status != .transcribed {
                     StatusBadge(status: item.status)
-                    if let engine = AudioLibrary.engineLabel(item.engine) {
-                        Text(engine)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
                 }
             }
 
             Spacer(minLength: 0)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 12)
@@ -591,6 +519,8 @@ struct AudioDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var reminderNote: String?
     @State private var isWritingReminder = false
+    @State private var shareFile: ShareFile?
+    @State private var exportError: String?
 
     var body: some View {
         NavigationStack {
@@ -614,24 +544,32 @@ struct AudioDetailSheet: View {
                     }
                 }
             }
+            .sheet(item: $shareFile) { file in
+                ShareSheet(items: [file.url])
+            }
+            .alert("无法分享", isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )) {
+                Button("知道了", role: .cancel) { exportError = nil }
+            } message: {
+                Text(exportError ?? "")
+            }
             .onDisappear { playback.stop() }
         }
     }
 
     private var headerRow: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(fullTimeText)
                 .font(.system(size: 16, weight: .medium))
-            HStack(spacing: 8) {
+            Spacer(minLength: 4)
+            Text(AudioLibraryView.durationText(item.duration))
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            if item.status != .transcribed {
                 StatusBadge(status: item.status)
-                Text(AudioLibraryView.durationText(item.duration))
-                Text(byteText)
-                if let engine = AudioLibrary.engineLabel(item.engine) {
-                    Text(engine)
-                }
             }
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
         }
     }
 
@@ -647,6 +585,7 @@ struct AudioDetailSheet: View {
                     .background(Theme.accent, in: Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(playback.isPlaying ? "停止播放" : "播放录音")
 
             VStack(spacing: 4) {
                 Slider(
@@ -677,26 +616,19 @@ struct AudioDetailSheet: View {
         playback.duration > 0 ? playback.duration : item.duration
     }
 
+    private var transcriptTitle: String {
+        // 只有明确核对过完整（complete == true）的稿才叫「完整转写」；
+        // 旧版记录没有 complete，显示「旧版未核对」，不能默认宣称完整（R07）。
+        if item.complete == true && item.status == .transcribed { return "完整转写" }
+        if item.status == .partial { return "部分转写" }
+        return item.revision > 0 ? "转写内容" : "转写内容 · 旧版未核对"
+    }
+
     private var transcriptBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                // 只有明确核对过完整（complete == true）的稿才叫「完整转写」；
-                // 旧版记录没有 complete，显示「旧版未核对」，不能默认宣称完整（R07）。
-                Text(item.complete == true && item.status == .transcribed
-                     ? "完整转写"
-                     : (item.status == .partial
-                        ? "部分转写"
-                        : (item.revision > 0 ? "转写内容" : "转写内容 · 旧版未核对")))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if let engine = AudioLibrary.engineLabel(item.engine) {
-                    // 旧版记录没有版本号（revision == 0），不要伪装成「第 1 版」
-                    Text(item.revision > 0 ? "第 \(item.revision) 版 · \(engine)" : "旧版记录 · \(engine)")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
-            }
+            Text(transcriptTitle)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
 
             // 已有旧稿时最近一次重转/保存失败的原因（旧稿仍保留）
             if let failure = item.failure, item.status == .transcribed || item.status == .partial {
@@ -762,6 +694,29 @@ struct AudioDetailSheet: View {
 
     private var actions: some View {
         VStack(spacing: 10) {
+            // 导出分享：复制一份带可读文件名的副本到临时目录，手机上的唯一原件不动。
+            Button {
+                playback.stop()
+                switch AudioExporter.shareCopy(of: item) {
+                case .success(let url):
+                    shareFile = ShareFile(url: url)
+                case .failure(let error):
+                    exportError = error.localizedDescription
+                }
+            } label: {
+                HStack {
+                    Image(systemName: "square.and.arrow.up")
+                    Text("分享语音")
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(Theme.accent, in: RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("分享语音")
+
             // 待转写（自动转写关闭时留下的）、失败、已转写、部分转写都允许手动重转；
             // 已在队列里的重复点击由 PhoneLink 的 inFlight 拦住。
             Button {
@@ -851,15 +806,64 @@ struct AudioDetailSheet: View {
         return formatter.string(from: item.startedAt)
     }
 
-    private var byteText: String {
-        let kb = Double(item.bytes) / 1024
-        return kb < 1024 ? String(format: "%.0f KB", kb) : String(format: "%.1f MB", kb / 1024)
-    }
-
     private static func clock(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "0:00" }
         let total = Int(seconds.rounded())
         return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+// MARK: - 语音导出分享
+
+struct ShareFile: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// 系统分享面板（UIActivityViewController）。直接拿临时目录里的音频副本去分享，
+/// 本地 `Documents/Received` 的唯一原件不移动、不改名。
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+enum AudioExporter {
+
+    struct ExportError: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+        init(_ message: String) { self.message = message }
+    }
+
+    /// 复制一段录音到临时目录，返回可分享的文件 URL。
+    /// 文件名用录制开始时间（`Athos_20261218-093000.m4a`），方便对方识别。
+    static func shareCopy(of item: AudioLibrary.Item) -> Result<URL, ExportError> {
+        guard FileManager.default.fileExists(atPath: item.url.path) else {
+            return .failure(ExportError("这段录音不在手机上，可能已被删除。"))
+        }
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("AthosShare", isDirectory: true)
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let destination = directory
+                .appendingPathComponent("Athos_\(formatter.string(from: item.startedAt))")
+                .appendingPathExtension(item.url.pathExtension.isEmpty ? "m4a" : item.url.pathExtension)
+            if fm.fileExists(atPath: destination.path) {
+                try fm.removeItem(at: destination)
+            }
+            try fm.copyItem(at: item.url, to: destination)
+            return .success(destination)
+        } catch {
+            return .failure(ExportError("导出失败：\(error.localizedDescription)"))
+        }
     }
 }
 

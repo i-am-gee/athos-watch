@@ -52,6 +52,10 @@ final class TopicStore: ObservableObject {
     private var organizeTasks: [Date: Task<Void, Never>] = [:]
     /// 每个日期输入（原话或会话完整性）变化时递增（R03）
     private var dayVersions: [Date: Int] = [:]
+    /// 已经确认「当前版本不需要整理」的日期；输入版本变化或 digest 更新时失效。
+    /// 避免每次切到话题页 `focus` → `scheduleAutoOrganize` 都对所有历史日期重算句子指纹。
+    private var freshDayVersions: [Date: Int] = [:]
+    private var focusSchedulingTask: Task<Void, Never>?
     /// 等待重跑标记（运行中收到新触发 / 模型调用期间输入变化）
     private var needsReorganize: Set<Date> = []
     /// 同一版本自动整理失败后不再无限自动重试；手动整理/模型恢复时清除
@@ -291,6 +295,7 @@ final class TopicStore: ObservableObject {
         }
         for day in affected {
             dayVersions[day, default: 0] += 1
+            freshDayVersions.removeValue(forKey: day)
         }
 
         itemCache = newCache
@@ -379,13 +384,17 @@ final class TopicStore: ObservableObject {
         for day in days {
             let version = dayVersions[day] ?? 0
             if autoFailureVersion[day] == version { continue }
+            if freshDayVersions[day] == version { continue }
             let list = sentencesByDay[day] ?? []
             let fp = statusFingerprintByDay[day] ?? Self.emptyStatusFingerprint
             let contextFP = contextFingerprintByDay[day] ?? Self.emptyContextFingerprint
             let digest = stored[dayKey(day)]
             let stale = digest == nil
                 || digest!.isStale(for: list, sessionStatusFingerprint: fp, contextFingerprint: contextFP)
-            guard stale else { continue }
+            guard stale else {
+                freshDayVersions[day] = version
+                continue
+            }
             Task { await self.organize(day: day) }
             return
         }
@@ -579,10 +588,17 @@ final class TopicStore: ObservableObject {
     }
 
     /// 用户在日期条上切换日期：把该日期设为当前优先整理的日期，并尝试调度。
+    /// 调度放到下一轮事件循环，避免 Tab 切到话题页的当帧被整库指纹扫描卡住。
     func focus(on day: Date) {
         guard !isDemoMode else { return }
         preferredDay = calendar.startOfDay(for: day)
-        scheduleAutoOrganize()
+        guard focusSchedulingTask == nil else { return }
+        focusSchedulingTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            guard let self else { return }
+            self.focusSchedulingTask = nil
+            self.scheduleAutoOrganize()
+        }
     }
 
     /// 某天当前整理进度说明（无则为 nil）。
@@ -913,6 +929,7 @@ final class TopicStore: ObservableObject {
         }
         lastError = nil
         autoFailureVersion.removeAll()
+        freshDayVersions.removeAll()
         refreshFromLibrary(triggerOrganize: true)
         return true
     }
@@ -952,6 +969,7 @@ final class TopicStore: ObservableObject {
             return false
         }
         if !storeReadOnly { lastError = nil }
+        freshDayVersions.removeValue(forKey: calendar.startOfDay(for: day))
         rebuildSnapshot(for: day)
         return true
     }

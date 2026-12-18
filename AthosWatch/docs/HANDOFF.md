@@ -1090,6 +1090,31 @@ Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报�
 - 自动选择当前仍是 Apple `speech-analyzer+repair`（覆盖最高、无大缺口）；WhisperKit 仅在无 ≥8s 缺口且词时间可靠时进入覆盖/低置信度比较。
 - 更早遗留：真机旧 `Staging-*` 目录清理（>24h 且非当前）、业务词偏置与同音字、模拟器构建、手表真机安装。
 
+### 13.9 Tab 切换卡顿修复、界面简化重构与语音导出分享（2026-12-18，版本 0900261218）
+
+**Tab 切换卡顿根因与修复**
+- 根因：`PromiseHomeView` / `AudioLibraryView` / `TopicTimelineView` 的 `onAppear` 每次切 Tab 都调用 `library.reload()` 或 `topics.refresh()`（内部再调 `reload()`）；旧 `AudioLibrary.reload()` 在主线程对每个 m4a **整文件读入计算 FNV 摘要**、重读 sidecar、按需 `AVAudioFile` 读时长，并无条件给 `@Published items` 赋值，触发 `TopicStore` 观察者 `synchronizeIndex()` 整库重算句子/指纹/跨天上下文。切一次 Tab 等于全库 I/O + CPU 重活。
+- `Phone/Data/AudioLibrary.swift`：新增 `CachedFileMeta`（按音频文件名缓存 sidecar 元数据 + `sourceDigest`，校验音频与 sidecar 的 `fileSize`/`contentModificationDate`，任一变化才重新扫描）；`Status`/`Item` 改为 `Equatable`，`reload()` 仅在排序后 `items` 内容真的变化时赋值；`lastReload` 去掉 `@Published`，无变化时不触发任何对象通知。
+- 视图：`PromiseHomeView` 与 `AudioLibraryView` 的 `onAppear` 不再调 `reload()`；`TopicTimelineView` 的 `onAppear` 不再调 `topics.refresh()`（只保留 `focus(on:)`；回前台通知仍 refresh）。`AudioLibraryView` 顶栏刷新按钮保留手动 `reload()` + `link.activate()`。
+- `Phone/Data/TopicStore.swift`：`focus(on:)` 的 `scheduleAutoOrganize()` 改为 40ms 后异步执行（合并调度任务），不阻塞切页当帧；新增 `freshDayVersions` 缓存「当前输入版本已确认 digest 新鲜」的日期（`synchronizeIndex` 版本变化 / `storeDigest` 成功 / `resetCorruptStore` 时失效），避免每次 focus 对所有历史日期重算指纹。
+
+**界面简化重构**
+- 四个 Tab 改为「话题 / 承诺 / 录音 / 复盘」（`PromiseHomeView` 标签由「答应了什么」缩短为「承诺」）。
+- 设置入口只留在「话题」页右上角（`PromiseHomeView` 的齿轮与 `...` 菜单删除；`-openSettings` 兼容参数移到 `TopicTimelineView` 与 `-showSettings` 一并处理）。
+- `PromiseHomeView`：移除 24 小时录音活动柱、`syncStatusRow`、`daySummary`、「检查同步」按钮、版本号 footer；当日区块更名「当日承诺」；保留大号日期、周条、筛选（全部/进行中/已完成）、承诺行展开原话回听/完成/移除、「还没完成」。
+- `AudioLibraryView`：去掉 `NavigationStack`，统一自定义顶栏；原 `LinkStatusCard` + `TransferProgressCard` + `SyncStatusCard` 三张卡合并为 `AudioSyncCard`（一行链路状态 + 段数/转写计数；传输进度、排队段数、链路异常指引、保存/读取失败只在需要时展开）；录音行仅在非「已转写」时显示状态徽标、去掉引擎标签；详情头部去掉字节数/引擎/修订号，正文去掉版本号行；工作表布局保留。
+- `ReviewView`：去掉 `NavigationStack` 与冗长说明，加「本周 / 全部记忆」分段；「全部记忆」并入原设置页 `LongTermMemoryView` 的按月归档；`MetricTile` 改为 `caption: String?`，只保留占比类有信息量的百分比说明。
+- `SettingsView`：删除品牌卡与「本地模型」说明弹窗行；删除「长期记忆」入口（已迁至复盘）；记忆范围/自动提醒说明文案精简；版本号仅在设置页底部保留一处。
+- 删除不再使用的 `Phone/UI/LinkStatusCard.swift`、`Phone/UI/SettingsBrandCard.swift`；`project.yml` 经 `make gen` 重新生成。
+
+**语音导出分享**
+- `AudioLibraryView.swift` 新增 `ShareFile`、`ShareSheet`（`UIActivityViewController` 包装）、`AudioExporter.shareCopy(of:)`：把 `Documents/Received/<id>.m4a` 复制到临时目录 `tmp/AthosShare/Athos_yyyyMMdd-HHmmss.m4a`（带可读文件名），不改动/不移动手机上的唯一原件；失败返回中文提示。
+- `AudioDetailSheet` 操作区顶部新增主按钮「分享语音」（`square.and.arrow.up`），点击弹出系统分享面板；失败弹「无法分享」提示。其余操作（重新转写、写成提醒事项、删除）保留。
+
+**验证（版本 0900261218）**
+- 回归：`make promises` 316 项全过、`make topiccheck` 176 项全过、`make watchcheck` 202 项全过、`make segmentcheck` 73 项全过、`make enginecheck` 14 项全过、`make gate` 通过。
+- 模拟器（iPhone 17e，iOS 27.2）：用 `-clonedSourcePackagesDirPath build-phone-v4/SourcePackages -disableAutomaticPackageResolution` 构建成功；安装后截图检查「话题（含设置弹窗）/ 承诺（演示数据）/ 录音（含放入示例 m4a 后的同步卡与月历）/ 复盘 / 声音详情（含分享语音按钮）」。分享面板点击动作未自动化验证（待真机/手动点按确认）。
+
 ## 14. 待办（跨阶段，供后续会话）
 - 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
 - **协作规则（2026-12-17 用户指示）**：每次完成代码改动后，按发版规矩更新版本号（`AppVersion.current` + `project.yml` `MARKETING_VERSION`，见 §9.5），运行相关回归（至少 `make promises`，改到话题/共享领域逻辑时加 `make topiccheck`），然后提交并推送到 `https://github.com/i-am-gee/athos-watch.git` 的 `main`，提交信息以当前版本号 `v<HHssyyMMdd>` 开头；不再把多轮改动累积成一次提交。

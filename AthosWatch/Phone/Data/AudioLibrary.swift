@@ -16,7 +16,7 @@ final class AudioLibrary: ObservableObject {
 
     static let shared = AudioLibrary()
 
-    enum Status {
+    enum Status: Equatable {
         case pending
         case transcribed
         /// 识别出了文字，但疑似有人声的区间里仍有缺口（见 TranscriptAudit）
@@ -42,7 +42,7 @@ final class AudioLibrary: ObservableObject {
 
     @Published private(set) var readState: ReadState = .loaded
 
-    struct Item: Identifiable {
+    struct Item: Identifiable, Equatable {
         let id: String
         let url: URL
         let startedAt: Date
@@ -105,9 +105,33 @@ final class AudioLibrary: ObservableObject {
     }
 
     @Published private(set) var items: [Item] = []
-    @Published private(set) var lastReload: Date?
+    private(set) var lastReload: Date?
     /// 最近一次保存失败原因/删除失败信息的落盘失败提示（R10）；成功保存后清空。
     @Published private(set) var lastSaveError: String?
+
+    /// 单段音频的磁盘派生元数据（缓存键 = 音频文件名）。
+    ///
+    /// 为什么缓存：切 Tab / 回前台都会走到 `reload()`，旧实现每次都把每个 m4a 整文件读进内存算
+    /// FNV 摘要、重解 sidecar、按需读 AVAudioFile，再无条件给 `items` 赋值——录音一多就卡主线程，
+    /// 而且赋值会触发 `TopicStore` 重新索引所有句子。现在只对「音频或 sidecar 的大小 / 修改时间
+    /// 变了」的文件重新解析，其余直接命中缓存；`items` 内容没变时不发布。
+    private struct CachedFileMeta {
+        let fileSize: Int64
+        let fileMtime: Date
+        let sidecarSize: Int64
+        let sidecarMtime: Date
+        let startedAt: Date
+        let duration: Double
+        let bytes: Int
+        let sessionID: UUID?
+        let sequence: Int?
+        let timelineSpans: [MediaTimeSpan]?
+        let wallEndedAt: Date?
+        let timeZoneID: String?
+        let schemaVersion: Int?
+        let digest: String?
+    }
+    private var fileMetaCache: [String: CachedFileMeta] = [:]
 
     private var records: [String: TranscriptRecord] = [:]
     private var failures: [String: String] = [:]
@@ -215,54 +239,39 @@ final class AudioLibrary: ObservableObject {
 
         var list: [Item] = []
         list.reserveCapacity(files.count)
+        var nextCache: [String: CachedFileMeta] = [:]
+        nextCache.reserveCapacity(files.count)
 
         for url in files {
             let id = url.lastPathComponent
             let sidecar = url.deletingPathExtension().appendingPathExtension("json")
-            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let fileValues = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let fileSize = Int64(fileValues?.fileSize ?? 0)
+            let fileMtime = fileValues?.contentModificationDate ?? Date(timeIntervalSince1970: 0)
+            let sidecarValues = try? sidecar.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sidecarSize = Int64(sidecarValues?.fileSize ?? 0)
+            let sidecarMtime = sidecarValues?.contentModificationDate ?? Date(timeIntervalSince1970: 0)
 
-            // 三种时间来源，按可靠度降序：sidecar → 文件名 → 文件修改时间。
-            // 文件名里带毫秒戳，所以「没有 sidecar」这次不是灾难，
-            // 只是少了精确时长。
-            var started = SegmentStamp.date(from: id)
-                ?? (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-                ?? Date(timeIntervalSince1970: 0)
-            var duration = 0.0
-            var bytes = size
-            var sessionID: UUID?
-            var sequence: Int?
-            var timelineSpans: [MediaTimeSpan]?
-            var wallEndedAt: Date?
-            var timeZoneID: String?
-            var schemaVersion: Int?
-
-            if let data = try? Data(contentsOf: sidecar),
-               let descriptor = try? LinkPayload.decoder.decode(SegmentDescriptor.self, from: data) {
-                started = descriptor.startedAt
-                bytes = descriptor.bytes > 0 ? descriptor.bytes : size
-                duration = descriptor.duration
-                sessionID = descriptor.sessionID
-                sequence = descriptor.sequence
-                timelineSpans = descriptor.timelineSpans
-                wallEndedAt = descriptor.wallEndedAt
-                timeZoneID = descriptor.timeZoneID
-                schemaVersion = descriptor.schemaVersion
+            let meta: CachedFileMeta
+            if let cached = fileMetaCache[id],
+               cached.fileSize == fileSize, cached.fileMtime == fileMtime,
+               cached.sidecarSize == sidecarSize, cached.sidecarMtime == sidecarMtime {
+                meta = cached
+            } else {
+                meta = scanFile(
+                    url: url, id: id, sidecar: sidecar,
+                    fileSize: fileSize, fileMtime: fileMtime,
+                    sidecarSize: sidecarSize, sidecarMtime: sidecarMtime
+                )
             }
-
-            // sidecar 里的时长可能是 0（手表端连文件都读不出时也照发），
-            // 那就自己解一遍；再不行就退回「所有句子时长之和」。
-            if duration <= 0, let file = try? AVAudioFile(forReading: url) {
-                let rate = file.processingFormat.sampleRate
-                duration = rate > 0 ? Double(file.length) / rate : 0
-            }
+            nextCache[id] = meta
 
             // R02-A：同 ID 文件被替换时，旧转写立即失去当前有效身份（不再展示旧稿/旧摘要），
             // 等重新转写成功才恢复；旧记录保留在 transcripts.json 但不会绑定到新音频。
-            let currentDigest = TranscriptFingerprint.file(at: url)
             let savedRecord = records[id]
             let recordIsCurrent: Bool = {
                 guard let savedRecord else { return false }
-                guard let stored = savedRecord.sourceDigest, let currentDigest else {
+                guard let stored = savedRecord.sourceDigest, let currentDigest = meta.digest else {
                     // 旧记录没有源文件摘要：保持历史行为，无法判定替换
                     return true
                 }
@@ -271,6 +280,7 @@ final class AudioLibrary: ObservableObject {
             let replaced = savedRecord != nil && !recordIsCurrent
             let record = recordIsCurrent ? savedRecord : nil
             let failure = failures[id]
+            var duration = meta.duration
             if duration <= 0, let record {
                 duration = record.chunks.reduce(0) { $0 + $1.duration }
             } else if duration <= 0, let savedRecord {
@@ -299,9 +309,9 @@ final class AudioLibrary: ObservableObject {
             list.append(Item(
                 id: id,
                 url: url,
-                startedAt: started,
+                startedAt: meta.startedAt,
                 duration: duration,
-                bytes: bytes,
+                bytes: meta.bytes,
                 status: status,
                 text: record.map { $0.chunks.map(\.text).joined(separator: "\n") } ?? "",
                 chunks: record?.chunks ?? [],
@@ -310,19 +320,86 @@ final class AudioLibrary: ObservableObject {
                 gaps: record?.gaps ?? [],
                 revision: record?.revision ?? 0,
                 complete: record?.complete,
-                sessionID: sessionID,
-                sequence: sequence,
-                timelineSpans: timelineSpans,
-                wallEndedAt: wallEndedAt,
-                timeZoneID: timeZoneID,
-                schemaVersion: schemaVersion,
-                sourceDigest: currentDigest,
+                sessionID: meta.sessionID,
+                sequence: meta.sequence,
+                timelineSpans: meta.timelineSpans,
+                wallEndedAt: meta.wallEndedAt,
+                timeZoneID: meta.timeZoneID,
+                schemaVersion: meta.schemaVersion,
+                sourceDigest: meta.digest,
                 recordReplaced: replaced
             ))
         }
 
-        items = list.sorted { $0.startedAt > $1.startedAt }
+        fileMetaCache = nextCache
         lastReload = Date()
+        let sorted = list.sorted { $0.startedAt > $1.startedAt }
+        // 只在内容真的变化时发布：否则每次 reload 都会让所有观察者（含 TopicStore 的整库索引）白跑一遍。
+        if sorted != items {
+            items = sorted
+        }
+    }
+
+    /// 解析单段音频的磁盘元数据：sidecar 优先，时长缺失时用 AVAudioFile，摘要从整文件算出。
+    /// 只在文件或 sidecar 的大小 / 修改时间变化（或首次扫描）时调用。
+    private func scanFile(
+        url: URL,
+        id: String,
+        sidecar: URL,
+        fileSize: Int64,
+        fileMtime: Date,
+        sidecarSize: Int64,
+        sidecarMtime: Date
+    ) -> CachedFileMeta {
+        // 三种时间来源，按可靠度降序：sidecar → 文件名 → 文件修改时间。
+        // 文件名里带毫秒戳，所以「没有 sidecar」这次不是灾难，
+        // 只是少了精确时长。
+        var started = SegmentStamp.date(from: id) ?? fileMtime
+        var duration = 0.0
+        var bytes = Int(fileSize)
+        var sessionID: UUID?
+        var sequence: Int?
+        var timelineSpans: [MediaTimeSpan]?
+        var wallEndedAt: Date?
+        var timeZoneID: String?
+        var schemaVersion: Int?
+
+        if let data = try? Data(contentsOf: sidecar),
+           let descriptor = try? LinkPayload.decoder.decode(SegmentDescriptor.self, from: data) {
+            started = descriptor.startedAt
+            bytes = descriptor.bytes > 0 ? descriptor.bytes : Int(fileSize)
+            duration = descriptor.duration
+            sessionID = descriptor.sessionID
+            sequence = descriptor.sequence
+            timelineSpans = descriptor.timelineSpans
+            wallEndedAt = descriptor.wallEndedAt
+            timeZoneID = descriptor.timeZoneID
+            schemaVersion = descriptor.schemaVersion
+        }
+
+        // sidecar 里的时长可能是 0（手表端连文件都读不出时也照发），
+        // 那就自己解一遍；再不行就退回「所有句子时长之和」。
+        if duration <= 0, let file = try? AVAudioFile(forReading: url) {
+            let rate = file.processingFormat.sampleRate
+            duration = rate > 0 ? Double(file.length) / rate : 0
+        }
+
+        return CachedFileMeta(
+            fileSize: fileSize,
+            fileMtime: fileMtime,
+            sidecarSize: sidecarSize,
+            sidecarMtime: sidecarMtime,
+            startedAt: started,
+            duration: duration,
+            bytes: bytes,
+            sessionID: sessionID,
+            sequence: sequence,
+            timelineSpans: timelineSpans,
+            wallEndedAt: wallEndedAt,
+            timeZoneID: timeZoneID,
+            schemaVersion: schemaVersion,
+            digest: TranscriptFingerprint.file(at: url)
+        )
     }
 
     // MARK: 写入转写结果

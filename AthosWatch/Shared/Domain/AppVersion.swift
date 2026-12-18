@@ -23,12 +23,12 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-18 00时 该小时第四版：WhisperKit 长音频改用 `.fullFile`（≤30 分钟）替代
-    /// `.incremental` VAD 分块——乱序词 56→0、覆盖 86.7%→92.1%；词时间过滤提取为
-    /// `WordTimingFilter`：零时长取整词剔除不证明覆盖、占比 ≤5% 不判时间损坏；
-    /// ≤0.2s 的段边界首词回叠裁掉重叠开头后计入覆盖、仍为原区间子集；候选比较增加
-    /// 「无 ≥8s 大缺口」先于词时间可靠性，防首窗偶发整窗丢失时压过覆盖更全的候选）
-    public static let current = "0003261218"
+    /// （2026-12-18 09时 该小时第一版：切 Tab 卡顿修复——AudioLibrary.reload() 按文件/sidecar 大小与
+    /// 修改时间缓存元数据与摘要，内容未变不再发布 items；视图 onAppear 不再清空重扫；
+    /// TopicStore.focus 调度异步化并缓存已确认新鲜的日期；界面简化——设置入口只在话题页、
+    /// 提示合并为一张同步状态卡、移除 24 小时活动柱与重复的长期记忆/版本号提示，
+    /// 长期记忆并入复盘「全部记忆」；录音详情新增「分享语音」临时副本导出分享）
+    public static let current = "0900261218"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

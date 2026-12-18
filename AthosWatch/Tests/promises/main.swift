@@ -1862,6 +1862,70 @@ do {
     check("超长词条被丢弃", TranscriptionGlossary.parse(String(repeating: "字", count: 25)).isEmpty, "")
 }
 
+do {
+    // WhisperKit 词级时间过滤（R09 细化）：无效/零时长/乱序三类剔除与 5% 阈值
+    var filter = WordTimingFilter()
+    let upper = 20.25
+    var accepted = 0
+    for i in 0..<20 {
+        let probability = i == 1 ? 0.2 : 0.9
+        if filter.append(token: "词\(i)", start: Double(i), end: Double(i) + 1.0,
+                         probability: probability, upperBound: upper) == nil {
+            accepted += 1
+        }
+    }
+    let rEmpty = filter.append(token: " ", start: 19.0, end: 20.0, probability: 0.9, upperBound: upper)
+    let rZero = filter.append(token: "零", start: 20.0, end: 20.0, probability: 1.0, upperBound: upper)
+    let rOrder = filter.append(token: "乱", start: 19.5, end: 20.2, probability: 0.9, upperBound: upper)
+    let rOver = filter.append(token: "越", start: 20.5, end: 21.0, probability: 0.9, upperBound: upper)
+    let rFlip = filter.append(token: "倒", start: 21.0, end: 20.9, probability: 0.9, upperBound: upper)
+    let rNeg = filter.append(token: "负", start: -0.1, end: 1.0, probability: 0.9, upperBound: upper)
+    let rNaN = filter.append(token: "空", start: .nan, end: 1.0, probability: 0.9, upperBound: upper)
+    let s1 = filter.summary()
+    check("词时间过滤：有效词进入区间、低置信度计数、空词忽略",
+          accepted == 20 && rEmpty == nil && s1.spans.count == 20
+          && s1.spans.last == TranscriptSpan(start: 19.0, end: 20.0)
+          && s1.lowConfidence == 1 && s1.consideredWords == 26,
+          "\(s1)")
+    check("词时间过滤：零时长词剔除不证明覆盖，占非空词 1/26≤5% 时容忍",
+          rZero == .zeroDuration && s1.zeroDuration == 1 && s1.zeroDurationTolerated
+          && s1.spans.contains(TranscriptSpan(start: 20.0, end: 20.0)) == false,
+          "\(s1)")
+    check("词时间过滤：乱序词以最后有效词为基准剔除且不作为后续基准",
+          rOrder == .outOfOrder && s1.outOfOrder == 1 && s1.spans.last?.end == 20.0,
+          "\(s1)")
+    check("词时间过滤：越界/倒置/负起点/非有限算无效",
+          rOver == .invalid("end>20.25") && rFlip == .invalid("end<start")
+          && rNeg == .invalid("start<0") && rNaN == .invalid("非有限") && s1.invalid == 4,
+          "\(rOver) \(rFlip) \(rNeg) \(rNaN) \(s1.invalid)")
+
+    var exceeded = WordTimingFilter()
+    _ = exceeded.append(token: "一", start: 0.0, end: 1.0, probability: 0.9, upperBound: 10)
+    _ = exceeded.append(token: "二", start: 1.0, end: 2.0, probability: 0.9, upperBound: 10)
+    _ = exceeded.append(token: "三", start: 3.0, end: 3.0, probability: 0.9, upperBound: 10)
+    let s2 = exceeded.summary()
+    check("词时间过滤：零时长词占比超过 5% 时全部计入无效",
+          s2.zeroDuration == 1 && !s2.zeroDurationTolerated && s2.invalid == 1 && s2.spans.count == 2,
+          "\(s2)")
+    check("词时间过滤：无零时长词时视为容忍", WordTimingFilter().summary().zeroDurationTolerated, "")
+
+    // 段边界首词与前词轻微重叠（0.125s ≤ 0.2s）：裁掉重叠开头后计入覆盖，不扩大原区间
+    var boundary = WordTimingFilter()
+    _ = boundary.append(token: "前", start: 0.0, end: 1.0, probability: 0.9, upperBound: 10)
+    let b1 = boundary.append(token: "上", start: 0.875, end: 1.5, probability: 0.2, upperBound: 10)
+    let sb1 = boundary.summary()
+    let b2 = boundary.append(token: "整", start: 1.25, end: 1.4, probability: 0.9, upperBound: 10)
+    let sb2 = boundary.summary()
+    check("词时间过滤：≤0.2s 的边界重叠裁掉开头后计入覆盖并按有效词计低置信度",
+          b1 == .boundaryOverlapTrimmed(0.125) && sb1.trimmedOverlaps == 1
+          && sb1.spans.count == 2 && sb1.spans.last == TranscriptSpan(start: 1.0, end: 1.5)
+          && sb1.lowConfidence == 1 && sb1.outOfOrder == 0 && sb1.invalid == 0,
+          "\(sb1)")
+    check("词时间过滤：完全落在前词区间内的词仍按乱序剔除",
+          b2 == .outOfOrder && sb2.outOfOrder == 1 && sb2.spans.count == 2,
+          "\(sb2)")
+}
+
 print()
 print("---------------------------------------------")
 if failures == 0 {

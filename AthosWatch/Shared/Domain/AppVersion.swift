@@ -23,9 +23,12 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-18 00时 该小时第三版：DEBUG 探针加 `-whisperProbeOnly`，
-    /// 有 WhisperKit 候选时直接返回其文本用于与 Apple 端侧结果对比）
-    public static let current = "0002261218"
+    /// （2026-12-18 00时 该小时第四版：WhisperKit 长音频改用 `.fullFile`（≤30 分钟）替代
+    /// `.incremental` VAD 分块——乱序词 56→0、覆盖 86.7%→92.1%；词时间过滤提取为
+    /// `WordTimingFilter`：零时长取整词剔除不证明覆盖、占比 ≤5% 不判时间损坏；
+    /// ≤0.2s 的段边界首词回叠裁掉重叠开头后计入覆盖、仍为原区间子集；候选比较增加
+    /// 「无 ≥8s 大缺口」先于词时间可靠性，防首窗偶发整窗丢失时压过覆盖更全的候选）
+    public static let current = "0003261218"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

@@ -283,12 +283,18 @@ enum LocalTranscriber {
         }
     }
 
-    /// 候选质量比较（R09）：完整且无需补核 > 完整度 > 词级时间可靠性 > 异常少 >
+    /// 单个缺口达到该秒数 = 一大段疑似语音没有任何识别文字（不是换气/半句停顿）。
+    /// 真机 10 分钟录音上观察到 WhisperKit 首窗偶发整窗未转出（0–30s 丢失、缺口 46.3s 中约 23s 在此），
+    /// 这类候选即使词级时间可靠也不能压过没有大缺口的候选。
+    private static let largeGapSeconds = 8.0
+
+    /// 候选质量比较（R09）：完整且无需补核 > 无大缺口（<8s）> 词级时间可靠性 > 异常少 >
     /// 覆盖率 > 低置信度比例低 > 文字量；低质量结果不能因为字多胜出。
     private static func bestOutcome(_ primary: Outcome, _ alternative: Outcome?) -> Outcome {
         guard let alternative else { return primary }
         struct Score {
             let complete: Int
+            let largeGap: Int
             let reliableTiming: Int
             let anomalies: Int
             let coverage: Double
@@ -298,8 +304,10 @@ enum LocalTranscriber {
         func score(_ outcome: Outcome) -> Score {
             let quality = outcome.quality
             let complete = outcome.audit.isComplete && !(quality?.requiresSecondaryRecognition ?? false)
+            let hasLargeGap = outcome.audit.gaps.contains { $0.duration >= Self.largeGapSeconds }
             return Score(
                 complete: complete ? 1 : 0,
+                largeGap: hasLargeGap ? 1 : 0,
                 // 未提供质量统计的候选（如 Apple 端侧）不能默认得到最优值（X09/R09-C）
                 reliableTiming: quality?.hasReliableWordTiming == true ? 1 : 0,
                 anomalies: quality.map { $0.invalidWordCount + $0.outOfOrderWordCount * 2 } ?? 1,
@@ -311,6 +319,7 @@ enum LocalTranscriber {
         let a = score(primary)
         let b = score(alternative)
         if a.complete != b.complete { return a.complete > b.complete ? primary : alternative }
+        if a.largeGap != b.largeGap { return a.largeGap < b.largeGap ? primary : alternative }
         if a.reliableTiming != b.reliableTiming { return a.reliableTiming > b.reliableTiming ? primary : alternative }
         if a.anomalies != b.anomalies { return a.anomalies < b.anomalies ? primary : alternative }
         if abs(a.coverage - b.coverage) > 0.01 { return a.coverage > b.coverage ? primary : alternative }
@@ -397,9 +406,10 @@ enum LocalTranscriber {
         case .silent: state = "静默"
         case .unverified: state = "待核对"
         }
+        let maxGap = audit.gaps.map(\.duration).max() ?? 0
         LinkLog.write(String(
-            format: "手机：转写审计 %@ engine=%@ 疑似语音 %.1fs 已覆盖 %.1f%% 缺口 %d 处 %.1fs",
-            state, engine, audit.speechSeconds, audit.speechCoverage * 100, audit.gaps.count, audit.gapSeconds
+            format: "手机：转写审计 %@ engine=%@ 疑似语音 %.1fs 已覆盖 %.1f%% 缺口 %d 处 %.1fs（最大 %.1fs）",
+            state, engine, audit.speechSeconds, audit.speechCoverage * 100, audit.gaps.count, audit.gapSeconds, maxGap
         ))
     }
 

@@ -13,7 +13,7 @@ settings:
     # 双端共用的版本号。界面展示读 Shared/Domain/AppVersion.swift 的 current，
     # 系统层面（Info.plist 的 CFBundleShortVersionString）由这里经 $(MARKETING_VERSION)
     # 注入两端；两处必须同一个字符串，`make promises` 会断言它们相等。
-    MARKETING_VERSION: "0002261218"
+    MARKETING_VERSION: "0003261218"
     CURRENT_PROJECT_VERSION: "2"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     # Xcode 27 的 explicit modules 在调 SwiftUI 的 @State 宏时会让

@@ -375,6 +375,128 @@ public struct RecognitionQuality: Codable, Equatable {
     }
 }
 
+/// WhisperKit 词级时间过滤（R09 口径细化）：按出现顺序校验并累积审计区间。
+///
+/// 三类异常的处理：
+/// - **无效词**（非有限、起点为负、`end < start`、超出音频上界）：剔除，不计覆盖，计入 invalid；
+/// - **零时长词**（`end == start`）：WhisperKit 在 `updateSegmentsWithWordTimings` 里按 0.01 秒
+///   四舍五入，极短单字/标点的对齐峰值会得到 start == end（真机 10 分钟会议 13/2068 个）。
+///   这类词剔除、不证明覆盖，但单独计数：占非空词 ≤ `maxZeroDurationRatio`（5%）时视为偶发
+///   对齐取整噪声，不判整体时间损坏（否则 1 个零时长字就会让整个长录音回退 Apple）；
+///   超过阈值说明词时间大面积退化，全部计入 invalid；
+/// - **乱序词**（`start < 上一有效词 end - 0.001`）：若只是与前词重叠 ≤ `maxBoundaryOverlapTrim`
+///   （0.2 秒）且结束晚于前词（WhisperKit segment 边界时间戳取整造成的首词轻微回叠，真机见
+///   0.02s / 0.08s），裁掉重叠开头 `start = 上一有效词 end` 后计入覆盖——裁出的区间仍是原词
+///   区间的子集，不扩大覆盖；重叠超过 0.2s 或整词落在前词之内才按乱序剔除（不计覆盖，也不作为
+///   后续顺序基准，计入 outOfOrder）。
+///
+/// 低置信度（probability < 0.35）按进入覆盖的有效词统计（含边界裁剪词）；
+/// `invalid` 在 `summary()` 中汇总阈值判定后的结果。
+public struct WordTimingFilter {
+
+    public static let maxZeroDurationRatio = 0.05
+    public static let maxBoundaryOverlapTrim = 0.2
+    public static let orderTolerance = 0.001
+
+    public enum Rejection: Equatable {
+        case invalid(String)
+        case zeroDuration
+        case outOfOrder
+        /// 与前词重叠 ≤ 0.2s 的段边界首词：已裁掉重叠开头并计入覆盖，关联值为裁掉的秒数
+        case boundaryOverlapTrimmed(Double)
+    }
+
+    public struct Summary: Equatable {
+        public let spans: [TranscriptSpan]
+        public let invalid: Int
+        public let outOfOrder: Int
+        public let zeroDuration: Int
+        public let trimmedOverlaps: Int
+        public let lowConfidence: Int
+        public let consideredWords: Int
+        /// 零时长词占比是否在容忍阈值内（无零时长词时为 true）
+        public let zeroDurationTolerated: Bool
+    }
+
+    public private(set) var spans: [TranscriptSpan] = []
+    public private(set) var structuralInvalid = 0
+    public private(set) var outOfOrder = 0
+    public private(set) var zeroDuration = 0
+    public private(set) var trimmedOverlaps = 0
+    public private(set) var lowConfidence = 0
+    public private(set) var consideredWords = 0
+
+    public init() {}
+
+    /// 按出现顺序喂入一个词的时间；返回 `nil` 表示有效并已进入 `spans`。
+    public mutating func append(
+        token rawToken: String,
+        start: Double,
+        end: Double,
+        probability: Double,
+        upperBound: Double
+    ) -> Rejection? {
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !token.isEmpty else { return nil }
+        consideredWords += 1
+        guard start.isFinite, end.isFinite, probability.isFinite else {
+            structuralInvalid += 1
+            return .invalid("非有限")
+        }
+        guard start >= 0 else {
+            structuralInvalid += 1
+            return .invalid("start<0")
+        }
+        guard end >= start else {
+            structuralInvalid += 1
+            return .invalid("end<start")
+        }
+        guard end <= upperBound else {
+            structuralInvalid += 1
+            return .invalid(String(format: "end>%.2f", upperBound))
+        }
+        if end == start {
+            zeroDuration += 1
+            return .zeroDuration
+        }
+        let lastEnd = spans.last?.end ?? -Double.infinity
+        if start < lastEnd - Self.orderTolerance {
+            let overlap = lastEnd - start
+            if overlap <= Self.maxBoundaryOverlapTrim, end > lastEnd {
+                trimmedOverlaps += 1
+                if probability < 0.35 { lowConfidence += 1 }
+                spans.append(TranscriptSpan(start: lastEnd, end: end))
+                return .boundaryOverlapTrimmed(overlap)
+            }
+            outOfOrder += 1
+            return .outOfOrder
+        }
+        if probability < 0.35 { lowConfidence += 1 }
+        spans.append(TranscriptSpan(start: start, end: end))
+        return nil
+    }
+
+    public func summary() -> Summary {
+        let tolerated: Bool
+        if zeroDuration == 0 {
+            tolerated = true
+        } else {
+            tolerated = Double(zeroDuration) <= Double(consideredWords) * Self.maxZeroDurationRatio
+        }
+        let effectiveInvalid = structuralInvalid + (tolerated ? 0 : zeroDuration)
+        return Summary(
+            spans: spans,
+            invalid: effectiveInvalid,
+            outOfOrder: outOfOrder,
+            zeroDuration: zeroDuration,
+            trimmedOverlaps: trimmedOverlaps,
+            lowConfidence: lowConfidence,
+            consideredWords: consideredWords,
+            zeroDurationTolerated: tolerated
+        )
+    }
+}
+
 /// 文件内容指纹（FNV-1a 64 位）。用于同名/同大小的文件替换判定与删除回执核对（R11/F03）。
 public enum TranscriptFingerprint {
     public static func data(_ data: Data) -> String {

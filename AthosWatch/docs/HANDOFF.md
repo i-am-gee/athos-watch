@@ -1063,6 +1063,33 @@ Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报�
 - 残留：真机容器内留有两个旧暂存目录 `Staging-1797526286`（空）与 `Staging-1797526466-1C40B6`（仅 `.cache/huggingface/download` 元数据）；未在代码里加清理逻辑。
 - 后续：① 排查 WhisperKit 长音频 `AudioInputOptions(audioLoadingMode: .incremental)` 下 20 无效/56 乱序词时间（可评估 `.full` 或 30 秒分窗逐段转写再拼接），让词级时间可靠、覆盖提升；② 建人工校对基准（CER/漏字率/专名正确率）再决定默认引擎；③ 可考虑对 WhisperKit 也做业务词偏置（注意 promptTokens 曾导致时间戳退化）与旧 Staging 自动清理（>24h 且非当前）。
 
+### 13.8 WhisperKit 整文件解码、词级时间过滤与首窗空段排查（2026-12-18，版本 0003261218）
+
+**代码改动**
+- `.fullFile` 替代 `.incremental`（`WhisperTranscription.transcribe`）：音频 ≤30 分钟时改走 `AudioInputOptions(audioLoadingMode: .fullFile)`，由 `TranscribeTask` 按 30 秒窗口连续推进；超过 30 分钟仍 `.incremental` 限内存。原因：`.incremental` 的 VAD 30 秒分块在块边界产生乱序词与覆盖缺口（10 分钟会议：20 无效、56 乱序、覆盖 86.7%）；改 `.fullFile` 后乱序 56→0、覆盖 86.7%→92.1%（后续随过滤口径 94.2%）。
+- 新增 `WordTimingFilter`（`Shared/Domain/TranscriptAudit.swift`）：逐词校验并判定——
+  - 无效（非有限 / `start<0` / `end<start` / `end>upperBound`，`upperBound = 片长+0.25`）→ 剔除计入 `invalid`；
+  - 零时长词（`end == start`）→ 剔除不证明覆盖；在非空词中占比 ≤`maxZeroDurationRatio`（5%）时视为 0.01 秒取整噪声，不计 `invalid`（`zeroDurationTolerated=true`），超过 5% 才全部计入 `invalid`；
+  - 乱序词（`start < 上一有效词 end - 0.001`）：与前词重叠 ≤`maxBoundaryOverlapTrim`（0.2s）且 `end > 前词 end` → 裁掉开头（`start = 前词 end`）后计入覆盖（仍是原词区间子集）、计 `trimmedOverlaps`、低置信度按有效词统计；否则按 `outOfOrder` 剔除、不作后续基准；
+  - `summary()` 返回 `spans / invalid / outOfOrder / zeroDuration / trimmedOverlaps / lowConfidence / consideredWords / zeroDurationTolerated`。
+- `LocalTranscriber.bestOutcome` 增加「无 ≥8s 大缺口」层级（`largeGapSeconds = 8.0`，`audit.gaps.contains { $0.duration >= 8 }`）：顺序改为 完整 > 无大缺口 > 词时间可靠 > 异常计数（`invalid + 2×outOfOrder`）> 覆盖率（差 >0.01）> 低置信度（差 >0.02）> 字数；`logAudit` 输出「（最大 %.1fs）」。目的：WhisperKit 偶发整窗丢失 30 秒（最大缺口 14.7s）时不能压过最大缺口 2.1s 的 Apple 候选。
+- DEBUG 诊断（不影响正常路径）：`WhisperKit 解码诊断` 日志（回退次数/窗口/解码循环/前 4 段温度、avgLP、压缩比/首段 token 数与解码/当前选项）；启动参数开关 `-whisperFallback <n>`、`-whisperInitTemp <x>`、`-whisperNoPrefill`、`-whisperNoFirstTok`、`-whisperNoLogProb`、`-whisperNoCompression`、`-whisperNoNoSpeech`（`applyProbeOverrides`，仅 DEBUG）。
+- `Tests/promises/main.swift` 新增 8 条 `WordTimingFilter` 断言（有效/空词/零时长容忍、乱序剔除、越界与倒置、>5% 零时长判无效、≤0.2s 边界重叠裁剪、整词落在前词内仍剔除）。
+
+**真机验证（iPhone 15 Pro Max，版本 `0003261218`）**
+- 录音 `seg-20261217-100014-233.m4a`（598.6s，疑似语音 521.7s）：
+  - `.fullFile` 正常多窗口运行：`segments=319/320 words=2068`，首段 `4.22-4.86` 或 `2.38-3.72`，零时长词 12–14 个（0.6%）容忍、边界重叠词 2 个（0.02s/0.08s）裁剪后计入覆盖，乱序 0，词级覆盖 94.2%，缺口 16 处 23.4s。
+  - 首窗偶发空段（同文件同模型重复探针）：有时 `0.00-2.56「」` / `0.00-30.00「」` 整窗无文字（`segments=297、words=2053`，覆盖 89.8–89.9%，缺口 18 处 46.8s，最大缺口 10.5–14.7s）；一次首窗正常但 `27.80-57.80「」` 整窗空（`segments=303、words=2050`，覆盖 89.8%）。
+  - 根因（解码诊断）：温度 0 贪心解码在失败窗口直接输出 `<|startoftranscript|><|zh|><|transcribe|>` + 时间戳无文字（`首段token{n=5 lp=[0,0,0,0,0]}`），即整窗判静默；默认 `temperatureFallbackCount=5` 触发回退，温度以 0.2 递增到 1.0，`GreedyTokenSampler` 在温度≠0 时用 `Float.random` 采样 → 同一音频每次结果不同。`-whisperFallback 0` 时首窗稳定输出 `0.00-30.00「」`（裁剪段 `seg75.m4a`，75s，覆盖 55.1%）；回退上限 5 时首次失败落在 τ=1.00 的随机结果。`TextDecoder` 的 `noSpeechProb` 硬编码为 0，故 `noSpeechThreshold`/`SegmentSeeker` 整窗跳过不是原因。`.fullFile` 下一个失败的 30 秒窗会让其错位（seek 只进到空段末 2.64–27.8s）。
+  - 候选选择效果：连续多次正常探针（WhisperKit 首窗空、最大缺口 14.7s）`bestOutcome` 均选中 `speech-analyzer+repair`（覆盖 98.7%，缺口 4 处 6.0s，最大 2.1s）；日志 `WhisperKit 审计不完整 覆盖 89.9% …` → `转写审计 完整/部分 engine=speech-analyzer+repair …（最大 2.1s）`。
+- 回归：`make promises` 316 项全过、`make topiccheck` 176 项全过。
+- 环境备注：devicectl 重装后数据容器 UUID 会变化（模型路径随之变），首次模型加载有时需 ~2 分钟（疑 CoreML 重新编译/失温）；期间多次启动在加载阶段被系统 `signal 9` 结束，`-whisperNoPrefill` 等对照实验未取得结论。真机 `Documents/Probe/` 留有 `seg75.m4a`（原录音前 75s）、`seg75b.m4a`（30s 起 75s）。
+
+**未解决 / 下一步**
+- WhisperKit 首窗贪心判静默的根因未修；待试方向：① `usePrefillPrompt=false` / 调阈值组合对照；② 对审计 ≥3s 的缺口按窗口切片用 WhisperKit 再转写并 `TranscriptMerge.merge` 回填（与 Apple 缺口补转同构）；③ 让 WhisperKit 成为默认引擎前需先建人工校对基准（CER / 漏字率 / 专名正确率）。
+- 自动选择当前仍是 Apple `speech-analyzer+repair`（覆盖最高、无大缺口）；WhisperKit 仅在无 ≥8s 缺口且词时间可靠时进入覆盖/低置信度比较。
+- 更早遗留：真机旧 `Staging-*` 目录清理（>24h 且非当前）、业务词偏置与同音字、模拟器构建、手表真机安装。
+
 ## 14. 待办（跨阶段，供后续会话）
 - 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
 - **协作规则（2026-12-17 用户指示）**：每次完成代码改动后，按发版规矩更新版本号（`AppVersion.current` + `project.yml` `MARKETING_VERSION`，见 §9.5），运行相关回归（至少 `make promises`，改到话题/共享领域逻辑时加 `make topiccheck`），然后提交并推送到 `https://github.com/i-am-gee/athos-watch.git` 的 `main`，提交信息以当前版本号 `v<HHssyyMMdd>` 开头；不再把多轮改动累积成一次提交。

@@ -91,7 +91,7 @@ enum WhisperTranscription {
     /// 返回按时间排序的句子与词级审计区间；没有识别出内容时句子为空。
     static func transcribe(url: URL, language: String, audioDuration: Double) async throws -> TranscriptResult {
         let whisper = try await loadModel()
-        let options = DecodingOptions(
+        var options = DecodingOptions(
             task: .transcribe,
             language: language,
             temperature: 0,
@@ -101,10 +101,18 @@ enum WhisperTranscription {
             withoutTimestamps: false,
             wordTimestamps: true
         )
+        #if DEBUG
+        applyProbeOverrides(to: &options)
+        #endif
         // 注意：不要用 promptTokens 强行要求简体——预填提示会破坏 Whisper 的时间戳 token 预测
         // （实测 8.5s 音频的词时间被压到 2.4s，整段完整度审计失真）。简体与中文标点由
         // 下方的 normalizedChinese 在结果层规整。
-        let input = AudioInputOptions(audioLoadingMode: .incremental)
+        // 音频切片最大 10 分钟（约 38MB 单声道 float）。实测 `.incremental` 的 VAD 30 秒分块会在块边界
+        // 产生无效词时间/乱序词与覆盖缺口（10 分钟会议：20 无效、56 乱序、覆盖 86.7%）。改用默认
+        // `.fullFile` 整段读入，由 TranscribeTask 自己按 30 秒窗口连续推进、共用同一解码状态；
+        // 超过 30 分钟的超长文件仍用 `.incremental` 限制内存。
+        let loadingMode = audioDuration > 1800 ? "incremental" : "fullFile"
+        let input = AudioInputOptions(audioLoadingMode: audioDuration > 1800 ? .incremental : .fullFile)
         let results = try await whisper.transcribe(
             audioPath: url.path,
             audioInputOptions: input,
@@ -114,25 +122,63 @@ enum WhisperTranscription {
         let allSegments = results.flatMap { $0.segments }
         let allWords = allSegments.flatMap { $0.words ?? [] }
         LinkLog.write(String(
-            format: "手机：WhisperKit 原始输出 results=%d segments=%d words=%d 首段 %.2f-%.2f 末词 %.2f-%.2f",
+            format: "手机：WhisperKit 原始输出 results=%d segments=%d words=%d 首段 %.2f-%.2f 末词 %.2f-%.2f 加载模式=%@",
             results.count, allSegments.count, allWords.count,
             allSegments.first?.start ?? -1, allSegments.first?.end ?? -1,
-            allWords.last?.start ?? -1, allWords.last?.end ?? -1
+            allWords.last?.start ?? -1, allWords.last?.end ?? -1, loadingMode
+        ))
+        // 首窗排查：WhisperKit 在温度 0 触发回退后会以 0.2 步长升到随机采样（温度≠0 用 Float.random），
+        // 同文件同模型每次首窗结果不同。打印回退次数与前几段的解码温度/平均对数概率/压缩比，
+        // 用于确认首窗是否回退、由哪个阈值触发（阈值只在 DecodingFallback 内判断）。
+        let timings = results.first?.timings
+        let firstSegments = allSegments.prefix(4).map {
+            String(format: "%.2f-%.2f「%@」τ=%.2f avgLP=%.2f cr=%.2f speech=%.2f",
+                   Double($0.start), Double($0.end),
+                   String($0.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10)),
+                   $0.temperature, $0.avgLogprob, $0.compressionRatio, $0.noSpeechProb)
+        }.joined(separator: " | ")
+        let seg0Tokens = allSegments.first.map { segment -> String in
+            let decoded = whisper.tokenizer?.decode(tokens: segment.tokens) ?? ""
+            let logProbs = segment.tokenLogProbs.prefix(8).compactMap { $0.values.first }.map { String(format: "%.2f", $0) }
+            return "n=\(segment.tokens.count) lp=[\(logProbs.joined(separator: ","))] 解码=\(decoded.prefix(40))"
+        } ?? "无"
+        LinkLog.write(String(
+            format: "手机：WhisperKit 解码诊断 回退=%.0f 窗口=%.0f 解码循环=%.0f 首段=%@ 首段token{%@} 选项{回退上限=%d 初始温度=%.2f 预填=%@ 首词阈值=%@ 对数概率阈值=%@ 压缩比阈值=%@ 无语音阈值=%@}",
+            timings?.totalDecodingFallbacks ?? -1,
+            timings?.totalDecodingWindows ?? -1,
+            timings?.totalDecodingLoops ?? -1,
+            firstSegments,
+            seg0Tokens,
+            options.temperatureFallbackCount,
+            options.temperature,
+            options.usePrefillPrompt ? "开" : "关",
+            options.firstTokenLogProbThreshold.map { String(format: "%.1f", $0) } ?? "关",
+            options.logProbThreshold.map { String(format: "%.1f", $0) } ?? "关",
+            options.compressionRatioThreshold.map { String(format: "%.1f", $0) } ?? "关",
+            options.noSpeechThreshold.map { String(format: "%.1f", $0) } ?? "关"
         ))
 
         let upperBound = (audioDuration.isFinite && audioDuration > 0) ? audioDuration + 0.25 : Double.infinity
-        var invalidTimes = 0
+        var segmentInvalidTimes = 0
+        var droppedNoText = 0
+        var droppedSamples: [String] = []
         var sentences: [ParagraphGrouper.Sentence] = []
         for result in results {
             for segment in result.segments {
                 let rawText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let text = language == "zh" ? Self.normalizedChinese(rawText) : rawText
-                guard !text.isEmpty, text.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+                guard !text.isEmpty, text.contains(where: { $0.isLetter || $0.isNumber }) else {
+                    droppedNoText += 1
+                    if droppedSamples.count < 4 {
+                        droppedSamples.append(String(format: "%.2f-%.2f「%@」", Double(segment.start), Double(segment.end), String(rawText.prefix(16))))
+                    }
+                    continue
+                }
                 let start = Double(segment.start)
                 let end = Double(segment.end)
                 // R09-D：用于展示/回听的句子时间必须落在音频边界内
                 guard start.isFinite, end.isFinite, start >= 0, end > start, end <= upperBound else {
-                    invalidTimes += 1
+                    segmentInvalidTimes += 1
                     continue
                 }
                 sentences.append(ParagraphGrouper.Sentence(
@@ -142,31 +188,102 @@ enum WhisperTranscription {
                 ))
             }
         }
+        LinkLog.write(String(
+            format: "手机：WhisperKit 句子过滤 原始段=%d 成句=%d 无文字丢弃=%d〔%@〕 前3段=%@",
+            allSegments.count, sentences.count, droppedNoText, droppedSamples.joined(separator: " | "),
+            allSegments.prefix(3).map {
+                String(format: "%.2f-%.2f「%@」", Double($0.start), Double($0.end), String($0.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(14)))
+            }.joined(separator: " | ")
+        ))
 
         // 词级审计区间（R09）：逐词校验有限性、顺序、非负、不超出音频边界；
-        // 无效词与乱序词都不进入覆盖证明（R09-B 真正剔除），低置信度词计数供质量比较。
-        var wordSpans: [TranscriptSpan] = []
-        var lowConfidence = 0
-        var outOfOrder = 0
-        for word in allWords {
-            let token = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !token.isEmpty else { continue }
-            let start = Double(word.start)
-            let end = Double(word.end)
-            let probability = Double(word.probability)
-            guard start.isFinite, end.isFinite, probability.isFinite,
-                  start >= 0, end > start, end <= upperBound else {
-                invalidTimes += 1
-                continue
+        // 无效词/零时长词/乱序词都不进入覆盖证明（R09-B 真正剔除），低置信度词计数供质量比较。
+        // 零时长词（WhisperKit 按 0.01 秒取整把极短单字压成 start == end）偶发（≤5%）不判
+        // 整体时间损坏，超过阈值才计入无效（口径见 WordTimingFilter）。
+        var filter = WordTimingFilter()
+        var invalidSamples: [String] = []
+        var outOfOrderSamples: [String] = []
+        var zeroDurationSamples: [String] = []
+        var trimmedSamples: [String] = []
+        var chunkSummaries: [String] = []
+        for (resultIndex, result) in results.enumerated() {
+            let seek = Double(result.seekTime ?? -1)
+            let wordsInResult = result.segments.flatMap { $0.words ?? [] }
+            chunkSummaries.append(String(
+                format: "r%d seek=%.2f 段%d/词%d %.2f→%.2f",
+                resultIndex, seek, result.segments.count, wordsInResult.count,
+                Double(result.segments.first?.start ?? -1),
+                Double(result.segments.last?.end ?? -1)
+            ))
+            for segment in result.segments {
+                for word in segment.words ?? [] {
+                    let token = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !token.isEmpty else { continue }
+                    let start = Double(word.start)
+                    let end = Double(word.end)
+                    let probability = Double(word.probability)
+                    switch filter.append(token: token, start: start, end: end, probability: probability, upperBound: upperBound) {
+                    case .invalid(let reason):
+                        if invalidSamples.count < 8 {
+                            invalidSamples.append(String(
+                                format: "r%d seg%.2f-%.2f「%@」%.2f-%.2f p=%.2f %@",
+                                resultIndex, Double(segment.start), Double(segment.end),
+                                token, start, end, probability, reason
+                            ))
+                        }
+                    case .outOfOrder:
+                        let lastEnd = filter.spans.last?.end ?? -Double.infinity
+                        if outOfOrderSamples.count < 8 {
+                            outOfOrderSamples.append(String(
+                                format: "r%d seg%.2f-%.2f「%@」%.2f-%.2f 前止%.2f 重叠%.2fs p=%.2f",
+                                resultIndex, Double(segment.start), Double(segment.end),
+                                token, start, end, lastEnd, lastEnd - start, probability
+                            ))
+                        }
+                    case .zeroDuration:
+                        if zeroDurationSamples.count < 5 {
+                            zeroDurationSamples.append(String(
+                                format: "r%d seg%.2f-%.2f「%@」%.2f p=%.2f",
+                                resultIndex, Double(segment.start), Double(segment.end),
+                                token, start, probability
+                            ))
+                        }
+                    case .boundaryOverlapTrimmed(let trimmed):
+                        if trimmedSamples.count < 5 {
+                            trimmedSamples.append(String(
+                                format: "r%d seg%.2f-%.2f「%@」%.2f-%.2f 裁掉开头 %.2fs p=%.2f",
+                                resultIndex, Double(segment.start), Double(segment.end),
+                                token, start, end, trimmed, probability
+                            ))
+                        }
+                    case nil:
+                        break
+                    }
+                }
             }
-            let lastEnd = wordSpans.last?.end ?? -Double.infinity
-            if start < lastEnd - 0.001 {
-                // 乱序词：不加入审计区间，也不作为后续顺序基准
-                outOfOrder += 1
-                continue
+        }
+        let wordSummary = filter.summary()
+        let wordSpans = wordSummary.spans
+        let lowConfidence = wordSummary.lowConfidence
+        let outOfOrder = wordSummary.outOfOrder
+        let wordInvalid = wordSummary.invalid
+        let zeroDuration = wordSummary.zeroDuration
+        let invalidTimes = segmentInvalidTimes + wordInvalid
+        if zeroDuration > 0 {
+            let percent = String(format: "%.1f", Double(zeroDuration) / Double(max(1, wordSummary.consideredWords)) * 100)
+            let policy = wordSummary.zeroDurationTolerated
+                ? "≤5% 视为偶发取整噪声，不计无效"
+                : "超过 5% 阈值，全部计入无效时间"
+            LinkLog.write("手机：WhisperKit 零时长词 \(zeroDuration) 个（\(percent)%）：剔除不证明覆盖，\(policy)〔\(zeroDurationSamples.joined(separator: " | "))〕")
+        }
+        if wordSummary.trimmedOverlaps > 0 {
+            LinkLog.write("手机：WhisperKit 边界重叠词 \(wordSummary.trimmedOverlaps) 个（与前词重叠 ≤0.20s，裁掉重叠开头后计入覆盖，仍是原词区间子集）〔\(trimmedSamples.joined(separator: " | "))〕")
+        }
+        if invalidTimes > 0 || outOfOrder > 0 {
+            LinkLog.write("手机：WhisperKit 词时间异常 无效=\(invalidTimes)（词 \(wordInvalid) + 句 \(segmentInvalidTimes)）〔\(invalidSamples.joined(separator: " | "))〕 乱序=\(outOfOrder)〔\(outOfOrderSamples.joined(separator: " | "))〕")
+            if results.count <= 40 {
+                LinkLog.write("手机：WhisperKit 分块明细 \(chunkSummaries.joined(separator: " · "))")
             }
-            if probability < 0.35 { lowConfidence += 1 }
-            wordSpans.append(TranscriptSpan(start: start, end: end))
         }
         let hasWordTiming = !wordSpans.isEmpty
         let validWordCount = max(1, wordSpans.count)
@@ -196,6 +313,30 @@ enum WhisperTranscription {
             quality: quality
         )
     }
+
+    #if DEBUG
+    /// 真机首窗排查用启动开关（仅 DEBUG 探针使用，不改变正常流程的默认选项）：
+    /// `-whisperFallback <n>` 覆盖 `temperatureFallbackCount`（0 = 禁用升温暖随机回退）；
+    /// `-whisperNoFirstTok` / `-whisperNoLogProb` / `-whisperNoCompression` / `-whisperNoNoSpeech`
+    /// 关闭对应回退阈值（WhisperKit 在解码失败时会把这些阈值当回退条件，进而升温采样）。
+    private static func applyProbeOverrides(to options: inout DecodingOptions) {
+        let args = ProcessInfo.processInfo.arguments
+        if let index = args.firstIndex(of: "-whisperFallback"), index + 1 < args.count, let count = Int(args[index + 1]) {
+            options.temperatureFallbackCount = count
+        }
+        if let index = args.firstIndex(of: "-whisperInitTemp"), index + 1 < args.count, let value = Float(args[index + 1]) {
+            options.temperature = value
+        }
+        if args.contains("-whisperNoPrefill") {
+            options.usePrefillPrompt = false
+            options.detectLanguage = false
+        }
+        if args.contains("-whisperNoFirstTok") { options.firstTokenLogProbThreshold = nil }
+        if args.contains("-whisperNoLogProb") { options.logProbThreshold = nil }
+        if args.contains("-whisperNoCompression") { options.compressionRatioThreshold = nil }
+        if args.contains("-whisperNoNoSpeech") { options.noSpeechThreshold = nil }
+    }
+    #endif
 
     /// 中文结果兜底规整：繁转简 + 半角逗号/分号换成全角（仅处理中文语境，英文不受影响）。
     static func normalizedChinese(_ text: String) -> String {

@@ -587,6 +587,7 @@ struct TopicTimelineView: View {
             weekDays: days,
             selected: selected,
             calendar: calendar,
+            density: { topics.density(for: $0) },
             onSelect: { selectDay($0, focus: true, proxy: proxy, scroll: true) },
             onPreviousWeek: { shiftWeek(-7, proxy: proxy) },
             onNextWeek: { shiftWeek(7, proxy: proxy) },

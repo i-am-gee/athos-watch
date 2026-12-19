@@ -6,12 +6,19 @@ struct WeekDensityStrip: View {
     let weekDays: [TopicDayDensity]
     let selected: Date
     let calendar: Calendar
+    /// 相邻周（上一周/下一周）的密度：分页滑动时实时显示前后周，松手吸附后成为当前周。
+    let density: (Date) -> TopicDayDensity
     let onSelect: (Date) -> Void
     let onPreviousWeek: () -> Void
     let onNextWeek: () -> Void
     let onOpenMonth: () -> Void
 
+    /// 0 = 上一周，1 = 当前周，2 = 下一周；日期切周后同步回到中间页，视觉上停在刚滑出的那一周。
+    @State private var page = 1
+
     private let weekdayNames = ["一", "二", "三", "四", "五", "六", "日"]
+    /// 一周日期行固定高度（周几、日期、柱形、计数与内外边距之和）。
+    private let weekRowHeight: CGFloat = 120
 
     var body: some View {
         VStack(spacing: 8) {
@@ -55,34 +62,61 @@ struct WeekDensityStrip: View {
                 .accessibilityLabel("下一周")
             }
 
-            HStack(spacing: 4) {
-                ForEach(Array(weekDays.enumerated()), id: \.element.id) { index, item in
-                    dayColumn(item, weekday: weekdayNames[min(index, 6)])
+            // 跟手分页：拖动时上一周/下一周的日期与柱形实时滑入，松手吸附到整周，不再一滑就整块跳变。
+            TabView(selection: $page) {
+                ForEach(0..<3, id: \.self) { index in
+                    weekRow(for: index)
+                        .tag(index)
                 }
             }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 10)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .strokeBorder(Theme.ink.opacity(0.05), lineWidth: 1)
-            )
-        }
-        // 左右滑动切换上一周/下一周；长按日期条展开月视图。
-        .gesture(
-            DragGesture(minimumDistance: 24)
-                .onEnded { value in
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    guard abs(dx) > abs(dy), abs(dx) >= 44 else { return }
-                    if dx < 0 { onNextWeek() } else { onPreviousWeek() }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: weekRowHeight)
+            .background(Color.clear)
+            .onChange(of: page) { _, newValue in
+                guard newValue != 1 else { return }
+                // 先无动画回到中间页，再切换选中周：新数据推入后中间页正好是用户刚滑到的那一周，无回弹闪烁。
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { page = 1 }
+                if newValue == 0 {
+                    onPreviousWeek()
+                } else {
+                    onNextWeek()
                 }
-        )
+            }
+        }
+        // 长按日期条展开月视图。
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.45)
                 .onEnded { _ in
                     onOpenMonth()
                 }
+        )
+    }
+
+    /// 第 index 页对应的整周密度：中间页用当前周，两侧按 ±7 天取密度。
+    private func pageDays(_ index: Int) -> [TopicDayDensity] {
+        guard index != 1 else { return weekDays }
+        let offset = (index - 1) * 7
+        return weekDays.map { item in
+            guard let shifted = calendar.date(byAdding: .day, value: offset, to: item.day) else { return item }
+            return density(calendar.startOfDay(for: shifted))
+        }
+    }
+
+    private func weekRow(for index: Int) -> some View {
+        let days = pageDays(index)
+        return HStack(spacing: 4) {
+            ForEach(Array(days.enumerated()), id: \.element.id) { column, item in
+                dayColumn(item, weekday: weekdayNames[min(column, 6)])
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 10)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Theme.ink.opacity(0.05), lineWidth: 1)
         )
     }
 

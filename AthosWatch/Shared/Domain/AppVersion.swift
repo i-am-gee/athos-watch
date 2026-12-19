@@ -23,10 +23,9 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-19 22时第一版：话题日期条左右滑切周、长按展开月视图与月视图左右滑切月；
-    /// 话题整理升级 v5——汇总逐项覆盖、跟进清单一项一条、礼拜→周归一化；话题/录音页按天瀑布流对齐承诺页；
-    /// 日志类告警查看或清空日志后不再提醒）
-    public static let current = "2200261219"
+    /// （2026-12-20 07时第一版：话题日期条改为跟手横向分页——拖动时上一周/下一周实时滑入并吸附到整周，
+    /// 替代原先松手即整周跳变的滑动手势）
+    public static let current = "0700261220"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

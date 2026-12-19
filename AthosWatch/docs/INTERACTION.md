@@ -159,11 +159,12 @@ iPhone（TabView + AppNavigation.route）
 - **入口与返回**：Tab 0；从承诺/录音页经路由定位日期或话题。
 - **默认展示与排序**：
   - 顶部标题区：「话题」与副标题「按聊天话题整理每天的录音」；右上角状态图标（黄三角/绿勾）；「看漫画」入口跳复盘。
-  - 日期区：日期条 + 可展开/收起月历（`showMonthCalendar` 默认折叠；录音页/承诺页的对应状态为 `showCalendar`）；密度周条 `WeekDensityStrip` 与月历热力入口 `MonthDensitySheet`（0–5 级只表达已整理内容数量，待整理/失败/过期不伪造数量，文案「回到今天」）。
+  - 日期区：密度周条 `WeekDensityStrip`（整条左右滑动切换上一周/下一周；点按月份胶囊或长按日期条展开月视图）与月历热力弹层 `MonthDensitySheet`（`showMonthCalendar` 默认收起；弹层内左右滑动切换上个月/下个月，保留左右箭头与「回到今天」）；0–5 级只表达已整理内容数量，待整理/失败/过期不伪造数量。
+  - 日期瀑布流：与承诺页一致按天分组（天从新到旧），默认显示最近 7 天，滑到底部自动追加 7 天；天组头为「今天/昨天 · M月d日 EEEE」+ 右侧状态/话题数（点组头切换选中日，选中日标题为强调色），页脚「正在加载更早的话题…」/「没有更早的话题了 · 已显示全部 N 天」；话题卡与空态/整理中卡均为圆角 16 + 轻阴影（black 0.05 / radius 8 / y 3）。
   - 话题卡片：折叠态显示时间范围（「日期从 … 到期 …」）、标题、摘要、原话句数、折叠操作「回听话题」与「分享语音」；展开后提供逐句回听、多选分享、单句长按「分享这句语音」「选择多句分享…」、整段「分享语音」「分享文字稿」。
 - **状态**：加载/整理中显示「正在按聊天话题整理这一天的转写…」「整理中」与阶段说明；整理完成提示「整理完成 · 可回听、分享语音或导出文字稿」；待整理/失败/模型不可用/存储只读分别给出说明与「整理话题」「重新整理」「备份并重建话题记录」「知道了」等动作；转写更新导致话题失效时「这一天的转写内容有更新（新增、删除或重新转写），旧话题与待办已收起以避免引用错误的原话。」
-- **顶栏告警图标**：`activeIssues.isEmpty` 为绿勾，否则黄三角；点按打开 `IssueCenterView`（sheet）。问题中心把「有 N 条加入承诺未同步」与「有 N 条本机待办需要修复关联」分为两条独立告警：前者 = `attention` 中 `syncState == .failed` 的数量，后者 = `display.linkRepairCount`（活动区 `.needsLocalLink` 数量 + 未进入活动/需要处理可见投影的 `repairs.count`）；绿色状态文案「没有需要处理的问题，图标为绿色对勾」；点按后仍可看运行日志。
-- **问题中心 `IssueCenterView`**：空态「当前没有需要处理的问题」+「整理、转写与同步状态正常。需要排查细节时仍可查看运行日志。」；有问题时显示摘要（critical/warning 数）、问题卡（标题、详情、发现时间与元信息）与动作按钮（`organize/openAudio/openSettings/recoverStorage/openPromises/openLog` 对应「重新整理/打开录音/打开设置/恢复存储/查看承诺/查看日志」）；说明「问题由当前业务状态实时推导；历史记录可在运行日志中查看。」；关闭按钮「关闭」。
+- **顶栏告警图标**：`activeIssues.isEmpty` 为绿勾，否则黄三角；点按打开 `IssueCenterView`（sheet）。问题中心把「有 N 条加入承诺未同步」与「有 N 条本机待办需要修复关联」分为两条独立告警：前者 = `attention` 中 `syncState == .failed` 的数量，后者 = `display.linkRepairCount`（活动区 `.needsLocalLink` 数量 + 未进入活动/需要处理可见投影的 `repairs.count`）；绿色状态文案「没有需要处理的问题，图标为绿色对勾」；点按后仍可看运行日志。日志类问题（动作入口为查看运行日志，如 `day-notes`、`storage-error`）在用户查看或清空运行日志后按「问题 id + 标题 + 正文」记为已读，不再计入顶栏图标与问题中心；正文变化视为新提示重新提醒；`storage-read-only`、`day-failed`、转写类等可操作告警永不消警。
+- **问题中心 `IssueCenterView`**：空态「当前没有需要处理的问题」+「整理、转写与同步状态正常。需要排查细节时仍可查看运行日志。」；有问题时显示摘要（critical/warning 数）、问题卡（标题、详情、发现时间与元信息）与动作按钮（`organize/openAudio/openSettings/recoverStorage/openPromises/openLog` 对应「重新整理/打开录音/打开设置/恢复存储/查看承诺/查看日志」）；说明「问题由当前业务状态实时推导；查看运行日志后，日志类提示视为已读，不再告警。」；关闭按钮「关闭」。
 - **数据来源与刷新**：`TopicStore`、`ActionEditStore`、`PromiseStore`、`CommandOutbox`（投影）、`ActiveIssueCoordinator`；转写/模型/整理状态变化自动刷新。
 - **跨页定位**：`AppNavigation.openTopics(day:topicID:)`；从承诺「查看来源话题」/问题中心进入时定位对应日期与源待办。
 - **源码与证据**：[TopicTimelineView.swift](../Phone/UI/TopicTimelineView.swift)、[TopicDateDensityViews.swift](../Phone/UI/TopicDateDensityViews.swift)、[IssueCenterView.swift](../Phone/UI/IssueCenterView.swift)、[ActiveIssueCoordinator.swift](../Phone/Services/ActiveIssueCoordinator.swift)；`topiccheck`、`issuecheck`、`densitycheck`、`feedcheck`；截图 07（倒序 + 黄色告警）；绿色对勾态、问题中心空态无截图；真机未验证。
@@ -260,7 +261,7 @@ iPhone（TabView + AppNavigation.route）
 
 - **入口与返回**：Tab 2；右上角齿轮打开设置 sheet。
 - **顶部**：「录音」标题、刷新按钮（检查同步）、设置齿轮；`AudioSyncCard` 显示接收/同步状态：正在接收与进度百分比、等待蓝牙通道、手表上还有 N 段等待传输、读取录音目录失败、有状态未能保存（红/橙警告）。
-- **日期与瀑布流**：折叠日期条（日历图标 + 日期摘要 + 展开/收起）；展开 `MonthCalendar`；按天分组（天新到旧），天内按 `startedAt` 最新到最早；默认 7 天，下滑追加 7 天；组头「N 段 · 时长」；页脚加载/到底提示；无数据空态「暂无录音数据」，完全无录音时卡片「还没有录音」+「手表录音传到手机并完成转写后，会按天出现在这里。也可以点右上角刷新检查同步。」；跳转无录音日期提示「X没有录音」。
+- **日期与瀑布流**：折叠日期条（日历图标 + 日期摘要 + 展开/收起）；展开 `MonthCalendar`；按天分组（天新到旧），天内按 `startedAt` 最新到最早；默认 7 天，下滑追加 7 天；天组头 15pt 标题「今天/昨天 · M月d日 EEEE」+ 右侧 11pt「N 段 · 时长」，天内间距 10；页脚加载/到底提示；无数据空态「暂无录音数据」，完全无录音时卡片「还没有录音」+「手表录音传到手机并完成转写后，会按天出现在这里。也可以点右上角刷新检查同步。」；跳转无录音日期提示「X没有录音」。
 - **列表行**：时间、时长、转写摘要/状态标签（待转写、部分转写、失败等）；点按进入详情 sheet（导航标题「这一段」）。
 
 ### 11.2 录音详情 `AudioDetailSheet`
@@ -332,10 +333,10 @@ iPhone（TabView + AppNavigation.route）
 
 ### 13.3 运行日志 `DiagnosticLogView` 与问题中心联动
 
-- 从问题中心动作 `openLog` 或设置页进入；展示按级别/类别（录音、同步、转写、话题、承诺、模型、语音切片、漫画、存储等）整理的日志；支持筛选/刷新/清空（清空仅删除 `link.log`）；路径、UUID、长十六进制与真实文件名在展示前脱敏；日志为空或读取失败（`LinkLog.read` 返回空串）都按空态说明展示，无独立错误提示。
+- 从问题中心动作 `openLog` 或设置页进入；展示按级别/类别（录音、同步、转写、话题、承诺、模型、语音切片、漫画、存储等）整理的日志；支持筛选/刷新/清空（清空仅删除 `link.log`，并广播 `.diagnosticLogDidClear` 让话题页同步清理日志类告警）；打开页面即把当前日志类问题按「id + 标题 + 正文」记为已读（`DiagnosticAckPolicy` / `DiagnosticAckStore`，最多保留 200 个已读键），因此查看日志后顶栏不再告警；路径、UUID、长十六进制与真实文件名在展示前脱敏；日志为空或读取失败（`LinkLog.read` 返回空串）都按空态说明展示，无独立错误提示。
 - 日志属诊断辅助，不表示当前业务仍待处理；当前是否需处理以话题页顶栏图标与问题中心为准。
 
-**源码与证据**：[SettingsView.swift](../Phone/UI/SettingsView.swift)、[DiagnosticLogView.swift](../Phone/UI/DiagnosticLogView.swift)、[DiagnosticLog.swift](../Shared/Domain/DiagnosticLog.swift)、[ReminderSyncCoordinator.swift](../Phone/Services/ReminderSyncCoordinator.swift)；`issuecheck`、`promises`；本轮无设置页/日志页截图；真机授权流程未验证。
+**源码与证据**：[SettingsView.swift](../Phone/UI/SettingsView.swift)、[DiagnosticLogView.swift](../Phone/UI/DiagnosticLogView.swift)、[DiagnosticLog.swift](../Shared/Domain/DiagnosticLog.swift)、[DiagnosticAck.swift](../Shared/Domain/DiagnosticAck.swift)、[DiagnosticAckStore.swift](../Phone/Data/DiagnosticAckStore.swift)、[ReminderSyncCoordinator.swift](../Phone/Services/ReminderSyncCoordinator.swift)；`issuecheck`、`promises`；本轮无设置页/日志页截图；真机授权流程未验证。
 
 ---
 
@@ -404,6 +405,9 @@ iPhone（TabView + AppNavigation.route）
 | [11-promise-calendar-expanded.png](acceptance/screenshots/0807261219/11-promise-calendar-expanded.png) | 承诺页月历 | 折叠日期条展开 | — |
 | [12-promise-pick-day15.png](acceptance/screenshots/0807261219/12-promise-pick-day15.png) | 承诺页日期定位 | 月历选 15 日定位并收起月历、底部无更早记录提示；不证明空日提示 | 空日提示 |
 | [13-local-sheet-after-rejoin-restarts.png](acceptance/screenshots/0807261219/13-local-sheet-after-rejoin-restarts.png) | 连续重启后的本机弹层 | 弹层仍「本机已加入 1」（隔离队列 waiting、无 `localPendingFailed`） | 真实重启恢复 |
+| [01-topics-day-feed.png](acceptance/screenshots/2200261219/01-topics-day-feed.png) | 话题页日期瀑布流 | 按天分组（今天/昨天前缀）、圆角 16+阴影卡片、空态卡与状态元信息 | 空库；左右滑切周/长按月视图手势无法由静图证明 |
+| [02-topics-month-sheet.png](acceptance/screenshots/2200261219/02-topics-month-sheet.png) | 话题月视图 | 月历热力、左右箭头、回到今天 | 左右滑切月手势未由静图证明 |
+| [03-audio-day-feed.png](acceptance/screenshots/2200261219/03-audio-day-feed.png) | 录音页日期瀑布流 | 对齐承诺页：圆角 16+阴影行卡、天组头 11pt 统计、天内间距 10 | 空库交互/删除确认 |
 | `comic-1-panel.png`、`comic-2-panels.png`、`comic-3-panels.png`、`comic-4-panels.png` | 漫画离屏成图 | 1–4 格确定性排版（macOS `make comicrender`，非模拟器截图） | 真机渲染观感 |
 
 截图属性：前 13 张为 iPhone 17e 模拟器（iOS 27.2）Debug 构建；注入 20 条合成录音（12 天）用于分页/折叠；本机弹层为隔离演示（不连接真实手表）。后 4 张为 macOS 离屏成图，单独计入成图验证而非模拟器界面验证。其余缺口（绿色对勾、录音空库、承诺多页追加、设置页本轮、待办日期取消/清空、空日提示）目前只有源码/回归证据。

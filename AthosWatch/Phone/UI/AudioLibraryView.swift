@@ -296,7 +296,8 @@ struct AudioLibraryView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
 
             Text("暂无录音数据")
                 .font(.system(size: 11))
@@ -316,19 +317,19 @@ struct AudioLibraryView: View {
 
     private func dayGroup(_ group: DayFeedGroups<AudioLibrary.Item>.Day) -> some View {
         let duration = group.items.reduce(0) { $0 + $1.duration }
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(dayTitle(for: group.day, relative: true))
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(Theme.ink)
                 Spacer(minLength: 4)
                 Text("\(group.items.count) 段 · \(Self.durationText(duration))")
-                    .font(.system(size: 12))
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 2)
 
-            LazyVStack(spacing: 8) {
+            LazyVStack(spacing: 10) {
                 ForEach(group.items) { item in
                     Button {
                         detail = item
@@ -715,10 +716,11 @@ struct AudioRow: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 9)
+        .padding(.vertical, 10)
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
     }
 
     private var clockText: String {

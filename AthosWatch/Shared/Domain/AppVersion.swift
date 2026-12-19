@@ -23,10 +23,10 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-18 11时第四版：产品体验优化——本机优先加入承诺投影、话题告警收起与问题中心/运行日志、
-    /// 每日漫画 2.0（最多 4 格、重要内容整合与灵动视觉）、按话题语音切片与整理稿分享、日期密度条与月历热力、
-    /// 设置集中到录音页入口）
-    public static let current = "0807261219"
+    /// （2026-12-19 22时第一版：话题日期条左右滑切周、长按展开月视图与月视图左右滑切月；
+    /// 话题整理升级 v5——汇总逐项覆盖、跟进清单一项一条、礼拜→周归一化；话题/录音页按天瀑布流对齐承诺页；
+    /// 日志类告警查看或清空日志后不再提醒）
+    public static let current = "2200261219"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

@@ -76,7 +76,7 @@ struct IssueCenterView: View {
             Text(summaryText(critical: critical, warning: warning))
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(Theme.ink)
-            Text("问题由当前业务状态实时推导；历史记录可在运行日志中查看。")
+            Text("问题由当前业务状态实时推导；查看运行日志后，日志类提示视为已读，不再告警。")
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

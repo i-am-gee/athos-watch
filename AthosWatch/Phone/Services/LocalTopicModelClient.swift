@@ -25,7 +25,8 @@ enum LocalTopicModelSpec {
     /// 4bit 权重约 2.26 GB，加上分词器与配置，按 2.3 GB 提示用户。
     static let approximateSizeText = "约 2.3 GB"
     /// 输出上限：12 个话题的 JSON 草稿通常远小于此；留足余量避免截断触发重试。
-    static let maxOutputTokens = 1600
+    /// 汇总 + 一项一条的跟进清单（最多 15 条）完整输出约 1200–1500 token，留到 2048。
+    static let maxOutputTokens = 2048
     static let directoryName = "LocalTopicModel"
     static let markerName = "installed.json"
     /// Qwen3 对话模板的结束标记（与 mlx-swift-lm 内置注册表一致）。

@@ -1460,7 +1460,8 @@ do {
 
     // 长话题按内容输入预算分段：不重不漏、每段总请求不超预算、每段至少一句
     var chunkBudget = TopicDigestBudget()
-    chunkBudget.maxWindowCharacters = 2000
+    // 提示词随 v5 补充了汇总/清单约束后变长，预算仍须容得下至少一句原文再验证分段
+    chunkBudget.maxWindowCharacters = 2400
     chunkBudget.reservedOutputCharacters = 200
     chunkBudget.reservedFeedbackCharacters = 100
     let long = (0..<30).map { index in
@@ -1890,6 +1891,58 @@ do {
           && (digest.topics.first?.actionItems.isEmpty ?? false)
           && (digest.reviewNotes ?? []).contains(where: { $0.contains("已略去") }),
           "calls=\(counter.count) actions=\(String(describing: digest.topics.first?.actionItems)) notes=\(String(describing: digest.reviewNotes))")
+}
+
+do {
+    // v5：「下个礼拜三」与「下周三」等价（真机原话「下个礼拜三」曾被期限证据校验误拒），
+    // 3 条明确事项一条不丢地保留为 3 条待办。
+    let spoken = sentence("W1", "我下个礼拜三要去上海植物园，下个礼拜四开会，下个礼拜五前要讨论岗位空缺顶替并提前准备、收集资料。", at: base)
+    check("星期口语写法与周几期限等价",
+          TopicEvidenceGuard.actionEvidenceProblem(
+              text: "去上海植物园参加新馆落成仪式",
+              deadlineText: "下周三",
+              evidence: [spoken]
+          ) == nil,
+          "\(String(describing: TopicEvidenceGuard.actionEvidenceProblem(text: "去上海植物园参加新馆落成仪式", deadlineText: "下周三", evidence: [spoken])))")
+    check("提示词明确要求保留周次限定、不能把下周三简写成周三",
+          TopicDigestPrompt.contentSystemInstructions.contains("不能简写成「周三」")
+          && TopicDigestPrompt.contentSystemInstructions.contains("不能把「下周三」简写成「周三」"))
+    let otherDay = sentence("W2", "下个礼拜四开会。", at: base)
+    check("期限与证据日期不符仍被拒绝",
+          TopicEvidenceGuard.actionEvidenceProblem(text: "参加会议", deadlineText: "下周三", evidence: [otherDay]) != nil)
+
+    var defaults = TopicDigestBudget()
+    defaults.maxAttempts = 2
+    check("默认预算允许 15 条待办与 280 字汇总",
+          defaults.maxActionsPerTopic == 15 && defaults.maxSummaryCharacters == 280)
+    check("整理算法版本升到 5", TopicDigestValidator.currentAlgorithmVersion == 5)
+    check("内容提示词要求逐项汇总与明确清单一项一条",
+          TopicDigestPrompt.contentSystemInstructions.contains("需要跟进的明确清单")
+          && TopicDigestPrompt.contentSystemInstructions.contains("一项一条")
+          && TopicDigestPrompt.contentSystemInstructions.contains("分号"))
+
+    let model = TwoStageModel(
+        segment: { _ in labelsJSON(["N"]) },
+        content: { _ in
+            contentJSON(
+                title: "上海植物园访问与岗位安排",
+                summary: "下周三去上海植物园参加新馆落成仪式；下周四开会；下周五前讨论岗位空缺顶替并提前准备、收集资料。",
+                actions: [
+                    "{\"text\":\"去上海植物园参加新馆落成仪式\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"下周三\"}",
+                    "{\"text\":\"开会\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"下周四\"}",
+                    "{\"text\":\"讨论岗位空缺顶替并提前准备、收集资料\",\"evidenceSentenceIDs\":[\"S1\"],\"deadlineText\":\"下周五前\"}"
+                ]
+            )
+        }
+    )
+    let digest = try await TopicDigestService.organize(
+        sentences: [spoken], model: model, calendar: calendar, budget: defaults
+    )
+    check("三条明确事项全部保留为三项待办且无略去提示",
+          digest.topics.first?.actionItems.count == 3
+          && digest.topics.first?.actionItems.map(\.deadlineText) == ["下周三", "下周四", "下周五前"]
+          && !(digest.reviewNotes ?? []).contains(where: { $0.contains("已略去") }),
+          "actions=\(String(describing: digest.topics.first?.actionItems)) notes=\(String(describing: digest.reviewNotes))")
 }
 
 print()

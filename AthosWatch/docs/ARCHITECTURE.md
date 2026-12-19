@@ -80,7 +80,7 @@ flowchart TD
 | 提醒事项 | [ReminderSyncCoordinator.swift](../Phone/Services/ReminderSyncCoordinator.swift)、[ReminderWriter.swift](../Phone/Services/ReminderWriter.swift)、[ReminderSyncPolicy.swift](../Shared/Domain/ReminderSyncPolicy.swift) | EventKit 适配、基线、指纹与策略 | `make promises`（策略纯逻辑） |
 | 话题语音 | [TopicClipCoordinator.swift](../Phone/Services/TopicClipCoordinator.swift)、[AudioClipExporter.swift](../Phone/Services/AudioClipExporter.swift)、[TopicClipCache.swift](../Phone/Data/TopicClipCache.swift)、[TopicClip.swift](../Shared/Domain/TopicClip.swift)、[AudioClipPlan.swift](../Shared/Domain/AudioClipPlan.swift) | 切片计划、导出校验、缓存、串行预热 | `make clipcheck`、`make topicclipcheck`、`make coordinatorcheck`、`make mediacheck` |
 | 每日漫画 | [DailyComic.swift](../Shared/Domain/DailyComic.swift)、[DailyComicService.swift](../Phone/Services/DailyComicService.swift)、[ComicCanvasView.swift](../Phone/UI/ComicCanvasView.swift)、[ComicRasterView.swift](../Phone/UI/ComicRasterView.swift) | 确定性分镜、指纹、渲染、缓存、位图展示 | `make comiccheck`、`make comicrender` |
-| 诊断 | [ActiveIssueCoordinator.swift](../Phone/Services/ActiveIssueCoordinator.swift)、[DiagnosticLog.swift](../Shared/Domain/DiagnosticLog.swift)、[LinkLog.swift](../Shared/Transport/LinkLog.swift) | 活跃问题推导、脱敏日志与保留策略 | `make issuecheck` |
+| 诊断 | [ActiveIssueCoordinator.swift](../Phone/Services/ActiveIssueCoordinator.swift)、[DiagnosticLog.swift](../Shared/Domain/DiagnosticLog.swift)、[DiagnosticAck.swift](../Shared/Domain/DiagnosticAck.swift)、[DiagnosticAckStore.swift](../Phone/Data/DiagnosticAckStore.swift)、[LinkLog.swift](../Shared/Transport/LinkLog.swift) | 活跃问题推导、日志类告警查看/清空后消警、脱敏日志与保留策略 | `make issuecheck` |
 | 传输契约 | [LinkProtocol.swift](../Shared/Transport/LinkProtocol.swift) | 消息结构、能力、快照与能力门控 | `make commandcheck`、`make outboxcheck`、`make promises` |
 
 **「修改后重点验证」列读法**：注明「直接编译」或命令确已编入该模块源码的，属直接编译覆盖；注明「间接覆盖」「桩」「策略回归」的只是纯策略/契约验证，模块本体仍需 Xcode 构建或真机验证。例如 `make feedcheck` 只编共享分页测试入口、不直接编译 `AudioLibrary`；`make segmentcheck` 不直接编译 `SegmentStore`。
@@ -216,14 +216,14 @@ flowchart TD
 
 ## 8. 话题整理、待办覆盖层与来源追溯
 
-- **整理流程**：`TopicStore` 读取当天转写、音频与设置，按天自动/手动整理。采用两阶段语义整理与断点续跑（`topic-organize-checkpoint-<dayKey>.json`，旧版单文件 `topic-organize-checkpoint.json` 为历史兼容）；模型提供者顺序为**本机 Qwen3-4B（MLX）**（`LocalLLMTopicClient`，文件 `LocalTopicModelClient.swift`，引导解码约束到 JSON Schema）→ 系统 `FoundationModels`（`FoundationModelsTopicClient`，可用时）→ 失败降级并提示；两者可用性分别判断。整理结果经 `TopicDigestValidator` 校验（证据句合法、待办证据可追溯等）后写入 `conversation-topics-v2.json`；算法版本常量 `algorithmVersion` 参与失效判断。
+- **整理流程**：`TopicStore` 读取当天转写、音频与设置，按天自动/手动整理。采用两阶段语义整理与断点续跑（`topic-organize-checkpoint-<dayKey>.json`，旧版单文件 `topic-organize-checkpoint.json` 为历史兼容）；模型提供者顺序为**本机 Qwen3-4B（MLX）**（`LocalLLMTopicClient`，文件 `LocalTopicModelClient.swift`，引导解码约束到 JSON Schema）→ 系统 `FoundationModels`（`FoundationModelsTopicClient`，可用时）→ 失败降级并提示；两者可用性分别判断。整理结果经 `TopicDigestValidator` 校验（证据句合法、待办证据可追溯等）后写入 `conversation-topics-v2.json`；算法版本常量 `algorithmVersion` 参与失效判断（当前为 v5：摘要逐项分号覆盖、跟进清单一项一条、单话题最多 15 条/摘要 280 字，`TopicEvidenceGuard.normalizedDateWords` 将「下个礼拜三/下个周三」归一为「下周三」，且 `semanticTokens` 不再把「下个礼拜三」拆出「下个」token）。
 - **失效规则**：话题快照绑定来源句子、转写版本、会话完整性指纹与算法版本；任一变化（新增/删除/重转、缺片/重复片序/旧协议、算法升级）使旧 digest 失效：不展示旧摘要/待办，界面提示重新整理。缺失句子的损坏话题不拼接展示。
 - **用户覆盖层**（[ActionEdit.swift](../Shared/Domain/ActionEdit.swift)）：`ActionEditStore`（`@MainActor`）维护 `topic-action-overrides-v1.json`。
   - `update` 仅改正文与截止时间，保留 `dueCleared` 等字段；`due == nil && dueCleared` 写 `true`，重新设置日期清空；`createManual` 支持 `dueCleared`；`delete` 写墓碑而非物理删除；`setPending`/`setLinked` 维护与命令/承诺的关联。
   - **三层身份规则**（写入路径不能套用宽松恢复规则）：① **身份字段区分**：`ActionOverrideRecord.id: UUID` 为持久化覆盖记录 UUID（`ActionEditStore` 参数 `localID` 同）；`ResolvedActionItem.localID: UUID?` 指向对应覆盖记录（可空）；`ResolvedActionItem.id: String` 是**展示身份**——有覆盖记录时为 `record.id.uuidString`，无覆盖记录时为 `topicID#actionID`；`sourceActionID` 才是来源待办 ID。展示身份不得用于来源追溯、覆盖记录查找或命令关联。**同名跨层差异**：`ActionOverrideRecord.sourceActionID`/`ResolvedActionItem.sourceActionID: String?` 为来源待办 ID；`CommandOutbox.Record.sourceActionID: UUID?` 与 `CreateCommitmentPayload.sourceActionID: UUID` 为覆盖记录 UUID（`submitCreate(sourceActionID:)` 由调用方传入 `record.id`，供 `ActionEditStore` 定位待办等待标记及手表侧去重）。② **精确匹配** `ActionOverlay.matches`：先要求 `sourceTopicID == topicID && sourceActionID == action.id`；随后若 `originalText` 存在且规范化后非空，规范化相同即匹配，否则要求记录与待办双方 `evidenceSentenceIDs` 均非空且有交集（无交集或缺证据不匹配）；**若 `originalText` 缺失或规范化为空，则来源双 ID 一致即匹配（直接返回 true）**。`ActionEditStore.ensureRecord` 接收 `TopicActionItem` 的重载只在当天 `dayKey` + `origin == .generated` 候选中用该规则：候选 >1 报冲突拒绝、唯一候选为墓碑报「已被删除」拒绝、0 候选才新建；接收 `ResolvedActionItem` 的重载先在 `records` 中按 `item.localID`（同 `dayKey` 且未删除）查找，手动待办（`isManual`）未命中直接返回 nil，非手动再按 `sourceActionID` 走上述重载（`ensureRecord` 没有单独按 UUID 的重载，按 UUID 查表只在该 `ResolvedActionItem` 重载内部进行）。③ `ActionOverlay.resolve` 先按精确匹配分配（多条命中视为歧义不分配），剩余记录才按当天规范化正文双向唯一匹配恢复；活动编辑与墓碑共同参与唯一性判定；歧义时不隐藏、不套用旧编辑，进入「待重新关联」（`ResolvedActionItem.needsRelink`）。
   - **加入承诺的截止时间**：`TopicTimelineView.submitJoin` 优先取 `record.due`；若为 nil、`dueCleared != true` 且 `deadlineText` 非空，则用 `ChineseDueParser().parse(deadline, reference: 所选录音日 12:00)` 得到 `due` 再入队；明确清除后不再回填。界面说明「只有你明确填写的时间才会写入承诺…」与此执行逻辑存在差异，属当前实现限制（见 PRODUCT §10）。
   - 受保护条件：`blocksSourceAction(id)` 在存在 `waiting/pending/needsRetry/needsLink` 命令时为真，禁止编辑/删除；`failed` 解除保护。覆盖层仅读取/解码失败进入只读保护（`storeReadOnly`），普通写盘失败回滚内存并保留 `lastError`，错误持续展示。
-- **展示排序**：`TopicTimelineOrder.newestFirst`（`startAt` 降序、`endAt` 降序、`id` 降序）只作用于视图层；`TopicTimelineLayout.snapshot` 仍按时间正序生成快照。日期密度（`TopicDayDensity`/`TopicDensityRules`）仅按已整理内容数量分级，待整理/失败/过期不伪造数量。
+- **展示排序**：`TopicTimelineOrder.newestFirst`（`startAt` 降序、`endAt` 降序、`id` 降序）只作用于视图层；`TopicTimelineLayout.snapshot` 仍按时间正序生成快照。日期密度（`TopicDayDensity`/`TopicDensityRules`）仅按已整理内容数量分级，待整理/失败/过期不伪造数量。话题页与录音页瀑布流统一按天分组（`LazyVStack`，默认 `DayFeedPaging.defaultPageSize = 7`，滑到底 `nextLimit` 追加 7 天，定位用 `limitToInclude` 补齐；话题页 `visibleDayCount`/`feedDays`/`visibleFeedDays`，卡片圆角 16 + 轻阴影）；`WeekDensityStrip` 用 `DragGesture` 左右滑切周、`LongPressGesture` 展开月视图，`MonthDensitySheet` 用 `DragGesture` 左右滑切月。
 
 关键源码：[TopicStore.swift](../Phone/Data/TopicStore.swift)、[ActionEditStore.swift](../Phone/Data/ActionEditStore.swift)、[ActionEdit.swift](../Shared/Domain/ActionEdit.swift)、[TopicDigest.swift](../Shared/Domain/TopicDigest.swift)。回归：`make topiccheck`、`make actioncheck`、`make densitycheck`、`make feedcheck`。
 
@@ -410,8 +410,8 @@ stateDiagram-v2
 ## 13. 异常恢复、日志、隐私及数据隔离
 
 - **存储只读与损坏恢复**：`ActionEditStore` 仅读取/解码失败进入只读保护（`storeReadOnly`），普通写盘失败回滚内存并保留 `lastError`；`CommandOutbox` 队列损坏先备份，备份成功从空队列开始并提示，仅备份失败才只读；`WatchLedger` 账本损坏先备份 `ledger.recovery-backup-*.json`，无法备份则只读；`AudioLibrary` 删除分阶段：下限写盘失败取消、墓碑写盘失败撤销内存标记并取消（均不删音频），删音频失败保留原件与 sidecar 并尽力撤销墓碑（未复核写盘结果），删音频后正文/索引 `saveRecords()` 失败保留墓碑（无法回滚已删音频，重启按墓碑过滤旧记录并持续提示）；转写索引有恢复备份；`TopicStore` 支持 `resetCorruptStore()` 重建派生话题（用户覆盖层与命令队列不受影响）。
-- **活跃问题中心**：`ActiveIssueCoordinator.issues(for:now:)` 从 `IssueSnapshot`（存储只读/错误、当日整理失败/过期/整理中、转写待办/失败/部分、模型不可用及原因、覆盖层只读/错误、失败承诺数、待修复承诺数、当日提示）推导 `ActiveIssue`，经 `ActiveIssueList.normalize` 去重、严重度优先、时间倒序；动作 `organize/openAudio/openSettings/recoverStorage/openPromises/openLog`。失败承诺（`attention` 中 `.failed` 数）与待修复关联（`linkRepairCount` = 活动区 `.needsLocalLink` 数 + `repairs.count`）分别生成 `commitment-failed` / `commitment-attention` 两条告警，不能合并成单一计数。问题中心只表达**当前仍需处理**的问题；无问题时展示空态。
-- **日志与脱敏**：`LinkLog.write` 写入前强制 `redact`，文件超过 64,000 字节时在写入路径调用 `pruneIfNeeded` → `DiagnosticLogRetention.prune`（7 天 / 2000 条 / 2 MiB，先到为准）；全部 `try?` 不阻断业务；`DiagnosticLogParser` 解析并分级分类，展示时脱敏路径、UUID、长十六进制与真实文件名；`WhisperTranscription` 已移除识别文本样本日志；`clear()` 只删 `link.log`。脱敏为兜底式过滤，**未做真机日志审计**。
+- **活跃问题中心**：`ActiveIssueCoordinator.issues(for:now:)` 从 `IssueSnapshot`（存储只读/错误、当日整理失败/过期/整理中、转写待办/失败/部分、模型不可用及原因、覆盖层只读/错误、失败承诺数、待修复承诺数、当日提示）推导 `ActiveIssue`，经 `ActiveIssueList.normalize` 去重、严重度优先、时间倒序；动作 `organize/openAudio/openSettings/recoverStorage/openPromises/openLog`。失败承诺（`attention` 中 `.failed` 数）与待修复关联（`linkRepairCount` = 活动区 `.needsLocalLink` 数 + `repairs.count`）分别生成 `commitment-failed` / `commitment-attention` 两条告警，不能合并成单一计数。问题中心只表达**当前仍需处理**的问题；无问题时展示空态。日志类告警（`actionKind == .openLog`）由 `DiagnosticAckPolicy.visible` 过滤：`TopicTimelineView` 打开 `DiagnosticLogView`、或收到 `.diagnosticLogDidClear`（`LinkLog.clear()` 后由日志页广播）时调用 `DiagnosticAckStore.acknowledge` 把当前日志类问题按 `id + 标题 + 正文` 的 FNV-1a 键记为已读（最多 200 键，仅存 UserDefaults 短键、不存日志正文）；正文变化重新提醒；`recoverStorage`/`organize`/转写类告警永不被已读过滤，状态恢复后自然消失。
+- **日志与脱敏**：`LinkLog.write` 写入前强制 `redact`，文件超过 64,000 字节时在写入路径调用 `pruneIfNeeded` → `DiagnosticLogRetention.prune`（7 天 / 2000 条 / 2 MiB，先到为准）；全部 `try?` 不阻断业务；`DiagnosticLogParser` 解析并分级分类，展示时脱敏路径、UUID、长十六进制与真实文件名；`WhisperTranscription` 已移除识别文本样本日志；`clear()` 只删 `link.log` 并广播 `Notification.Name.diagnosticLogDidClear`，话题页收到后重新记录日志类告警已读并刷新；脱敏为兜底式过滤，**未做真机日志审计**。
 - **DEBUG 数据隔离与演示**：`-isolatedDemo` 下 `CommandOutbox` 构造阶段即切到 `Caches/AthosIsolatedDemo/command-outbox-v1.json`、不读写正式能力游标、不在 init 核对；`ActionEditStore.resolvedStoreURL` 指向 `Caches/AthosIsolatedDemo/topic-action-overrides-v1.json`；`CommandOutbox.attemptSend` 仅 `hold` 为 `waiting`；`PhoneLink.send(command)` 在 DEBUG 拦截隔离演示命令；`PromiseStore` 将隔离模式视为演示，不恢复正式快照、不激活真实传输；`-seedDemo` 等启动参数用于合成演示数据（实现见 `Phone/App/AthosPhoneApp.swift`、`IsolatedDemoAudio.swift`）。隔离演示**不连接真实手表**。
 - **隐私**：原始音频与转写正文不写日志；Athos 无自建音频上传服务，默认本机转写走端侧模型/Apple 端侧识别，**用户选择「系统转写」时音频交给 Apple 系统语音服务处理、可能联网上传，源码无法保证该模式下音频不离开设备**；系统分享由用户选择目标 App；相册权限仅 `.addOnly`；提醒事项自动同步只写标题/截止时间/来源标记，录音详情手动「提醒」会把标题、转写正文（或未转写提示）与录音文件 ID 写入系统提醒事项（无音频）。文档与演示材料不得包含密钥、真实录音/转写样本、个人标识或设备唯一标识。
 
@@ -419,19 +419,19 @@ stateDiagram-v2
 
 ## 14. 构建、测试与验证入口
 
-**工程事实**（`project.yml`）：`AthosPhone`（iOS 17.0+）、`AthosWatch`（watchOS 10.0+）、Swift 5.9、`MARKETING_VERSION = 0807261219`、`CURRENT_PROJECT_VERSION = 2`、`DEVELOPMENT_TEAM` 由 `tools/set-team.sh`/配置填写。版本号规则 `HHssyyMMdd`（`Shared/Domain/VersionStamp.swift`）：`HH` 小时、`ss` 该小时序号（00 起）、`yyMMdd` 日期；改代码后按规则递增 `AppVersion.current` 与 `project.yml` 两处并 `make gen`；`make promises` 断言一致。
+**工程事实**（`project.yml`）：`AthosPhone`（iOS 17.0+）、`AthosWatch`（watchOS 10.0+）、Swift 5.9、`MARKETING_VERSION = 2200261219`、`CURRENT_PROJECT_VERSION = 3`、`DEVELOPMENT_TEAM` 由 `tools/set-team.sh`/配置填写。版本号规则 `HHssyyMMdd`（`Shared/Domain/VersionStamp.swift`）：`HH` 小时、`ss` 该小时序号（00 起）、`yyMMdd` 日期；改代码后按规则递增 `AppVersion.current` 与 `project.yml` 两处并 `make gen`；`make promises` 断言一致。
 
 **命令入口**（均在 `AthosWatch/` 执行；纯命令行回归不需要 Xcode 工程，媒体验证需 macOS + AVFoundation）：
 
 | 范围 | 命令 | 产物/说明 |
 |---|---|---|
 | 承诺引擎与提醒策略 | `make promises` | `build-tools/promisecheck`，316 项 |
-| 话题/时间线/校验 | `make topiccheck` | 176 项 |
+| 话题/时间线/校验 | `make topiccheck` | 183 项 |
 | 待办覆盖层 | `make actioncheck` | 46 项（含隔离路径/`dueCleared`） |
 | 加入命令队列 | `make outboxcheck` | 68 项（真实 `CommandOutbox` + `ActionEditStore`，写盘失败注入） |
 | 协议与账本 | `make commandcheck` | 59 项 |
 | 本机投影 | `make projectioncheck` | 38 项 |
-| 问题中心/日志 | `make issuecheck` | 54 项 |
+| 问题中心/日志 | `make issuecheck` | 63 项 |
 | 日期密度 | `make densitycheck` | 32 项 |
 | 分页与排序 | `make feedcheck` | 24 项 |
 | 语音剪辑计划 | `make clipcheck` | 36 项 |

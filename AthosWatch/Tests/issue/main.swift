@@ -255,6 +255,61 @@ do {
               && $0.title.contains("2") })
 }
 
+// 9. 日志类告警查看/清空后消警，其余告警不消警（DiagnosticAckPolicy）
+do {
+    let snapshot = IssueSnapshot(
+        day: day, storeReadOnly: true, storeError: "记录只读",
+        dayFailedMessage: "整理失败", dayNotes: ["有 1 条待办被略去"],
+        pendingTranscription: true
+    )
+    let issues = ActiveIssueCoordinator.issues(for: snapshot, now: now)
+    let logBound = issues.filter(DiagnosticAckPolicy.isLogBound)
+    check("只有动作是查看日志的问题属于日志类告警",
+          !logBound.isEmpty && logBound.allSatisfy { $0.actionKind == .openLog }
+          && logBound.contains(where: { $0.id == "day-notes" }))
+    let storageError = ActiveIssueCoordinator.issues(
+        for: IssueSnapshot(day: day, storeError: "记录只读"), now: now
+    )
+    check("存储保存异常提示动作是查看日志",
+          storageError.contains { $0.id == "storage-error" && DiagnosticAckPolicy.isLogBound($0) })
+    check("存储恢复/整理失败/转写类告警不算日志类",
+          issues.filter { ["storage-read-only", "day-failed", "transcription-pending"].contains($0.id) }
+              .allSatisfy { !DiagnosticAckPolicy.isLogBound($0) })
+
+    let acked = DiagnosticAckPolicy.acknowledgedKeys(afterViewing: issues, existing: [])
+    check("查看后记录当前日志类告警的键", acked.count == logBound.count)
+    let visible = DiagnosticAckPolicy.visible(issues, acknowledged: acked)
+    check("已读日志类告警不再展示，其余告警保留",
+          visible.allSatisfy { !DiagnosticAckPolicy.isLogBound($0) }
+          && visible.contains(where: { $0.id == "storage-read-only" })
+          && visible.contains(where: { $0.id == "day-failed" }))
+
+    let changedNote = ActiveIssueCoordinator.issues(
+        for: IssueSnapshot(day: day, dayNotes: ["新增一条降级说明"])
+    )
+    check("日志类告警正文变化后重新提醒",
+          DiagnosticAckPolicy.visible(changedNote, acknowledged: acked).contains(where: { $0.id == "day-notes" }))
+    check("日志类告警正文不变则保持已读",
+          DiagnosticAckPolicy.visible(
+              ActiveIssueCoordinator.issues(for: IssueSnapshot(day: day, dayNotes: ["有 1 条待办被略去"])),
+              acknowledged: acked
+          ).isEmpty)
+
+    // 上限裁剪：只保留排序后的最后 200 个键，且重复确认幂等
+    var many: [ActiveIssue] = []
+    for index in 0..<205 {
+        many.append(ActiveIssue(
+            id: "note-\(index)", severity: .warning, title: "提示", detail: "正文 \(index)",
+            category: .topic, actionTitle: "查看运行日志", actionKind: .openLog, occurredAt: now
+        ))
+    }
+    let capped = DiagnosticAckPolicy.acknowledgedKeys(afterViewing: many, existing: [])
+    check("已读键最多保留 200 个",
+          capped.count == DiagnosticAckPolicy.maxStoredKeys
+          && capped == DiagnosticAckPolicy.acknowledgedKeys(afterViewing: many, existing: capped))
+    check("已读键稳定且不包含日志正文", capped.allSatisfy { !$0.contains("正文") })
+}
+
 print("---------------------------------------------")
 print(failed == 0 ? "全部通过（\(passed) 项）" : "失败 \(failed) / \(passed + failed) 项")
 exit(failed == 0 ? 0 : 1)

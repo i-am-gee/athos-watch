@@ -68,6 +68,22 @@ struct WeekDensityStrip: View {
                     .strokeBorder(Theme.ink.opacity(0.05), lineWidth: 1)
             )
         }
+        // 左右滑动切换上一周/下一周；长按日期条展开月视图。
+        .gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    guard abs(dx) > abs(dy), abs(dx) >= 44 else { return }
+                    if dx < 0 { onNextWeek() } else { onPreviousWeek() }
+                }
+        )
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.45)
+                .onEnded { _ in
+                    onOpenMonth()
+                }
+        )
     }
 
     private var monthTitle: String {
@@ -323,6 +339,16 @@ struct MonthDensitySheet: View {
             .padding(.horizontal, 16)
             .padding(.top, 12)
             .background(Theme.page.ignoresSafeArea())
+            // 月视图同样支持左右滑动切换上个月/下个月。
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        guard abs(dx) > abs(dy), abs(dx) >= 44 else { return }
+                        shiftMonth(dx < 0 ? 1 : -1)
+                    }
+            )
             .navigationTitle("话题日历")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

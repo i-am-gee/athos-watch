@@ -1,5 +1,10 @@
 import Foundation
 
+public extension Notification.Name {
+    /// 运行日志被用户清空（删除）后广播，供问题中心同步消警。
+    static let diagnosticLogDidClear = Notification.Name("athos.diagnostic.log.didClear")
+}
+
 /// 面向用户的运行日志与活跃问题模型。
 ///
 /// 历史日志（`LinkLog` 的持久内容）只说明发生过什么；当前是否有待处理问题由

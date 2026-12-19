@@ -78,10 +78,12 @@ struct DiagnosticLogView: View {
                 Button("清空日志", role: .destructive) {
                     LinkLog.clear()
                     reload()
+                    // 日志已删除：通知问题中心同步清除依赖日志的告警，不残留「需要处理」。
+                    NotificationCenter.default.post(name: .diagnosticLogDidClear, object: nil)
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("只清除本机的诊断日志，不影响录音、转写、话题、承诺和漫画。")
+                Text("只清除本机的诊断日志，不影响录音、转写、话题、承诺和漫画；对应的日志类告警会同步标记为已查看。")
             }
         }
         .onAppear { reload() }

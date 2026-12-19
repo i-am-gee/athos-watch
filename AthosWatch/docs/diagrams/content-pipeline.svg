@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 900" width="1400" height="900" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="a2" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#334155"/></marker>
+  </defs>
+  <rect width="1400" height="900" fill="#ffffff"/>
+  <text x="32" y="40" font-size="24" font-weight="700" fill="#0f172a">图 3 · 内容处理流水线（落盘之后：转写 → 话题 → 待办覆盖 → 语音分享 / 每日漫画）</text>
+  <text x="32" y="64" font-size="13" fill="#64748b">所有产物都可由原始文件与覆盖层重建；模型结果与用户修改分文件存储，互不覆盖。</text>
+
+  <g font-size="13" fill="#0f172a">
+    <rect x="40" y="96" width="190" height="72" rx="10" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="56" y="122" font-weight="700">AudioLibrary</text>
+    <text x="56" y="142" font-size="11" fill="#475569">Received/*.m4a + sidecar</text>
+    <text x="56" y="158" font-size="11" fill="#475569">transcripts.json</text>
+
+    <rect x="272" y="96" width="190" height="72" rx="10" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="288" y="122" font-weight="700">TopicStore</text>
+    <text x="288" y="142" font-size="11" fill="#475569">本地 Qwen3-4B / Apple FM</text>
+    <text x="288" y="158" font-size="11" fill="#475569">逐批整理 + 断点续跑</text>
+
+    <rect x="504" y="96" width="220" height="72" rx="10" fill="#eff6ff" stroke="#93c5fd"/>
+    <text x="520" y="122" font-weight="700">conversation-topics-v2.json</text>
+    <text x="520" y="142" font-size="11" fill="#475569">TopicDigestValidator 校验</text>
+    <text x="520" y="158" font-size="11" fill="#475569">→ TopicDisplayItem（话题/句子）</text>
+
+    <rect x="766" y="96" width="200" height="72" rx="10" fill="#fef3c7" stroke="#f59e0b"/>
+    <text x="782" y="122" font-weight="700">ActionEditStore</text>
+    <text x="782" y="142" font-size="11" fill="#475569">topic-action-overrides-v1.json</text>
+    <text x="782" y="158" font-size="11" fill="#475569">编辑 / 墓碑 / 手动新增 / 关联</text>
+
+    <rect x="1008" y="96" width="180" height="72" rx="10" fill="#fef3c7" stroke="#f59e0b"/>
+    <text x="1024" y="122" font-weight="700">ActionOverlay.resolve</text>
+    <text x="1024" y="142" font-size="11" fill="#475569">精确 ID → 原文唯一匹配</text>
+    <text x="1024" y="158" font-size="11" fill="#475569">→ 待重新关联（不丢失）</text>
+
+    <rect x="1220" y="96" width="150" height="72" rx="10" fill="#f0fdf4" stroke="#22c55e"/>
+    <text x="1236" y="122" font-weight="700">TopicTimelineView</text>
+    <text x="1236" y="142" font-size="11" fill="#475569">话题卡片 / 待办操作</text>
+    <text x="1236" y="158" font-size="11" fill="#475569">回听 / 多选分享</text>
+  </g>
+
+  <!-- arrows row 1 -->
+  <g stroke="#334155" stroke-width="2" marker-end="url(#a2)">
+    <line x1="230" y1="132" x2="266" y2="132"/>
+    <line x1="462" y1="132" x2="498" y2="132"/>
+    <line x1="724" y1="118" x2="760" y2="118"/>
+    <line x1="966" y1="132" x2="1002" y2="132"/>
+    <line x1="1188" y1="132" x2="1214" y2="132"/>
+  </g>
+
+  <!-- Branch: audio clip export -->
+  <rect x="40" y="230" width="630" height="260" rx="14" fill="#eff6ff" stroke="#bfdbfe"/>
+  <text x="60" y="260" font-size="17" font-weight="700" fill="#1d4ed8">A · 按话题 / 句子裁剪语音并分享</text>
+  <g font-size="13" fill="#0f172a">
+    <rect x="60" y="278" width="180" height="70" rx="8" fill="#ffffff" stroke="#93c5fd"/>
+    <text x="74" y="302" font-weight="600">AudioClipPlanner（纯逻辑）</text>
+    <text x="74" y="320" font-size="11" fill="#475569">只用 audioOffset（媒体时间）</text>
+    <text x="74" y="336" font-size="11" fill="#475569">校验来源/版本/缺失/越界</text>
+
+    <rect x="266" y="278" width="184" height="70" rx="8" fill="#ffffff" stroke="#93c5fd"/>
+    <text x="280" y="302" font-weight="600">AudioClipExporter</text>
+    <text x="280" y="320" font-size="11" fill="#475569">AVMutableComposition</text>
+    <text x="280" y="336" font-size="11" fill="#475569">AVAssetExportPresetAppleM4A</text>
+
+    <rect x="476" y="278" width="176" height="70" rx="8" fill="#ffffff" stroke="#93c5fd"/>
+    <text x="490" y="302" font-weight="600">tmp/AthosShare/&lt;jobID&gt;/</text>
+    <text x="490" y="320" font-size="11" fill="#475569">Athos_20261218_0932_</text>
+    <text x="490" y="336" font-size="11" fill="#475569">片段.m4a（副本）</text>
+
+    <text x="60" y="386" font-size="12" fill="#334155">· 同文件相邻/重叠区间合并；不连续选择不吞中间内容；跨文件按顺序拼接。</text>
+    <text x="60" y="408" font-size="12" fill="#334155">· 缺失原件默认阻断，可显式选「仅导出可用片段」；校验 recordReplaced 与 revision。</text>
+    <text x="60" y="430" font-size="12" fill="#334155">· 输出校验时长偏差；失败/取消清理临时目录，不触碰 Received 原件。</text>
+    <text x="60" y="456" font-size="12" fill="#475569">→ 系统分享面板（微信等已安装 App 的分享扩展）/ 存储到文件（UIDocumentPicker）</text>
+    <text x="60" y="476" font-size="12" fill="#475569">→ ShareFileStore.sweepStale() 启动清理 &gt;24h 残留任务目录</text>
+  </g>
+  <g stroke="#334155" stroke-width="2" marker-end="url(#a2)">
+    <line x1="240" y1="313" x2="260" y2="313"/>
+    <line x1="450" y1="313" x2="470" y2="313"/>
+  </g>
+  <line x1="590" y1="168" x2="380" y2="272" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 5" marker-end="url(#a2)"/>
+  <text x="420" y="212" font-size="11" fill="#64748b">当天话题 + 真实句子</text>
+
+  <!-- Branch: daily comic -->
+  <rect x="720" y="230" width="640" height="260" rx="14" fill="#f0fdf4" stroke="#bbf7d0"/>
+  <text x="740" y="260" font-size="17" font-weight="700" fill="#15803d">B · 每日漫画（一天一张）</text>
+  <g font-size="13" fill="#0f172a">
+    <rect x="740" y="278" width="184" height="70" rx="8" fill="#ffffff" stroke="#86efac"/>
+    <text x="754" y="302" font-weight="600">DailyComicService</text>
+    <text x="754" y="320" font-size="11" fill="#475569">汇总话题快照 + 原话 + 待办</text>
+    <text x="754" y="336" font-size="11" fill="#475569">计算输入指纹（FNV-1a 64）</text>
+
+    <rect x="950" y="278" width="184" height="70" rx="8" fill="#ffffff" stroke="#86efac"/>
+    <text x="964" y="302" font-weight="600">DailyComicPlanner</text>
+    <text x="964" y="320" font-size="11" fill="#475569">确定性分镜：开场/聊到/原话/接下来</text>
+    <text x="964" y="336" font-size="11" fill="#475569">原话仅取自真实句子</text>
+
+    <rect x="1160" y="278" width="180" height="70" rx="8" fill="#ffffff" stroke="#86efac"/>
+    <text x="1174" y="302" font-weight="600">ComicPage + ImageRenderer</text>
+    <text x="1174" y="320" font-size="11" fill="#475569">1080×1440 正图 + 270 宽缩略</text>
+    <text x="1174" y="336" font-size="11" fill="#475569">SwiftUI 矢量场景/角色</text>
+
+    <text x="740" y="386" font-size="12" fill="#334155">· 不新增模型推理：首版复用已整理话题摘要、真实原话与待办（含用户编辑）。</text>
+    <text x="740" y="408" font-size="12" fill="#334155">· 无话题时用真实原话出简版并标「待整理」；无录音/转写 → 空态，不虚构。</text>
+    <text x="740" y="430" font-size="12" fill="#334155">· 缓存：Library/Caches/DailyComics/v1/&lt;dayKey&gt;/&lt;fingerprint&gt;.jpg，100MB LRU。</text>
+    <text x="740" y="452" font-size="12" fill="#475569">→ ReviewView：保存到相册（addOnly 权限）/ 系统分享 / 重新生成（指纹失效）。</text>
+    <text x="740" y="472" font-size="12" fill="#475569">→ 手表 WeeklyReviewView 仅保留引导页，双端均移除周统计、百分比与排名。</text>
+  </g>
+  <g stroke="#334155" stroke-width="2" marker-end="url(#a2)">
+    <line x1="924" y1="313" x2="944" y2="313"/>
+    <line x1="1134" y1="313" x2="1154" y2="313"/>
+  </g>
+  <line x1="1060" y1="168" x2="900" y2="272" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="5 5" marker-end="url(#a2)"/>
+
+  <!-- Bottom legend/flow -->
+  <rect x="40" y="530" width="1320" height="130" rx="14" fill="#f8fafc" stroke="#cbd5e1"/>
+  <text x="60" y="560" font-size="15" font-weight="700" fill="#0f172a">共享领域层的三条独立纯逻辑链</text>
+  <g font-size="12" fill="#334155">
+    <text x="60" y="588">AudioClipPlan：输入 TranscriptSentence + AudioClipSource → 输出 AudioClipPlan（ranges / issues / includedCount / isExportable），不依赖 AVFoundation。</text>
+    <text x="60" y="612">ActionEdit：输入 dayKey + TopicDisplayItem[] + ActionOverrideRecord[] → 输出 ActionDayResolution（itemsByTopic / unlinked），不依赖 IO。</text>
+    <text x="60" y="636">DailyComic：输入 DailyComicInput（topics? / sentences / actions / partial）→ 输出 DailyComic（panels / fingerprint / notes），不依赖 SwiftUI。</text>
+  </g>
+  <text x="40" y="710" font-size="12" fill="#64748b">入口：Phone/UI/TopicTimelineView（话题卡片：回听/分享/待办）→ AudioShareSheet（多选/试听/分享）· TopicActionEditorSheet（编辑/保存并加入承诺）</text>
+  <text x="40" y="734" font-size="12" fill="#64748b">数据血缘：漫画里每一句「原话」必须可在当天 TranscriptSentence 中找到；手动加入的承诺不伪造原话，待办标记「手动」。</text>
+</svg>

@@ -36,6 +36,17 @@ struct PromiseCardRow: View {
                             .foregroundStyle(AthosTheme.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    if card.isManual {
+                        Text(WatchCopy.manualBadge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AthosTheme.secondaryText)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(AthosTheme.secondaryText.opacity(0.16))
+                            )
+                    }
                 }
             }
             Spacer(minLength: 0)

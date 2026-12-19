@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 860" width="1360" height="860" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="a3" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#334155"/></marker>
+  </defs>
+  <rect width="1360" height="860" fill="#ffffff"/>
+  <text x="32" y="40" font-size="24" font-weight="700" fill="#0f172a">图 4 · 待办一键加入承诺：命令事务与持久去重</text>
+  <text x="32" y="64" font-size="13" fill="#64748b">方案 A：手机发出 create 命令，手表账本正式落账后才展示「已加入」；回执到期/失效支持重试与换表保护。</text>
+
+  <g font-size="13" font-weight="700" fill="#0f172a">
+    <rect x="30" y="92" width="250" height="44" rx="8" fill="#dbeafe" stroke="#3b82f6"/><text x="155" y="119" text-anchor="middle">话题页 · 待办编辑</text>
+    <rect x="330" y="92" width="250" height="44" rx="8" fill="#dbeafe" stroke="#3b82f6"/><text x="455" y="119" text-anchor="middle">手机持久层</text>
+    <rect x="660" y="92" width="250" height="44" rx="8" fill="#ccfbf1" stroke="#14b8a6"/><text x="785" y="119" text-anchor="middle">手表 WatchLedger</text>
+    <rect x="990" y="92" width="330" height="44" rx="8" fill="#fef3c7" stroke="#f59e0b"/><text x="1155" y="119" text-anchor="middle">权威快照 → 手机正式承诺 / 提醒事项</text>
+  </g>
+  <line x1="155" y1="136" x2="155" y2="800" stroke="#94a3b8" stroke-dasharray="6 6"/>
+  <line x1="455" y1="136" x2="455" y2="800" stroke="#94a3b8" stroke-dasharray="6 6"/>
+  <line x1="785" y1="136" x2="785" y2="800" stroke="#94a3b8" stroke-dasharray="6 6"/>
+  <line x1="1155" y1="136" x2="1155" y2="800" stroke="#94a3b8" stroke-dasharray="6 6"/>
+
+  <g font-size="12" fill="#1e293b">
+    <!-- 1 -->
+    <line x1="155" y1="182" x2="445" y2="182" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="172" y="172">1. 编辑 / 新增待办 → ActionEditStore（文档覆盖层，重新整理不丢）</text>
+    <text x="172" y="200" fill="#64748b">topic-action-overrides-v1.json：originalText / editedText / due / deadlineText / isDeleted 墓碑</text>
+
+    <!-- 2 -->
+    <line x1="155" y1="252" x2="445" y2="252" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="172" y="242">2. 点击「加入承诺」→ ActionOverlay 解析当前正文、截止日期 → submitCreate</text>
+    <text x="172" y="270" fill="#64748b">同一待办复用已有 commandID / commitmentID；载荷提交后冻结</text>
+
+    <!-- 3 -->
+    <line x1="455" y1="310" x2="455" y2="342" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="470" y="330">3. 事务落盘 command-outbox-v1.json（waiting），写盘失败回滚不发送；入队绑定当前账本</text>
+
+    <!-- 4 -->
+    <line x1="465" y1="386" x2="775" y2="386" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="480" y="376">4. 能力协商：supportedCommandActions 含 create、commandProtocolVersion == 2 且 ledgerWritable</text>
+    <text x="480" y="404" fill="#64748b">否则保持 waiting，不自动发送；LinkCommand(action:.create, targetLedgerID, createPayload, protocolVersion=2)</text>
+
+    <!-- 5 watch decision box -->
+    <rect x="610" y="430" width="350" height="190" rx="10" fill="#f0fdfa" stroke="#5eead4"/>
+    <text x="626" y="454" font-weight="700" fill="#115e59">5. WatchLedger.applyCreate 校验（顺序固定）</text>
+    <text x="626" y="478">· commandID/载荷存在；protocolVersion == 2；正文非空且 ≤200 字</text>
+    <text x="626" y="500">· targetLedgerID == 当前 ledgerInstanceID（否则 expired/ledgerChanged）</text>
+    <text x="626" y="522">· manualSources 持久来源去重：同来源同指纹 → success</text>
+    <text x="626" y="544">  同来源不同指纹 → rejected/sourceConflict</text>
+    <text x="626" y="566">· 同 commitmentID 已存在：内容一致补索引，否则 identityConflict</text>
+    <text x="626" y="588">· matchingOpenMine（规范化正文）→ alreadyHandled/similarExisting</text>
+    <text x="626" y="610">· CommitmentLedger.createManual → origin=.manual, revision created, 写盘失败回滚</text>
+
+    <!-- 6 -->
+    <line x1="790" y1="660" x2="465" y2="660" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="480" y="650">6. 推送 LedgerSnapshot：commandReceipts（commandID / outcome / resolvedCommitmentID / reasonCode）</text>
+
+    <!-- 7 -->
+    <line x1="455" y1="700" x2="455" y2="732" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="470" y="720">7. consume(snapshot)：回执须 目标账本=回执来源账本=当前账本；终态 failed 不再应用回执</text>
+    <text x="470" y="744" fill="#64748b">readOnly/saveFailed → needsRetry/已发送保持 pending（保持保护、不可取消、独立冷却重发）；success → needsLink 仅补关联；needsLink 吸收迟到失败回执，换表重试转 ledgerChanged 终止不写旧账本 ID</text>
+
+    <!-- 8 -->
+    <line x1="465" y1="786" x2="1145" y2="786" stroke="#334155" stroke-width="2" marker-end="url(#a3)"/>
+    <text x="480" y="776">8. PromiseStore.apply(snapshot) → 正式承诺「已加入 · 查看承诺」→ 提醒事项仅消费权威快照</text>
+  </g>
+
+  <rect x="30" y="812" width="1300" height="36" rx="8" fill="#f1f5f9"/>
+  <text x="46" y="835" font-size="12" fill="#475569">兼容与安全：旧手表快照缺能力字段/协议版本不符 → 手机保持 waiting，不盲目下发；换表/重装后旧命令失效，旧账本迟到回执不建立当前关联；needsLink 换表重试不得关联旧账本承诺；已发送命令不可取消；已登记 waiting 冷启动保留；同序号能力乱序旧快照不回退。</text>
+</svg>

@@ -131,16 +131,15 @@ enum WhisperTranscription {
         // 同文件同模型每次首窗结果不同。打印回退次数与前几段的解码温度/平均对数概率/压缩比，
         // 用于确认首窗是否回退、由哪个阈值触发（阈值只在 DecodingFallback 内判断）。
         let timings = results.first?.timings
+        // 隐私：诊断只记录时间与解码指标，绝不写入识别出的文字/token 文本。
         let firstSegments = allSegments.prefix(4).map {
-            String(format: "%.2f-%.2f「%@」τ=%.2f avgLP=%.2f cr=%.2f speech=%.2f",
+            String(format: "%.2f-%.2f τ=%.2f avgLP=%.2f cr=%.2f speech=%.2f",
                    Double($0.start), Double($0.end),
-                   String($0.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10)),
                    $0.temperature, $0.avgLogprob, $0.compressionRatio, $0.noSpeechProb)
         }.joined(separator: " | ")
         let seg0Tokens = allSegments.first.map { segment -> String in
-            let decoded = whisper.tokenizer?.decode(tokens: segment.tokens) ?? ""
             let logProbs = segment.tokenLogProbs.prefix(8).compactMap { $0.values.first }.map { String(format: "%.2f", $0) }
-            return "n=\(segment.tokens.count) lp=[\(logProbs.joined(separator: ","))] 解码=\(decoded.prefix(40))"
+            return "n=\(segment.tokens.count) lp=[\(logProbs.joined(separator: ","))]"
         } ?? "无"
         LinkLog.write(String(
             format: "手机：WhisperKit 解码诊断 回退=%.0f 窗口=%.0f 解码循环=%.0f 首段=%@ 首段token{%@} 选项{回退上限=%d 初始温度=%.2f 预填=%@ 首词阈值=%@ 对数概率阈值=%@ 压缩比阈值=%@ 无语音阈值=%@}",
@@ -226,34 +225,34 @@ enum WhisperTranscription {
                     case .invalid(let reason):
                         if invalidSamples.count < 8 {
                             invalidSamples.append(String(
-                                format: "r%d seg%.2f-%.2f「%@」%.2f-%.2f p=%.2f %@",
+                                format: "r%d seg%.2f-%.2f %.2f-%.2f p=%.2f %@",
                                 resultIndex, Double(segment.start), Double(segment.end),
-                                token, start, end, probability, reason
+                                start, end, probability, reason
                             ))
                         }
                     case .outOfOrder:
                         let lastEnd = filter.spans.last?.end ?? -Double.infinity
                         if outOfOrderSamples.count < 8 {
                             outOfOrderSamples.append(String(
-                                format: "r%d seg%.2f-%.2f「%@」%.2f-%.2f 前止%.2f 重叠%.2fs p=%.2f",
+                                format: "r%d seg%.2f-%.2f %.2f-%.2f 前止%.2f 重叠%.2fs p=%.2f",
                                 resultIndex, Double(segment.start), Double(segment.end),
-                                token, start, end, lastEnd, lastEnd - start, probability
+                                start, end, lastEnd, lastEnd - start, probability
                             ))
                         }
                     case .zeroDuration:
                         if zeroDurationSamples.count < 5 {
                             zeroDurationSamples.append(String(
-                                format: "r%d seg%.2f-%.2f「%@」%.2f p=%.2f",
+                                format: "r%d seg%.2f-%.2f %.2f p=%.2f",
                                 resultIndex, Double(segment.start), Double(segment.end),
-                                token, start, probability
+                                start, probability
                             ))
                         }
                     case .boundaryOverlapTrimmed(let trimmed):
                         if trimmedSamples.count < 5 {
                             trimmedSamples.append(String(
-                                format: "r%d seg%.2f-%.2f「%@」%.2f-%.2f 裁掉开头 %.2fs p=%.2f",
+                                format: "r%d seg%.2f-%.2f %.2f-%.2f 裁掉开头 %.2fs p=%.2f",
                                 resultIndex, Double(segment.start), Double(segment.end),
-                                token, start, end, trimmed, probability
+                                start, end, trimmed, probability
                             ))
                         }
                     case nil:
@@ -397,13 +396,13 @@ enum WhisperTranscription {
             return try await createModel()
         } catch {
             guard isLikelyCacheDamage(error) else {
-                LinkLog.write("手机：WhisperKit 模型加载遇到临时错误（\(error.localizedDescription)），不隔离缓存")
+                LinkLog.write("手机：WhisperKit 模型加载遇到临时错误（\(DiagnosticLogParser.errorCode(error))），不隔离缓存")
                 throw error
             }
             guard let bad = activeFolder ?? activeOverrideFolder() ?? cachedModelFolder(quarantineInvalid: false) else {
                 throw error
             }
-            LinkLog.write("手机：WhisperKit 模型加载失败（\(error.localizedDescription)），确认缓存损坏，隔离并重试一次")
+            LinkLog.write("手机：WhisperKit 模型加载失败（\(DiagnosticLogParser.errorCode(error))），确认缓存损坏，隔离并重试一次")
             quarantine(bad)
             if activeOverrideFolder() == bad {
                 UserDefaults.standard.removeObject(forKey: stagingOverrideKey)
@@ -493,7 +492,7 @@ enum WhisperTranscription {
                 try fm.copyItem(at: source, to: target)
                 installed.append(item.destination)
             } catch {
-                LinkLog.write("手机：WhisperKit 预置分词器 \(item.destination) 失败（\(error.localizedDescription)）")
+                LinkLog.write("手机：WhisperKit 预置分词器 \(item.destination) 失败（\(DiagnosticLogParser.errorCode(error))）")
             }
         }
         if !installed.isEmpty {
@@ -635,7 +634,7 @@ enum WhisperTranscription {
             LinkLog.write("手机：WhisperKit 已隔离损坏模型缓存到 \(destination.lastPathComponent)")
             return
         } catch {
-            LinkLog.write("手机：WhisperKit 隔离缓存失败（\(error.localizedDescription)），写损坏标记排除原缓存")
+            LinkLog.write("手机：WhisperKit 隔离缓存失败（\(DiagnosticLogParser.errorCode(error))），写损坏标记排除原缓存")
         }
         let marker = folder.appendingPathComponent(damagedMarkerName)
         do {
@@ -643,7 +642,7 @@ enum WhisperTranscription {
         } catch {
             // 隔离与 marker 都失败：至少在本进程内排除该目录，避免反复选中坏缓存（X09）
             excludedFolders.insert(folder.standardizedFileURL.path)
-            LinkLog.write("手机：WhisperKit 损坏标记写入失败（\(error.localizedDescription)），已临时排除该目录并改用独立目录加载新模型")
+            LinkLog.write("手机：WhisperKit 损坏标记写入失败（\(DiagnosticLogParser.errorCode(error))），已临时排除该目录并改用独立目录加载新模型")
         }
     }
 
@@ -657,7 +656,7 @@ enum WhisperTranscription {
         do {
             return try await downloadModel(endpoint: Constants.defaultRemoteEndpoint, label: "默认端点")
         } catch {
-            LinkLog.write("手机：WhisperKit 默认端点下载失败（\(error.localizedDescription)），改试镜像 \(mirrorEndpoint)")
+            LinkLog.write("手机：WhisperKit 默认端点下载失败（\(DiagnosticLogParser.errorCode(error))），改试镜像 \(mirrorEndpoint)")
             return try await downloadModel(endpoint: mirrorEndpoint, label: "镜像")
         }
     }

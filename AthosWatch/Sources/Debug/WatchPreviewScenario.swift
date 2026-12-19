@@ -297,7 +297,7 @@ struct PreviewScenarioRoot: View {
             PreviewPromisesPage(scenario: .promises, onOpenDetail: { _ in path.append(.promiseDetail) })
                 .navigationTitle(WatchCopy.promises)
         case .review:
-            ScrollView { WeeklyReviewContent(review: WatchPreviewData.review) }
+            ScrollView { WeeklyReviewGuide() }
                 .background(AthosTheme.background)
                 .navigationTitle(WatchCopy.review)
         case .sync:
@@ -379,7 +379,7 @@ struct PreviewScenarioRoot: View {
                 .navigationTitle(WatchCopy.promiseDetail)
         case .review, .reviewEmpty:
             ScrollView {
-                WeeklyReviewContent(review: config.scenario == .review ? WatchPreviewData.review : WatchPreviewData.emptyReview)
+                WeeklyReviewGuide()
             }
             .background(AthosTheme.background)
             .navigationTitle(WatchCopy.review)

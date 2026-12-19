@@ -30,6 +30,17 @@ struct PromiseDetailContent: View {
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    if detail.isManual {
+                        Text(WatchCopy.manualBadge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AthosTheme.secondaryText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(AthosTheme.secondaryText.opacity(0.16))
+                            )
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 

@@ -12,7 +12,17 @@ struct AudioLibraryView: View {
 
     @State private var month = Calendar.current.startOfDay(for: Date())
     @State private var selected = Calendar.current.startOfDay(for: Date())
+    /// 瀑布流默认加载最近 7 天，下滑到末尾再追加 7 天更早日期。
+    @State private var visibleDayCount = DayFeedPaging.defaultPageSize
+    /// 顶部日历默认折叠，需要时再展开。
+    @State private var showCalendar = false
+    /// 从日历/路由选到没有录音的日期时给出的提示。
+    @State private var emptyNoticeDay: Date?
     @State private var detail: AudioLibrary.Item?
+    @State private var showSettings = false
+    /// 分组结果缓存：仅在录音条目变化时重建，界面其他状态刷新不再全量分组/排序（review R11）。
+    @State private var feedCache: DayFeedGroups<AudioLibrary.Item>?
+    @ObservedObject private var navigation = AppNavigation.shared
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -21,51 +31,165 @@ struct AudioLibraryView: View {
         return calendar
     }
 
+    /// 按天分组的瀑布流：天从新到旧，天内录音从新到旧。
+    private var feed: DayFeedGroups<AudioLibrary.Item> {
+        feedCache ?? Self.buildFeed(library.items, calendar: calendar)
+    }
+
+    private static func buildFeed(
+        _ items: [AudioLibrary.Item], calendar: Calendar
+    ) -> DayFeedGroups<AudioLibrary.Item> {
+        DayFeedPaging.group(
+            items,
+            calendar: calendar,
+            date: { $0.startedAt },
+            sorted: { $0.startedAt > $1.startedAt }
+        )
+    }
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 14) {
-                topBar
-                AudioSyncCard(link: link, library: library, watchPending: store.watchPendingSegments)
-                MonthCalendar(
-                    month: $month,
-                    selected: $selected,
-                    marked: library.markedDays,
-                    calendar: calendar
-                )
-                daySection
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 6)
-            // 浮起的 TabBar 会盖住最后一行，给底部留出空间。
-            .padding(.bottom, 96)
-        }
-        .scrollIndicators(.hidden)
-        .background {
-            LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
-        }
-        .sheet(item: $detail) { item in
-            // 用当前库里的版本而不是弹窗时的值拷贝：补转/重转保存后，
-            // 详情里的转写与缺口提示要立刻跟着刷新。
-            AudioDetailSheet(
-                item: library.items.first { $0.id == item.id } ?? item,
-                library: library
-            )
-            .presentationDetents([.medium, .large])
-        }
-        .onAppear {
-            #if DEBUG
-            // 验收用：模拟器没有点击接口，直接打开一条有文本的详情。
-            // 延迟一拍再弹，onAppear 当场设 sheet 会被转场吃掉。
-            if ProcessInfo.processInfo.arguments.contains("-openFirstAudio"), detail == nil {
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 700_000_000)
-                    detail = library.items.first { $0.status == .transcribed }
-                        ?? library.items.first
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(spacing: 12) {
+                    topBar
+                    AudioSyncCard(link: link, library: library, watchPending: store.watchPendingSegments)
+                    dateHeader
+                    if showCalendar {
+                        MonthCalendar(
+                            month: $month,
+                            selected: $selected,
+                            marked: library.markedDays,
+                            calendar: calendar,
+                            onSelect: { day in focusDay(day, proxy: proxy) }
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                    if let notice = emptyNoticeDay, !hasRecordings(on: notice) {
+                        emptyDayNotice(notice)
+                    }
+                    feedSection
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 6)
+                // 浮起的 TabBar 会盖住最后一行，给底部留出空间。
+                .padding(.bottom, 96)
             }
-            #endif
+            .scrollIndicators(.hidden)
+            .background {
+                LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
+                    .ignoresSafeArea()
+            }
+            .sheet(item: $detail) { item in
+                // 用当前库里的版本而不是弹窗时的值拷贝：补转/重转保存后，
+                // 详情里的转写与缺口提示要立刻跟着刷新。
+                AudioDetailSheet(
+                    item: library.items.first { $0.id == item.id } ?? item,
+                    library: library
+                )
+                .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView()
+            }
+            .onReceive(navigation.$route.compactMap { $0 }) { route in
+                handleNavigation(route, proxy: proxy)
+            }
+            .onChange(of: library.items) { _, items in
+                feedCache = Self.buildFeed(items, calendar: calendar)
+            }
+            .onAppear {
+                feedCache = Self.buildFeed(library.items, calendar: calendar)
+                if let route = navigation.route {
+                    handleNavigation(route, proxy: proxy)
+                }
+                #if DEBUG
+                // 验收用：模拟器没有点击接口，直接打开一条有文本的详情。
+                // 延迟一拍再弹，onAppear 当场设 sheet 会被转场吃掉。
+                if ProcessInfo.processInfo.arguments.contains("-openFirstAudio"), detail == nil {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        detail = library.items.first { $0.status == .transcribed }
+                            ?? library.items.first
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-showSettings")
+                    || ProcessInfo.processInfo.arguments.contains("-openSettings") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        showSettings = true
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-openLog") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        showSettings = true
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-scrollFeedToEnd") {
+                    // 连续滚到当前已加载的最后一天：页脚露出 → 自动追加下一页，直至到底。
+                    Task { @MainActor in
+                        for _ in 0..<4 {
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            if let last = feed.visibleDays(limit: visibleDayCount).last {
+                                withAnimation(nil) { proxy.scrollTo(last.day, anchor: .bottom) }
+                            }
+                        }
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-openCalendar") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        withAnimation(.snappy(duration: 0.2)) { showCalendar = true }
+                    }
+                }
+                #endif
+            }
         }
+    }
+
+    private func handleNavigation(_ route: AppNavigation.Route, proxy: ScrollViewProxy) {
+        guard route.tab == 2 else { return }
+        if route.opensSettings {
+            showSettings = true
+            navigation.consume(route.id)
+            return
+        }
+        // review R12：从话题页跳转录音页时消费指定日期，并在瀑布流中定位到那一天。
+        if let day = route.day {
+            let target = calendar.startOfDay(for: day)
+            selected = target
+            month = target
+            navigation.consume(route.id)
+            focusDay(target, proxy: proxy)
+        }
+    }
+
+    /// 日历/路由定位到某天：折叠日历、按页补齐到该天并滚动；没有录音则给出提示。
+    private func focusDay(_ day: Date, proxy: ScrollViewProxy) {
+        let target = calendar.startOfDay(for: day)
+        withAnimation(.snappy(duration: 0.2)) { showCalendar = false }
+        let groups = feed
+        if let index = groups.index(of: target, calendar: calendar) {
+            emptyNoticeDay = nil
+            if let needed = DayFeedPaging.limitToInclude(
+                day: target,
+                in: groups.days.map(\.day),
+                calendar: calendar,
+                minimum: visibleDayCount
+            ), needed > visibleDayCount {
+                visibleDayCount = max(visibleDayCount, needed)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                withAnimation(nil) { proxy.scrollTo(groups.days[index].day, anchor: .top) }
+            }
+        } else {
+            emptyNoticeDay = target
+        }
+    }
+
+    private func hasRecordings(on day: Date) -> Bool {
+        feed.days.contains { calendar.isDate($0.day, inSameDayAs: day) }
     }
 
     private var topBar: some View {
@@ -87,61 +211,172 @@ struct AudioLibraryView: View {
             .buttonStyle(.plain)
             .background(Theme.card.opacity(0.82), in: Capsule())
             .accessibilityLabel("检查同步")
+
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Theme.ink.opacity(0.82))
+                    .frame(width: 34, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(Theme.card.opacity(0.82), in: Capsule())
+            .accessibilityLabel("设置")
+            .accessibilityHint("打开设置：录音与转写、本机模型、提醒事项、诊断与关于")
         }
     }
 
-    private var daySection: some View {
-        let list = library.items(on: selected)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(dayTitle)
-                    .font(.system(size: 15, weight: .medium))
-                Spacer()
-                if !list.isEmpty {
-                    Text("\(list.count) 段 · \(Self.durationText(list.reduce(0) { $0 + $1.duration }))")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
+    /// 折叠后的紧凑日期条：只占一行，点按展开/收起月历。
+    private var dateHeader: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) { showCalendar.toggle() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text(selectedDaySummary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(showCalendar ? "收起" : "选择日期")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                Image(systemName: showCalendar ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(selectedDaySummary)，\(showCalendar ? "收起日历" : "展开日历选择日期")")
+    }
 
-            if list.isEmpty {
-                Text(emptyDayHint)
+    private var selectedDaySummary: String {
+        dayTitle(for: selected, relative: true)
+    }
+
+    private func emptyDayNotice(_ day: Date) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.pending)
+            Text("\(dayTitle(for: day, relative: true))没有录音")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.ink)
+            Spacer(minLength: 4)
+            Button("关闭") { emptyNoticeDay = nil }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+                .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.pending.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var feedSection: some View {
+        let data = feed
+        if data.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("还没有录音")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                Text("手表录音传到手机并完成转写后，会按天出现在这里。也可以点右上角刷新检查同步。")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 18)
-                    .padding(.horizontal, 14)
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 12))
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(list) { item in
-                        Button {
-                            detail = item
-                        } label: {
-                            AudioRow(item: item)
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+            Text("暂无录音数据")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+        } else {
+            let visible = data.visibleDays(limit: visibleDayCount)
+            LazyVStack(alignment: .leading, spacing: 16) {
+                ForEach(visible) { group in
+                    dayGroup(group)
                 }
+                feedFooter(totalDays: data.totalDays)
             }
         }
     }
 
-    private var dayTitle: String {
-        if calendar.isDateInToday(selected) { return "今天" }
-        if calendar.isDateInYesterday(selected) { return "昨天" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "zh_CN")
-        formatter.dateFormat = "M 月 d 日 EEEE"
-        return formatter.string(from: selected)
+    private func dayGroup(_ group: DayFeedGroups<AudioLibrary.Item>.Day) -> some View {
+        let duration = group.items.reduce(0) { $0 + $1.duration }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(dayTitle(for: group.day, relative: true))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                Spacer(minLength: 4)
+                Text("\(group.items.count) 段 · \(Self.durationText(duration))")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 2)
+
+            LazyVStack(spacing: 8) {
+                ForEach(group.items) { item in
+                    Button {
+                        detail = item
+                    } label: {
+                        AudioRow(item: item)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .id(group.day)
     }
 
-    private var emptyDayHint: String {
-        let pending = library.pendingCount
-        if !library.items.isEmpty && pending > 0 {
-            return "这一天没有录音。还有 \(pending) 段在等转写。"
+    /// 底部提示：还有更早日期时自动追加 7 天；到底后提示已展示全部。
+    @ViewBuilder
+    private func feedFooter(totalDays: Int) -> some View {
+        if visibleDayCount < totalDays {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在加载更早的录音…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .onAppear {
+                visibleDayCount = DayFeedPaging.nextLimit(current: visibleDayCount, totalDays: totalDays)
+            }
+        } else {
+            Text("没有更早的录音了 · 已显示全部 \(totalDays) 天")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .accessibilityLabel("没有更早的录音了，已显示全部 \(totalDays) 天")
         }
-        return "这一天没有录音。"
+    }
+
+    private func dayTitle(for day: Date, relative: Bool = false) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 EEEE"
+        let date = formatter.string(from: day)
+        guard relative else { return date }
+        if calendar.isDateInToday(day) { return "今天 · \(date)" }
+        if calendar.isDateInYesterday(day) { return "昨天 · \(date)" }
+        return date
     }
 
     static func durationText(_ seconds: Double) -> String {
@@ -300,6 +535,8 @@ struct MonthCalendar: View {
     @Binding var selected: Date
     let marked: Set<Date>
     let calendar: Calendar
+    /// 点击日期时立即回调（同一天重复点击也会触发；review R10）。
+    var onSelect: ((Date) -> Void)? = nil
 
     private let weekdays = ["一", "二", "三", "四", "五", "六", "日"]
 
@@ -379,6 +616,7 @@ struct MonthCalendar: View {
             if !calendar.isDate(start, equalTo: month, toGranularity: .month) {
                 month = start
             }
+            onSelect?(start)
         } label: {
             VStack(spacing: 3) {
                 Text("\(calendar.component(.day, from: day))")
@@ -400,6 +638,21 @@ struct MonthCalendar: View {
             }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(Self.dayAccessibilityLabel(
+            day: start, calendar: calendar, hasAudio: hasAudio, isToday: isToday, isSelected: isSelected
+        ))
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+
+    static func dayAccessibilityLabel(
+        day: Date, calendar: Calendar, hasAudio: Bool, isToday: Bool, isSelected: Bool
+    ) -> String {
+        let parts = calendar.dateComponents([.year, .month, .day], from: day)
+        var label = "\(parts.year ?? 0)年\(parts.month ?? 0)月\(parts.day ?? 0)日"
+        if isToday { label += "，今天" }
+        label += hasAudio ? "，有录音" : "，没有录音"
+        if isSelected { label += "，已选中" }
+        return label
     }
 
     private func foreground(isSelected: Bool, isToday: Bool) -> Color {
@@ -521,12 +774,19 @@ struct AudioDetailSheet: View {
     @State private var isWritingReminder = false
     @State private var shareFile: ShareFile?
     @State private var exportError: String?
+    @State private var showDeleteConfirm = false
+    @State private var showTechnical = false
+    /// 转写默认只展示前 2 行，其余折叠。
+    @State private var transcriptExpanded = false
+    @State private var transcriptWidth: CGFloat = 0
+    @State private var transcriptNeedsExpansion = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 14) {
                     headerRow
+                    quickActionBar
                     playbackBar
                     transcriptBlock
                     actions
@@ -545,7 +805,9 @@ struct AudioDetailSheet: View {
                 }
             }
             .sheet(item: $shareFile) { file in
-                ShareSheet(items: [file.url])
+                ShareSheet(items: [file.url]) {
+                    ShareFileStore.remove(file.url)
+                }
             }
             .alert("无法分享", isPresented: Binding(
                 get: { exportError != nil },
@@ -555,7 +817,22 @@ struct AudioDetailSheet: View {
             } message: {
                 Text(exportError ?? "")
             }
+            .alert("删除这段录音？", isPresented: $showDeleteConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("删除", role: .destructive) {
+                    playback.stop()
+                    library.delete(item)
+                    dismiss()
+                }
+            } message: {
+                Text("原件可能早已从手表清理，这台手机上的副本是唯一留存。删除后，回听、语音分享导出以及对应话题里这句话的回听都会失效。")
+            }
             .onDisappear { playback.stop() }
+            .onAppear { recomputeTranscriptExpansion() }
+            .onChange(of: item.text) { _, _ in
+                transcriptExpanded = false
+                recomputeTranscriptExpansion()
+            }
         }
     }
 
@@ -571,6 +848,101 @@ struct AudioDetailSheet: View {
                 StatusBadge(status: item.status)
             }
         }
+    }
+
+    /// 分享等操作收成首屏可见的一排图形按钮，不再占整块纵向空间。
+    private var quickActionBar: some View {
+        HStack(spacing: 6) {
+            iconAction("square.and.arrow.up", title: "分享", tint: .white, fill: Theme.accent) {
+                shareAudio()
+            }
+            if item.status == .transcribed || item.status == .partial {
+                iconAction("text.bubble", title: "话题", tint: Theme.accent, fill: Theme.accent.opacity(0.10)) {
+                    openTopicPage()
+                }
+            }
+            iconAction("arrow.clockwise", title: "重转", tint: Theme.pending, fill: Theme.pending.opacity(0.12)) {
+                retranscribe()
+            }
+            if isWritingReminder {
+                VStack(spacing: 4) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 38, height: 38)
+                        .background(Theme.accent.opacity(0.10), in: Circle())
+                    Text("写入中")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("正在写入提醒事项")
+            } else {
+                iconAction("bell.badge", title: "提醒", tint: Theme.accent, fill: Theme.accent.opacity(0.10)) {
+                    Task { await writeReminder() }
+                }
+            }
+            iconAction("trash", title: "删除", tint: .red, fill: Color.red.opacity(0.10)) {
+                playback.stop()
+                showDeleteConfirm = true
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func iconAction(
+        _ symbol: String,
+        title: String,
+        tint: Color,
+        fill: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(tint)
+                    .frame(width: 38, height: 38)
+                    .background(fill, in: Circle())
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    private func shareAudio() {
+        playback.stop()
+        switch AudioExporter.shareCopy(of: item) {
+        case .success(let url):
+            shareFile = ShareFile(url: url)
+        case .failure(let error):
+            exportError = error.localizedDescription
+        }
+    }
+
+    private func openTopicPage() {
+        playback.stop()
+        let day = Calendar.current.startOfDay(for: item.startedAt)
+        dismiss()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            AppNavigation.shared.openTopics(day: day)
+        }
+    }
+
+    private func retranscribe() {
+        PhoneLink.shared.retranscribe(item.id)
+        playback.stop()
+        // 详情里的 item 是值拷贝，转写状态不会自己更新。
+        // 关掉回到列表，用户能看到状态从「转写失败」变成「待转写」。
+        dismiss()
     }
 
     private var playbackBar: some View {
@@ -644,7 +1016,7 @@ struct AudioDetailSheet: View {
                         Label("部分转写 · 完整度未能核对", systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.orange)
-                        Text("识别出了文字，但没能用语音活动核对整段是否转全。原音已安全存在这台手机上，点下方「重新转写整段」再试一次。")
+                        Text("识别出了文字，但没能用语音活动核对整段是否转全。原音已安全存在这台手机上，点上方「重转」再试一次。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -657,7 +1029,7 @@ struct AudioDetailSheet: View {
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
-                        Text("原音已安全存在这台手机上。点下方「重新转写整段」会着重补这些区间。")
+                        Text("原音已安全存在这台手机上。点上方「重转」会着重补这些区间。")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -681,10 +1053,40 @@ struct AudioDetailSheet: View {
                     }
                 }
             } else {
-                Text(item.text)
-                    .font(.system(size: 15))
-                    .lineSpacing(5)
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(item.text)
+                        .font(.system(size: 15))
+                        .lineSpacing(5)
+                        .lineLimit(transcriptExpanded ? nil : 2)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background {
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear { updateTranscriptWidth(geo.size.width) }
+                                    .onChange(of: geo.size.width) { _, width in
+                                        updateTranscriptWidth(width)
+                                    }
+                            }
+                        }
+                    if transcriptNeedsExpansion || transcriptExpanded {
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) { transcriptExpanded.toggle() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(transcriptExpanded ? "收起" : "展开全文")
+                                Image(systemName: transcriptExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(transcriptExpanded ? "收起转写全文" : "展开转写全文")
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -692,70 +1094,40 @@ struct AudioDetailSheet: View {
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14))
     }
 
+    /// 用实际文本容器宽度重新判定是否需要展开入口（review R06）。
+    /// 宽度先留 8pt 余量，宁可多显示一个无害的「展开全文」，也不让被截断的转写没有入口。
+    private func updateTranscriptWidth(_ width: CGFloat) {
+        guard width > 20, abs(width - transcriptWidth) > 0.5 else { return }
+        transcriptWidth = width
+        recomputeTranscriptExpansion()
+    }
+
+    private func recomputeTranscriptExpansion() {
+        let fallback = max(120, UIScreen.main.bounds.width - 18 * 2 - 14 * 2)
+        let width = transcriptWidth > 20 ? transcriptWidth : fallback
+        transcriptNeedsExpansion = Self.transcriptOverflowsTwoLines(item.text, width: width)
+    }
+
+    static func transcriptOverflowsTwoLines(_ text: String, width: CGFloat) -> Bool {
+        guard !text.isEmpty else { return false }
+        // 显式换行：只要不是「单行 + 末尾换行」就按可能超过两行处理。
+        let trimmedNewlines = text.trimmingCharacters(in: .newlines)
+        if trimmedNewlines.contains("\n") { return true }
+        let font = UIFont.systemFont(ofSize: 15)
+        let lineHeight = font.lineHeight + 5
+        let measureWidth = max(80, width - 8)
+        let rect = (trimmedNewlines as NSString).boundingRect(
+            with: CGSize(width: measureWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            attributes: [.font: font],
+            context: nil
+        )
+        return rect.height > lineHeight * 2 + 1
+    }
+
+    /// 补充信息：提醒写入结果、唯一副本说明与技术信息（操作入口已收到首屏图形按钮栏）。
     private var actions: some View {
-        VStack(spacing: 10) {
-            // 导出分享：复制一份带可读文件名的副本到临时目录，手机上的唯一原件不动。
-            Button {
-                playback.stop()
-                switch AudioExporter.shareCopy(of: item) {
-                case .success(let url):
-                    shareFile = ShareFile(url: url)
-                case .failure(let error):
-                    exportError = error.localizedDescription
-                }
-            } label: {
-                HStack {
-                    Image(systemName: "square.and.arrow.up")
-                    Text("分享语音")
-                }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(Theme.accent, in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("分享语音")
-
-            // 待转写（自动转写关闭时留下的）、失败、已转写、部分转写都允许手动重转；
-            // 已在队列里的重复点击由 PhoneLink 的 inFlight 拦住。
-            Button {
-                PhoneLink.shared.retranscribe(item.id)
-                playback.stop()
-                // 详情里的 item 是值拷贝，转写状态不会自己更新。
-                // 关掉回到列表，用户能看到状态从「转写失败」变成「待转写」。
-                dismiss()
-            } label: {
-                HStack {
-                    Image(systemName: "arrow.clockwise")
-                    Text(item.status == .transcribed || item.status == .partial ? "重新转写整段" : "重新转写")
-                }
-                .font(.system(size: 15, weight: .medium))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(Theme.pending.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                Task { await writeReminder() }
-            } label: {
-                HStack {
-                    if isWritingReminder {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "bell.badge")
-                    }
-                    Text(isWritingReminder ? "正在写入…" : "写成提醒事项")
-                }
-                .font(.system(size: 15, weight: .medium))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(Theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-            .disabled(isWritingReminder)
-
+        VStack(alignment: .leading, spacing: 10) {
             if let reminderNote {
                 Text(reminderNote)
                     .font(.system(size: 12))
@@ -763,23 +1135,50 @@ struct AudioDetailSheet: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Button(role: .destructive) {
-                playback.stop()
-                library.delete(item)
-                dismiss()
-            } label: {
-                Text("删除这段录音")
-                    .font(.system(size: 14))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-
             Text("手机是这段音频的唯一副本——手表上的原件在同步成功后已经删除。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+
+            technicalInfo
+        }
+    }
+
+    /// 模型名、文件大小、版本等技术信息收进可折叠详情，日常界面不铺开。
+    private var technicalInfo: some View {
+        DisclosureGroup(isExpanded: $showTechnical) {
+            VStack(alignment: .leading, spacing: 5) {
+                technicalLine("录音段", item.id)
+                technicalLine("文件大小", ByteCountFormatter.string(fromByteCount: Int64(item.bytes), countStyle: .file))
+                technicalLine("时长", String(format: "%.2f 秒", item.duration))
+                technicalLine("转写引擎", item.engine?.isEmpty == false ? (item.engine ?? "") : "未记录")
+                technicalLine("转写版本", "r\(item.revision)")
+                technicalLine("原文完整度", item.complete == nil ? "旧版未核对" : (item.complete == true ? "完整" : "有缺口"))
+                technicalLine("音频摘要", item.sourceDigest.map { String($0.prefix(12)) } ?? "未记录")
+                technicalLine("文件", item.url.lastPathComponent)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 6)
+        } label: {
+            Text("技术信息")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private func technicalLine(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(.tertiary)
+                .frame(width: 68, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 
@@ -824,12 +1223,28 @@ struct ShareFile: Identifiable {
 /// 本地 `Documents/Received` 的唯一原件不移动、不改名。
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
+    /// 分享面板完成/取消后的回调（清理临时副本，review P1-09）
+    var onComplete: (() -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onComplete: onComplete)
+    }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let coordinator = context.coordinator
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            coordinator.onComplete?()
+        }
+        return controller
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+
+    final class Coordinator {
+        let onComplete: (() -> Void)?
+        init(onComplete: (() -> Void)?) { self.onComplete = onComplete }
+    }
 }
 
 enum AudioExporter {
@@ -870,6 +1285,10 @@ enum AudioExporter {
 // MARK: - 播放
 
 /// 手机端回放。手表那份原件已经删了，所以用的是 Inbox 里的副本。
+///
+/// 话题连续回听（review F14）：使用 `AVPlayer` + `forwardPlaybackEndTime`
+/// 精确停在每个裁剪区间末尾，不再依赖 0.2 秒轮询检查越界；
+/// 所有回调（结束通知、周期时间观察、AVAudioPlayer 代理）都校验播放器/任务身份。
 @MainActor
 final class AudioPlayback: NSObject, ObservableObject {
 
@@ -879,15 +1298,144 @@ final class AudioPlayback: NSObject, ObservableObject {
     /// 最近一次播放失败的原因：文件损坏/不可解码时界面必须给出反馈（P2-03）。
     @Published private(set) var lastError: String?
 
+    /// 连续播放的一段媒体区间（话题回听：跨文件/跨区间按真实媒体时间顺序播放）
+    struct SequenceClip {
+        let id: String
+        let url: URL
+        let start: Double
+        let end: Double
+    }
+
     private var player: AVAudioPlayer?
     private var ticker: Timer?
+    private var sequence: [SequenceClip] = []
+    private var sequenceIndex = 0
+    private var sequenceEnd: Double = 0
+
+    /// 话题连续播放的专用播放器（按区间结束时间硬停）
+    private var sequencePlayer: AVPlayer?
+    private var sequenceItem: AVPlayerItem?
+    private var sequenceEndObserver: NSObjectProtocol?
+    private var sequenceTimeObserver: Any?
+    private var sequenceToken = UUID()
 
     var isPlaying: Bool { playingURL != nil }
+    /// 正在连续播放的话题区间 ID（nil 表示普通单句/整段播放）
+    @Published private(set) var playingSequenceID: String?
+
+    /// 按媒体区间顺序连续播放（话题回听，review F14）：每个区间只播 [start, end)，播完自动切下一段。
+    @discardableResult
+    func playSequence(_ clips: [SequenceClip], sequenceID: String) -> Bool {
+        guard !clips.isEmpty else { return false }
+        stop()
+        lastError = nil
+        sequence = clips
+        sequenceIndex = 0
+        playingSequenceID = sequenceID
+        if !startCurrentSequenceClip() {
+            stop()
+            return false
+        }
+        return true
+    }
+
+    private func startCurrentSequenceClip() -> Bool {
+        guard sequenceIndex < sequence.count else { return false }
+        cleanupSequencePlayer()
+        let clip = sequence[sequenceIndex]
+        guard clip.start.isFinite, clip.end.isFinite,
+              clip.start >= 0, clip.end > clip.start + 0.005 else {
+            lastError = "选中的语音区间无效，无法回听。"
+            return false
+        }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio)
+        try? session.setActive(true)
+        guard FileManager.default.fileExists(atPath: clip.url.path) else {
+            lastError = "这句原话对应的录音不在手机里，无法回听。"
+            return false
+        }
+        let item = AVPlayerItem(url: clip.url)
+        item.forwardPlaybackEndTime = CMTime(seconds: clip.end, preferredTimescale: 600)
+        let avPlayer = AVPlayer(playerItem: item)
+        avPlayer.automaticallyWaitsToMinimizeStalling = false
+        let token = UUID()
+        sequenceToken = token
+        sequenceItem = item
+        sequencePlayer = avPlayer
+        sequenceEnd = clip.end
+
+        // 区间结束通知：校验仍然属于当前序列代与当前播放项
+        sequenceEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            Task { @MainActor [weak self] in
+                guard let self, self.sequenceToken == token,
+                      let finished = note.object as? AVPlayerItem,
+                      finished === self.sequenceItem else { return }
+                self.advanceSequence()
+            }
+        }
+        // 进度显示由 AVPlayer 周期时间观察驱动（不负责停止，停止由 forwardPlaybackEndTime 保证）
+        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
+        sequenceTimeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            Task { @MainActor [weak self] in
+                guard let self, self.sequenceToken == token, self.sequencePlayer === avPlayer else { return }
+                let seconds = time.seconds
+                if seconds.isFinite {
+                    self.currentTime = seconds
+                }
+            }
+        }
+        player = nil
+        playingURL = clip.url
+        duration = clip.end
+        currentTime = clip.start
+        avPlayer.seek(
+            to: CMTime(seconds: clip.start, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        )
+        avPlayer.play()
+        return true
+    }
+
+    private func cleanupSequencePlayer() {
+        if let observer = sequenceEndObserver {
+            NotificationCenter.default.removeObserver(observer)
+            sequenceEndObserver = nil
+        }
+        if let observer = sequenceTimeObserver {
+            sequencePlayer?.removeTimeObserver(observer)
+            sequenceTimeObserver = nil
+        }
+        sequencePlayer?.pause()
+        sequencePlayer = nil
+        sequenceItem = nil
+        sequenceToken = UUID()
+    }
+
+    private func advanceSequence() {
+        guard !sequence.isEmpty else {
+            stop()
+            return
+        }
+        sequenceIndex += 1
+        if sequenceIndex < sequence.count {
+            if !startCurrentSequenceClip() {
+                stop()
+            }
+        } else {
+            stop()
+        }
+    }
 
     /// 播放/停止。`from` 用于定位到这句原话在录音段内的起点；返回是否成功开始/停止。
     @discardableResult
     func toggle(_ url: URL, from time: Double = 0) -> Bool {
-        if playingURL == url {
+        if playingURL == url && playingSequenceID == nil {
             stop()
             return true
         }
@@ -937,15 +1485,20 @@ final class AudioPlayback: NSObject, ObservableObject {
         ticker = nil
         player?.stop()
         player = nil
+        cleanupSequencePlayer()
         playingURL = nil
         currentTime = 0
         duration = 0
+        sequence = []
+        sequenceIndex = 0
+        sequenceEnd = 0
+        playingSequenceID = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     private func startTicker() {
         ticker?.invalidate()
-        // 0.2 秒够顺，也不至于让 1 分钟的录音跑 60 次无谓的重绘
+        // 单段播放的进度刷新足够轻量；区间停止不依赖轮询
         ticker = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, let player = self.player else { return }
@@ -954,8 +1507,12 @@ final class AudioPlayback: NSObject, ObservableObject {
         }
     }
 
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in self.stop() }
+    nonisolated func audioPlayerDidFinishPlaying(_ finished: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            // 只接受当前播放器的结束回调，旧播放器回调不得推进新序列（review F14）
+            guard let self, self.player === finished else { return }
+            self.stop()
+        }
     }
 }
 

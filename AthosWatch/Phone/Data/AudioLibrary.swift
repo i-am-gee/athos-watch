@@ -75,6 +75,9 @@ final class AudioLibrary: ObservableObject {
         let sourceDigest: String?
         /// 旧转写属于被替换前的音频（不展示旧稿，等待重新转写）
         let recordReplaced: Bool
+        /// 转写记录带有来源摘要且与当前文件摘要一致（可证明同源，review R3-06）。
+        /// 历史无摘要转写保持可阅读，但为 false，禁止按句子裁剪分享。
+        let transcriptSourceVerified: Bool
     }
 
     /// 持久化用的转写记录。
@@ -205,12 +208,12 @@ final class AudioLibrary: ObservableObject {
         return Set(items.map { calendar.startOfDay(for: $0.startedAt) })
     }
 
-    /// 某一天的全部录音，按时间正序——同一天的顺序就是实际说话顺序
+    /// 某一天的全部录音，按时间从最新到最早排列。
     func items(on day: Date) -> [Item] {
         let calendar = Calendar.current
         return items
             .filter { calendar.isDate($0.startedAt, inSameDayAs: day) }
-            .sorted { $0.startedAt < $1.startedAt }
+            .sorted { $0.startedAt > $1.startedAt }
     }
 
     func counts(on day: Date) -> (total: Int, transcribed: Int) {
@@ -232,7 +235,7 @@ final class AudioLibrary: ObservableObject {
         } catch {
             // X06：扫描失败保留上次可信列表，等待下次重试；不把失败解释成录音已全部删除
             readState = .failed(error.localizedDescription)
-            LinkLog.write("手机：录音目录读取失败，保留上次索引（\(error.localizedDescription)）")
+            LinkLog.write("手机：录音目录读取失败，保留上次索引（\(DiagnosticLogParser.errorCode(error))）")
             return
         }
         readState = .loaded
@@ -271,10 +274,18 @@ final class AudioLibrary: ObservableObject {
             let savedRecord = records[id]
             let recordIsCurrent: Bool = {
                 guard let savedRecord else { return false }
-                guard let stored = savedRecord.sourceDigest, let currentDigest = meta.digest else {
-                    // 旧记录没有源文件摘要：保持历史行为，无法判定替换
+                guard let stored = savedRecord.sourceDigest else {
+                    // 历史记录没有源文件摘要：保留阅读能力，但不能证明与当前文件同源（review R3-06）
                     return true
                 }
+                // 有摘要但当前文件读不出摘要：无法证明仍是原件，按已替换处理
+                guard let currentDigest = meta.digest else { return false }
+                return stored == currentDigest
+            }()
+            let transcriptSourceVerified: Bool = {
+                guard let savedRecord,
+                      let stored = savedRecord.sourceDigest,
+                      let currentDigest = meta.digest else { return false }
                 return stored == currentDigest
             }()
             let replaced = savedRecord != nil && !recordIsCurrent
@@ -327,7 +338,8 @@ final class AudioLibrary: ObservableObject {
                 timeZoneID: meta.timeZoneID,
                 schemaVersion: meta.schemaVersion,
                 sourceDigest: meta.digest,
-                recordReplaced: replaced
+                recordReplaced: replaced,
+                transcriptSourceVerified: transcriptSourceVerified
             ))
         }
 
@@ -531,7 +543,7 @@ final class AudioLibrary: ObservableObject {
         } catch {
             pendingDeletes.remove(item.id)
             savePendingDeletes()
-            LinkLog.write("手机：删除 \(item.id) 音频失败 → \(error.localizedDescription)，保留记录")
+            LinkLog.write("手机：删除 \(item.id) 音频失败 → \(DiagnosticLogParser.errorCode(error))，保留记录")
             lastSaveError = "删除 \(item.id) 失败：\(error.localizedDescription)"
             return
         }
@@ -542,6 +554,27 @@ final class AudioLibrary: ObservableObject {
         PhoneLink.shared.didDeleteAudio(item.id)
         records.removeValue(forKey: item.id)
         failures.removeValue(forKey: item.id)
+        // 删除原件后主动清理派生副本与漫画缓存（review P1-09）
+        AudioClipExporter.shared.cancel()
+        ShareFileStore.removeAll()
+        // 跨午夜录音涉及多天：按来源实际时间范围失效全部相关日期的漫画（review R2-06）。
+        var invalidationCalendar = Calendar(identifier: .gregorian)
+        invalidationCalendar.locale = Locale(identifier: "zh_CN")
+        invalidationCalendar.timeZone = .current
+        var affectedDays = DailyComicInvalidation.days(
+            startedAt: item.startedAt,
+            wallEndedAt: item.wallEndedAt,
+            duration: item.duration,
+            calendar: invalidationCalendar
+        )
+        // 再按话题句子归属补齐：跨午夜且时间范围未能覆盖的日子（review R2-06）
+        let topicDays = TopicStore.shared.availableDays().filter { day in
+            TopicStore.shared.sentences(on: day).contains { $0.audioSegmentID == item.id }
+        }
+        for day in topicDays where !affectedDays.contains(where: { invalidationCalendar.isDate($0, inSameDayAs: day) }) {
+            affectedDays.append(invalidationCalendar.startOfDay(for: day))
+        }
+        DailyComicService.shared.invalidate(days: affectedDays)
         // 正文删除保存成功才清墓碑；失败则保留墓碑，重启后过滤旧记录（G05）。
         if saveRecords() {
             pendingDeletes.remove(item.id)
@@ -587,7 +620,7 @@ final class AudioLibrary: ObservableObject {
             try data.write(to: sidecar, options: .atomic)
             return nil
         } catch {
-            LinkLog.write("手机：\(url.lastPathComponent) sidecar 写入失败 → \(error.localizedDescription)")
+            LinkLog.write("手机：\(url.lastPathComponent) sidecar 写入失败 → \(DiagnosticLogParser.errorCode(error))")
             return "sidecar 写入失败：\(error.localizedDescription)"
         }
     }
@@ -678,7 +711,7 @@ final class AudioLibrary: ObservableObject {
             LinkLog.write("手机：transcripts.json 整表解码失败，逐条救回 \(recovered.count)/\(lossy.count) 条")
         } catch {
             storeState = .unreadable
-            LinkLog.write("手机：transcripts.json 无法解码 → \(error.localizedDescription)，本次以空记录启动且不覆盖原文件")
+            LinkLog.write("手机：transcripts.json 无法解码 → \(DiagnosticLogParser.errorCode(error))，本次以空记录启动且不覆盖原文件")
         }
     }
 
@@ -692,7 +725,7 @@ final class AudioLibrary: ObservableObject {
             LinkLog.write("手机：transcripts.json 原文件已备份到 \(backup.lastPathComponent)")
             return true
         } catch {
-            LinkLog.write("手机：transcripts.json 备份失败 → \(error.localizedDescription)，拒绝覆盖历史文件")
+            LinkLog.write("手机：transcripts.json 备份失败 → \(DiagnosticLogParser.errorCode(error))，拒绝覆盖历史文件")
             return false
         }
     }
@@ -718,7 +751,7 @@ final class AudioLibrary: ObservableObject {
             storeState = .clean
             return true
         } catch {
-            LinkLog.write("手机：transcripts.json 写入失败 → \(error.localizedDescription)")
+            LinkLog.write("手机：transcripts.json 写入失败 → \(DiagnosticLogParser.errorCode(error))")
             lastSaveError = "转写记录未能保存：\(error.localizedDescription)"
             return false
         }
@@ -777,7 +810,7 @@ final class AudioLibrary: ObservableObject {
             try data.write(to: revisionFloorsURL, options: .atomic)
             return true
         } catch {
-            LinkLog.write("手机：历史版本号写入失败 → \(error.localizedDescription)")
+            LinkLog.write("手机：历史版本号写入失败 → \(DiagnosticLogParser.errorCode(error))")
             lastSaveError = "历史版本号未能保存：\(error.localizedDescription)"
             return false
         }
@@ -793,7 +826,7 @@ final class AudioLibrary: ObservableObject {
             try data.write(to: pendingDeletesURL, options: .atomic)
             return true
         } catch {
-            LinkLog.write("手机：删除墓碑写入失败 → \(error.localizedDescription)")
+            LinkLog.write("手机：删除墓碑写入失败 → \(DiagnosticLogParser.errorCode(error))")
             lastSaveError = "删除清理未能保存：\(error.localizedDescription)"
             return false
         }
@@ -811,7 +844,7 @@ final class AudioLibrary: ObservableObject {
             try data.write(to: failuresURL, options: .atomic)
             return true
         } catch {
-            LinkLog.write("手机：failures.json 写入失败 → \(error.localizedDescription)")
+            LinkLog.write("手机：failures.json 写入失败 → \(DiagnosticLogParser.errorCode(error))")
             lastSaveError = "转写失败原因未能保存：\(error.localizedDescription)"
             return false
         }
@@ -853,7 +886,7 @@ enum PhoneStorage {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             } catch {
                 let ns = error as NSError
-                LinkLog.write("手机：Received 建目录失败 → \(ns.domain)#\(ns.code) \(ns.localizedDescription)")
+                LinkLog.write("手机：Received 建目录失败 → \(ns.domain)#\(ns.code)")
             }
         }
         return directory

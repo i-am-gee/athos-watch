@@ -524,7 +524,7 @@ final class RecordingRuntime: NSObject, WKExtendedRuntimeSessionDelegate {
         didInvalidateWith reason: WKExtendedRuntimeSessionInvalidationReason,
         error: Error?
     ) {
-        LinkLog.write("后台会话：失效 reason=\(reason.rawValue) err=\(error?.localizedDescription ?? "-")")
+        LinkLog.write("后台会话：失效 reason=\(reason.rawValue) err=\(error.map { DiagnosticLogParser.errorCode($0) } ?? "-")")
     }
 }
 #endif

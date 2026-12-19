@@ -14,6 +14,39 @@ protocol WatchLinkTransport: AnyObject {
         acknowledgedCommandIDs: [UUID],
         commandReceipts: [CommandReceipt]
     )
+
+    /// 带能力协商字段的推送（快照里声明支持的命令与账本可写状态）。
+    func push(
+        _ ledger: CommitmentLedger,
+        sequence: Int,
+        ledgerID: UUID?,
+        acknowledgedCommandID: UUID?,
+        acknowledgedCommandIDs: [UUID],
+        commandReceipts: [CommandReceipt],
+        supportedActions: [String],
+        protocolVersion: Int,
+        writable: Bool
+    )
+}
+
+extension WatchLinkTransport {
+    /// 旧替身/旧实现默认忽略能力字段，保持既有回归可用。
+    func push(
+        _ ledger: CommitmentLedger,
+        sequence: Int,
+        ledgerID: UUID?,
+        acknowledgedCommandID: UUID?,
+        acknowledgedCommandIDs: [UUID],
+        commandReceipts: [CommandReceipt],
+        supportedActions: [String],
+        protocolVersion: Int,
+        writable: Bool
+    ) {
+        push(ledger, sequence: sequence, ledgerID: ledgerID,
+             acknowledgedCommandID: acknowledgedCommandID,
+             acknowledgedCommandIDs: acknowledgedCommandIDs,
+             commandReceipts: commandReceipts)
+    }
 }
 
 /// 手表端的承诺账本。
@@ -62,6 +95,16 @@ final class WatchLedger: ObservableObject {
     private var recentCommandIDs: [UUID] = []
     private var recentCommandReceipts: [CommandReceipt] = []
     private static let receiptLimit = 12
+
+    /// 手动创建来源的持久索引：即使回执窗口滚动、重启或延迟重放，同一待办也不会重复创建承诺。
+    private struct ManualSourceRecord: Codable, Equatable {
+        let sourceActionID: UUID
+        let commitmentID: UUID
+        let commandID: UUID
+        let fingerprint: String
+        let createdAt: Date
+    }
+    private var manualSources: [ManualSourceRecord] = []
 
     private var appliedRevisions: [String: Int] = [:]
     /// 已成功处理过的录音段（含完整静默空稿——它没有原话，但版本幂等仍要保住）。
@@ -832,7 +875,150 @@ final class WatchLedger: ObservableObject {
             applyExternal(command, action: .complete)
         case .drop:
             applyExternal(command, action: .dismiss)
+        case .create:
+            applyCreate(command)
         }
+    }
+
+    /// 手机从话题待办手动加入承诺：校验目标账本、载荷与来源去重后原子落账。
+    private func applyCreate(_ command: LinkCommand) {
+        guard let cmdID = command.commandID, let payload = command.createPayload else {
+            LinkLog.write("账本：创建命令缺少命令标识或载荷，忽略并回推快照")
+            push()
+            return
+        }
+        // 新版 create 命令必须携带协议版本与目标账本实例（review P1-02）。
+        guard command.protocolVersion == LinkCapability.currentProtocolVersion else {
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .rejected,
+                          reasonCode: "protocolUnsupported")
+            push()
+            return
+        }
+        guard let target = command.targetLedgerID else {
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .rejected,
+                          reasonCode: "missingTargetLedger")
+            push()
+            return
+        }
+        guard target == ledgerInstanceID else {
+            LinkLog.write("账本：创建命令目标账本已失效，拒绝并回执")
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .expired, reasonCode: "ledgerChanged")
+            push()
+            return
+        }
+        let actionText = payload.action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !actionText.isEmpty, actionText.count <= 200 else {
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .rejected, reasonCode: "invalidPayload")
+            push()
+            return
+        }
+        let fingerprint = Self.createRequestFingerprint(payload, actionText: actionText)
+
+        // 1. 持久来源去重：同一来源或同一命令只创建一次。
+        if let existing = manualSources.first(where: {
+            $0.sourceActionID == payload.sourceActionID || $0.commandID == cmdID
+        }) {
+            if existing.fingerprint == fingerprint {
+                recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .success,
+                              resolvedCommitmentID: existing.commitmentID)
+            } else {
+                recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .rejected,
+                              resolvedCommitmentID: existing.commitmentID, reasonCode: "sourceConflict")
+            }
+            push()
+            return
+        }
+
+        // 2. 账本里已经有同一承诺 ID。
+        if let existing = ledger.commitment(id: command.commitmentID) {
+            guard existing.isManual,
+                  CommitmentLedger.normalizedManualAction(existing.action)
+                    == CommitmentLedger.normalizedManualAction(actionText) else {
+                recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .rejected,
+                              resolvedCommitmentID: existing.id, reasonCode: "identityConflict")
+                push()
+                return
+            }
+            let beforeSources = manualSources
+            manualSources.append(ManualSourceRecord(
+                sourceActionID: payload.sourceActionID, commitmentID: existing.id,
+                commandID: cmdID, fingerprint: fingerprint, createdAt: command.at
+            ))
+            if !persist() {
+                manualSources = beforeSources
+                recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .saveFailed)
+                push()
+                return
+            }
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .success,
+                          resolvedCommitmentID: existing.id)
+            push()
+            return
+        }
+
+        // 3. 已有相同动作且相同截止时间的进行中承诺：不重复创建，让手机关联到已有承诺。
+        // 关联结果同样要持久化来源映射：否则该承诺完成/移除后重放同一命令会新建（review P1-04）。
+        if let similar = ledger.matchingOpenMine(action: actionText, due: payload.due) {
+            let beforeSources = manualSources
+            manualSources.append(ManualSourceRecord(
+                sourceActionID: payload.sourceActionID, commitmentID: similar.id,
+                commandID: cmdID, fingerprint: fingerprint, createdAt: command.at
+            ))
+            if !persist() {
+                manualSources = beforeSources
+                recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .saveFailed)
+                push()
+                return
+            }
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .alreadyHandled,
+                          resolvedCommitmentID: similar.id, reasonCode: "similarExisting")
+            push()
+            return
+        }
+
+        // 4. 原子的账本 + 来源索引 + 提交序号落盘。
+        let beforeLedger = ledger
+        let beforeSequence = ledgerSequence
+        let beforeSources = manualSources
+        guard let created = ledger.createManual(
+            id: command.commitmentID,
+            action: actionText,
+            due: payload.due,
+            at: command.at
+        ) else {
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .rejected,
+                          reasonCode: "createFailed")
+            push()
+            return
+        }
+        manualSources.append(ManualSourceRecord(
+            sourceActionID: payload.sourceActionID, commitmentID: created.id,
+            commandID: cmdID, fingerprint: fingerprint, createdAt: command.at
+        ))
+        ledgerSequence += 1
+        guard persist() else {
+            ledger = beforeLedger
+            ledgerSequence = beforeSequence
+            manualSources = beforeSources
+            LinkLog.write("账本：手动加入承诺写入失败，已回滚且不推送快照")
+            recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .saveFailed)
+            push()
+            return
+        }
+        recordReceipt(cmdID, commitmentID: command.commitmentID, outcome: .success,
+                      resolvedCommitmentID: created.id)
+        lastNote = "已加入：\(title(for: created))"
+        push()
+    }
+
+    /// 同一创建请求的规范化指纹：来源、正文、截止日（毫秒）、来源日与编辑版本。
+    private static func createRequestFingerprint(
+        _ payload: CreateCommitmentPayload,
+        actionText: String
+    ) -> String {
+        let due = payload.due.map { String(millisecondStamp($0)) } ?? "-"
+        let day = String(millisecondStamp(payload.sourceDay))
+        return "\(payload.sourceActionID.uuidString)|\(CommitmentLedger.normalizedManualAction(actionText))|\(due)|\(day)|\(payload.sourceEditVersion)"
     }
 
     /// 与 `LinkPayload` 的毫秒时间戳编码对齐，避免跨端浮点舍入导致同一时刻被当作过期。
@@ -968,11 +1154,23 @@ final class WatchLedger: ObservableObject {
         link.push(ledger, sequence: ledgerSequence, ledgerID: ledgerInstanceID,
                   acknowledgedCommandID: lastHandledCommandID,
                   acknowledgedCommandIDs: recentCommandIDs,
-                  commandReceipts: recentCommandReceipts)
+                  commandReceipts: recentCommandReceipts,
+                  supportedActions: LinkCapability.watchSupportedActions,
+                  protocolVersion: LinkCapability.currentProtocolVersion,
+                  writable: !isReadOnly)
     }
 
-    private func recordReceipt(_ commandID: UUID, commitmentID: UUID, outcome: CommandReceipt.Outcome) {
-        let receipt = CommandReceipt(commandID: commandID, commitmentID: commitmentID, outcome: outcome)
+    private func recordReceipt(
+        _ commandID: UUID,
+        commitmentID: UUID,
+        outcome: CommandReceipt.Outcome,
+        resolvedCommitmentID: UUID? = nil,
+        reasonCode: String? = nil
+    ) {
+        let receipt = CommandReceipt(
+            commandID: commandID, commitmentID: commitmentID, outcome: outcome,
+            resolvedCommitmentID: resolvedCommitmentID, reasonCode: reasonCode
+        )
         recentCommandReceipts.removeAll { $0.commandID == commandID }
         recentCommandReceipts.append(receipt)
         if recentCommandReceipts.count > Self.receiptLimit {
@@ -1000,7 +1198,8 @@ final class WatchLedger: ObservableObject {
             extractionIndex: extractionIndex,
             ledgerSequence: ledgerSequence,
             processedSegments: Array(processedSegments).sorted(),
-            ledgerID: ledgerInstanceID
+            ledgerID: ledgerInstanceID,
+            manualSources: manualSources
         )
         guard let data = LinkPayload.pack(stored) else {
             LinkLog.write("账本：ledger.json 序列化失败")
@@ -1010,7 +1209,7 @@ final class WatchLedger: ObservableObject {
             try data.write(to: storeURL, options: .atomic)
             return true
         } catch {
-            LinkLog.write("账本：ledger.json 写入失败 → \(error.localizedDescription)")
+            LinkLog.write("账本：ledger.json 写入失败 → \(DiagnosticLogParser.errorCode(error))")
             return false
         }
     }
@@ -1026,6 +1225,7 @@ final class WatchLedger: ObservableObject {
         var ledgerSequence: Int?
         var processedSegments: [String]?
         var ledgerID: UUID?
+        var manualSources: [ManualSourceRecord]?
     }
 
     /// 校验版本号只保留账本里确实有对应原话或处理记录的段。
@@ -1049,7 +1249,7 @@ final class WatchLedger: ObservableObject {
             LinkLog.write("账本：旧版本文件已隔离为 \(stale.lastPathComponent)")
             return true
         } catch {
-            LinkLog.write("账本：隔离 transcriptRevisions.json 失败 → \(error.localizedDescription)")
+            LinkLog.write("账本：隔离 transcriptRevisions.json 失败 → \(DiagnosticLogParser.errorCode(error))")
             return false
         }
     }
@@ -1062,7 +1262,7 @@ final class WatchLedger: ObservableObject {
             try raw.write(to: backup, options: .withoutOverwriting)
             return name
         } catch {
-            LinkLog.write("账本：ledger.json 备份失败 → \(error.localizedDescription)")
+            LinkLog.write("账本：ledger.json 备份失败 → \(DiagnosticLogParser.errorCode(error))")
             return nil
         }
     }
@@ -1082,6 +1282,7 @@ final class WatchLedger: ObservableObject {
                 processedSegments = Set(stored.processedSegments ?? [])
                 extractionIndex = stored.extractionIndex ?? []
                 ledgerSequence = stored.ledgerSequence ?? 0
+                manualSources = stored.manualSources ?? []
                 let upgradedID = stored.ledgerID == nil
                 ledgerInstanceID = stored.ledgerID ?? UUID()
                 appliedRevisions = validRevisions(stored.appliedRevisions ?? [:])

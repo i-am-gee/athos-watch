@@ -5,6 +5,8 @@ import UIKit
 enum Theme {
     static let accent = Color(red: 0.13, green: 0.42, blue: 0.94)
     static let pending = Color(red: 0.90, green: 0.52, blue: 0.10)
+    /// 明确表示「有新报错/新问题」的黄色（review R13：与橙色待处理区分）。
+    static let warningYellow = Color(red: 0.89, green: 0.66, blue: 0.03)
     static let rescheduled = Color(red: 0.55, green: 0.35, blue: 0.86)
     static let done = Color(red: 0.42, green: 0.45, blue: 0.50)
     static let card = Color(.secondarySystemGroupedBackground)

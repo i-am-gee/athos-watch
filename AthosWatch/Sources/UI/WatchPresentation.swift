@@ -53,6 +53,8 @@ struct PromiseCardModel: Identifiable, Equatable {
     let rescheduleCount: Int
     /// 生成卡片时看到的状态与主体；用户操作提交时用它校验目标没有过期。
     let anchor: PromiseAnchor
+    /// 由手机待办手动加入的承诺：界面标注来源，不伪装成录音里识别出来的。
+    var isManual: Bool = false
 
     var showsReschedule: Bool { rescheduleCount > 0 }
 
@@ -71,6 +73,7 @@ struct PromiseDetailModel: Equatable {
     let utterances: [String]
     /// 当前状态快照；nil 表示已不在可操作范围（完成 / 移除 / 归档）。打开确认框时捕获。
     let anchor: PromiseAnchor?
+    var isManual: Bool = false
 
     var isHandled: Bool { anchor == nil }
 
@@ -205,7 +208,8 @@ enum WatchPresentation {
             title: title,
             dueText: WatchCopy.dueText(commitment.due, now: now),
             rescheduleCount: commitment.rescheduleCount,
-            anchor: PromiseAnchor(commitment)
+            anchor: PromiseAnchor(commitment),
+            isManual: commitment.isManual
         )
     }
 
@@ -238,7 +242,8 @@ enum WatchPresentation {
             dueText: WatchCopy.dueText(commitment.due, now: now),
             rescheduleCount: commitment.rescheduleCount,
             utterances: ledger.utteranceTexts(for: commitment),
-            anchor: card == nil ? nil : PromiseAnchor(commitment)
+            anchor: card == nil ? nil : PromiseAnchor(commitment),
+            isManual: commitment.isManual
         )
     }
 

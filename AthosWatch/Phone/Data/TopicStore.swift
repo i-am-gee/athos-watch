@@ -44,6 +44,10 @@ final class TopicStore: ObservableObject {
     @Published private(set) var stateRevision = 0
     /// 演示数据模式（DEBUG 截图）：不读真实存储、不订阅录音库、不写盘、不执行真实整理（R12）。
     private(set) var isDemoMode = false
+    /// 隔离可写演示（仅 DEBUG，`-isolatedDemo`）：允许演示数据加入承诺并生成真实语音切片；
+    /// 所有写入都落在 `Caches/AthosIsolatedDemo`，不触碰真实录音、待办与队列。
+    private(set) var isolatedDemoWritable = false
+    var allowsIsolatedDemoWrites: Bool { isDemoMode && isolatedDemoWritable }
 
     private let calendar: Calendar
     private let storeURL: URL
@@ -81,6 +85,16 @@ final class TopicStore: ObservableObject {
     private var notesByDay: [Date: [String]] = [:]
     /// 每个日期实际使用的同会话跨天上下文指纹（X04：上下文原话变化也要使旧摘要过期并重跑）。
     private var contextFingerprintByDay: [Date: String] = [:]
+    /// 按日期维护的转写状态索引（review R13）：日期密度、待办/失败/部分转写提示直接查索引，
+    /// 不再每次密度计算都遍历整个录音库。
+    private struct TranscriptionPresence {
+        var pending = false
+        var failed = false
+        var partial = false
+    }
+    private var transcriptionPresenceByDay: [Date: TranscriptionPresence] = [:]
+    /// 尚未产生转写分片的录音所在日期（`availableDays` 用）。
+    private var pendingItemDays: Set<Date> = []
 
     private static let emptyStatusFingerprint = TopicDigestFingerprint.make(statuses: [])
     private static let emptyContextFingerprint = TopicDigestFingerprint.make([])
@@ -115,6 +129,7 @@ final class TopicStore: ObservableObject {
             // 隔离真实存储：不读 loadDigests、不订阅录音库、不重建真实快照
             #if DEBUG
             seedDemoForPreview()
+            isolatedDemoWritable = ProcessInfo.processInfo.arguments.contains("-isolatedDemo")
             #endif
         } else {
             loadDigests()
@@ -298,6 +313,28 @@ final class TopicStore: ObservableObject {
             freshDayVersions.removeValue(forKey: day)
         }
 
+        // R13：按日维护转写状态索引（与 touches 口径一致：句子所在日期 + 录音开始日期）。
+        var presence: [Date: TranscriptionPresence] = [:]
+        var newPendingItemDays = Set<Date>()
+        for item in items {
+            let startDay = calendar.startOfDay(for: item.startedAt)
+            if item.chunks.isEmpty { newPendingItemDays.insert(startDay) }
+            var days: Set<Date> = [startDay]
+            if let itemDays = newDaysByItem[item.id] { days.formUnion(itemDays) }
+            for day in days {
+                switch item.status {
+                case .pending:
+                    presence[day, default: TranscriptionPresence()].pending = true
+                case .failed:
+                    presence[day, default: TranscriptionPresence()].failed = true
+                case .partial:
+                    presence[day, default: TranscriptionPresence()].partial = true
+                default:
+                    break
+                }
+            }
+        }
+
         itemCache = newCache
         descriptorsByItem = newDescriptors
         sentencesByDay = newByDay
@@ -306,6 +343,8 @@ final class TopicStore: ObservableObject {
         statusFingerprintByDay = newStatusFP
         notesByDay = newNotes
         contextFingerprintByDay = newContextFP
+        transcriptionPresenceByDay = presence
+        pendingItemDays = newPendingItemDays
         return affected
     }
 
@@ -418,12 +457,9 @@ final class TopicStore: ObservableObject {
         if let demoSnapshot { return [demoSnapshot.day] }
         #endif
         guard !isDemoMode else { return [] }
-        let pendingDays = AudioLibrary.shared.items
-            .filter { $0.chunks.isEmpty }
-            .map { calendar.startOfDay(for: $0.startedAt) }
         let days = Set(sentencesByDay.keys)
             .union(stored.keys.compactMap { parseDayKey($0) })
-            .union(pendingDays)
+            .union(pendingItemDays)
         return days.sorted(by: >)
     }
 
@@ -462,20 +498,17 @@ final class TopicStore: ObservableObject {
         return calendar.isDate(item.startedAt, inSameDayAs: dayStart)
     }
 
+    private func transcriptionPresence(on day: Date) -> TranscriptionPresence {
+        guard !isDemoMode else { return TranscriptionPresence() }
+        return transcriptionPresenceByDay[calendar.startOfDay(for: day)] ?? TranscriptionPresence()
+    }
+
     func hasPendingTranscription(on day: Date) -> Bool {
-        guard !isDemoMode else { return false }
-        let dayStart = calendar.startOfDay(for: day)
-        return AudioLibrary.shared.items.contains {
-            $0.status == .pending && touches($0, day: dayStart)
-        }
+        transcriptionPresence(on: day).pending
     }
 
     func hasFailedTranscription(on day: Date) -> Bool {
-        guard !isDemoMode else { return false }
-        let dayStart = calendar.startOfDay(for: day)
-        return AudioLibrary.shared.items.contains {
-            $0.status == .failed && touches($0, day: dayStart)
-        }
+        transcriptionPresence(on: day).failed
     }
 
     /// 兼容旧调用：未完成 = 待转写或转写失败。
@@ -484,11 +517,49 @@ final class TopicStore: ObservableObject {
     }
 
     func hasPartialTranscription(on day: Date) -> Bool {
-        guard !isDemoMode else { return false }
+        transcriptionPresence(on: day).partial
+    }
+
+    /// 日期密度：只采用当前有效话题快照的话题数量，不用录音数/句子数替代。
+    func density(for day: Date) -> TopicDayDensity {
         let dayStart = calendar.startOfDay(for: day)
-        return AudioLibrary.shared.items.contains {
-            $0.status == .partial && touches($0, day: dayStart)
+        #if DEBUG
+        if isDemoMode {
+            if let demo = demoSnapshot, calendar.isDate(demo.day, inSameDayAs: dayStart) {
+                return TopicDensityRules.density(
+                    day: dayStart, topicCount: demo.snapshot.topics.count, state: .ready
+                )
+            }
+            return TopicDensityRules.density(day: dayStart, topicCount: nil, state: .empty)
         }
+        #endif
+        guard !isDemoMode else {
+            return TopicDensityRules.density(day: dayStart, topicCount: nil, state: .empty)
+        }
+        let status = status(for: dayStart)
+        if status == .organizing {
+            return TopicDensityRules.density(day: dayStart, topicCount: nil, state: .organizing)
+        }
+        if case .failed = status {
+            return TopicDensityRules.density(day: dayStart, topicCount: nil, state: .failed)
+        }
+        if let snapshot = snapshot(for: dayStart) {
+            if snapshot.isStale {
+                return TopicDensityRules.density(day: dayStart, topicCount: nil, state: .stale)
+            }
+            return TopicDensityRules.density(
+                day: dayStart,
+                topicCount: snapshot.topics.count,
+                state: hasPartialTranscription(on: dayStart) ? .partial : .ready
+            )
+        }
+        return TopicDensityRules.density(day: dayStart, topicCount: nil, state: .empty)
+    }
+
+    /// 连续自然日密度（含无录音的空日）。
+    func densities(from start: Date, through end: Date) -> [TopicDayDensity] {
+        TopicDensityRules.dayRange(from: start, through: end, calendar: calendar)
+            .map { density(for: $0) }
     }
 
     /// 会话完整性状态（全量会话口径，R07）。
@@ -867,8 +938,7 @@ final class TopicStore: ObservableObject {
         try? FileManager.default.removeItem(at: legacy)
     }
 
-    private func dayKey(_ day: Date) -> String {
-        let formatter = DateFormatter()
+    private func dayKey(_ day: Date) -> String {        let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = calendar.timeZone
@@ -1049,7 +1119,7 @@ final class TopicStore: ObservableObject {
                     sentenceIDs: ["d1", "d2", "d3", "d4", "d5", "d6"],
                     actionItems: [
                         TopicActionDraft(text: "周五前把试点门店名单发给同事A", evidenceSentenceIDs: ["d3", "d4"], deadlineText: "周五之前"),
-                        TopicActionDraft(text: "周一下午先对一版培训流程，并约下周门店培训", evidenceSentenceIDs: ["d6"], deadlineText: "下周一下午")
+                        TopicActionDraft(text: "周一下午先对一版培训流程，并约下周门店培训", evidenceSentenceIDs: ["d6"], deadlineText: "周一下午")
                     ]
                 ),
                 TopicDraft(

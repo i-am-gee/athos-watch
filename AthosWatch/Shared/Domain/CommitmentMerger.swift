@@ -150,8 +150,9 @@ struct CommitmentMerger {
         cutoff: Date,
         utterance: Utterance
     ) -> Commitment? {
+        // 手动加入的承诺受保护：自动转写里的改期语句不得改写它（review P1-06）。
         let pool = allCommitments.filter {
-            $0.promisor.isMe && $0.status == .active
+            $0.promisor.isMe && $0.status == .active && !$0.isManual
                 && $0.createdAt <= cutoff && $0.updatedAt <= cutoff
         }
         guard !pool.isEmpty else { return nil }

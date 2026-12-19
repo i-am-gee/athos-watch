@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Athos 需要麦克风来录下你答应的那些话。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Athos 把每天的录音画成一张漫画；只有你点击「保存到相册」时，才会把这张漫画图写入你的照片图库。</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Athos 只在你开启「自动同步答应的事」后，把新记下的明确承诺写进提醒事项。已记录的历史不会批量写入。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

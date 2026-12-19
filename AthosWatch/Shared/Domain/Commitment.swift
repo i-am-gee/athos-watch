@@ -185,6 +185,12 @@ struct Revision: Identifiable, Codable, Equatable {
     }()
 }
 
+/// 承诺的来源：自动从转写识别（nil）或用户在手机端手动加入（`.manual`）。
+/// 手动加入的承诺没有真实原话支撑，后续自动修订/合并不得改写或撤销它。
+enum CommitmentOrigin: String, Codable {
+    case manual
+}
+
 /// 一条承诺（待办）。日期可以变、语气可以变，但始终是同一条，历史不丢。
 struct Commitment: Identifiable, Codable, Equatable {
     let id: UUID
@@ -202,6 +208,8 @@ struct Commitment: Identifiable, Codable, Equatable {
     var updatedAt: Date
     /// 业务修改版本：每次状态/日期/语气变更递增，即使两次变更落在同一录音时间也能被锚点识别。
     var businessVersion: Int?
+    /// 来源：nil = 自动识别；`.manual` = 手机待办手动加入（旧端忽略，旧数据缺失为 nil）。
+    var origin: CommitmentOrigin?
 
     init(
         id: UUID = UUID(),
@@ -214,7 +222,8 @@ struct Commitment: Identifiable, Codable, Equatable {
         revisions: [Revision],
         createdAt: Date,
         updatedAt: Date,
-        businessVersion: Int? = nil
+        businessVersion: Int? = nil,
+        origin: CommitmentOrigin? = nil
     ) {
         self.id = id
         self.action = action
@@ -227,7 +236,11 @@ struct Commitment: Identifiable, Codable, Equatable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.businessVersion = businessVersion
+        self.origin = origin
     }
+
+    /// 用户手动加入的承诺（没有自动识别原话，修订对账不得覆盖）。
+    var isManual: Bool { origin == .manual }
 
     /// 当前业务版本（旧数据视为 0）。
     var mutationVersion: Int { businessVersion ?? 0 }

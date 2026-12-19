@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -10,13 +11,27 @@ struct TopicTimelineView: View {
 
     @ObservedObject private var topics = TopicStore.shared
     @ObservedObject private var localModel = LocalTopicModelStore.shared
+    @ObservedObject private var actionStore = ActionEditStore.shared
+    @ObservedObject private var outbox = CommandOutbox.shared
+    @EnvironmentObject private var promiseStore: PromiseStore
     @StateObject private var playback = AudioPlayback()
 
     @State private var selected = Calendar.current.startOfDay(for: Date())
     @State private var expanded: Set<String> = []
     @State private var playingSentenceID: String?
-    @State private var showSettings = false
+    @State private var playingTopicID: String?
+    @State private var showIssues = false
+    @State private var showLog = false
+    @State private var showMonthCalendar = false
     @State private var hint: String?
+    @State private var toast: String?
+    @State private var shareRequest: AudioShareRequest?
+    @State private var topicShareRequest: TopicShareRequest?
+    @State private var transcriptPreview: TranscriptPreviewRequest?
+    @State private var editorContext: TopicActionEditorSheet.Context?
+    @State private var clipSignaturesByDay: [String: String] = [:]
+    @State private var didInitialDaySelection = false
+    @State private var issueTracker = ActiveIssueTracker()
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -29,11 +44,13 @@ struct TopicTimelineView: View {
     var body: some View {
         ScrollViewReader { proxy in
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 topBar
+                if topics.storeReadOnly {
+                    storageRecoveryCard
+                }
                 header
-                dayStrip
-                localModelCard
+                densitySection
                 content
             }
             .padding(.horizontal, 18)
@@ -41,14 +58,29 @@ struct TopicTimelineView: View {
             .padding(.bottom, 96)
         }
         .scrollIndicators(.hidden)
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Theme.ink.opacity(0.9), in: Capsule())
+                    .padding(.bottom, 22)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                    .allowsHitTesting(false)
+                    .accessibilityAddTraits(.isStaticText)
+            }
+        }
         .onAppear {
             #if DEBUG
             let args = ProcessInfo.processInfo.arguments
             if let index = args.firstIndex(of: "-scrollToTopic"), index + 1 < args.count,
                let target = Int(args[index + 1]),
-               let snapshot = topics.snapshot(for: selected),
-               target >= 0, target < snapshot.topics.count {
-                let topic = snapshot.topics[target]
+               let snapshot = topics.snapshot(for: selected) {
+                let ordered = TopicTimelineOrder.newestFirst(snapshot.topics)
+                guard target >= 0, target < ordered.count else { return }
+                let topic = ordered[target]
                 expanded.insert(topic.id)
                 Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 1_200_000_000)
@@ -61,8 +93,35 @@ struct TopicTimelineView: View {
             LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
         }
-        .sheet(isPresented: $showSettings) {
-            SettingsView()
+        .sheet(isPresented: $showIssues) {
+            IssueCenterView(issues: activeIssues, onAction: handleIssueAction) {
+                showLog = true
+            }
+        }
+        .sheet(isPresented: $showLog) {
+            DiagnosticLogView()
+        }
+        .sheet(isPresented: $showMonthCalendar) {
+            MonthDensitySheet(
+                initialSelected: selected,
+                calendar: calendar,
+                density: { topics.density(for: $0) },
+                onSelect: { selectDay($0, focus: true) }
+            )
+        }
+        .sheet(item: $topicShareRequest) { request in
+            TopicShareSheet(request: request)
+        }
+        .sheet(item: $transcriptPreview) { request in
+            TopicTranscriptPreview(request: request)
+        }
+        .sheet(item: $shareRequest) { request in
+            AudioShareSheet(request: request)
+        }
+        .sheet(item: $editorContext) { context in
+            TopicActionEditorSheet(context: context) { localID in
+                submitJoin(topicID: context.topicID, localID: localID)
+            }
         }
         .alert("提示", isPresented: Binding(
             get: { hint != nil },
@@ -73,28 +132,108 @@ struct TopicTimelineView: View {
             Text(hint ?? "")
         }
         .onAppear {
+            // 自动选择只在首次初始化时执行；用户主动选择的空日期或路由指定日期不被覆盖（review R11）。
             let days = topics.availableDays()
-            if !days.contains(selected), let first = days.first {
-                selected = first
+            if let resolved = TopicDaySelectionPolicy.initialSelection(
+                current: selected,
+                availableDays: days,
+                hasInitialized: didInitialDaySelection,
+                calendar: calendar
+            ) {
+                selected = resolved
             }
+            didInitialDaySelection = true
             topics.focus(on: selected)
+            if let route = AppNavigation.shared.route {
+                handleNavigation(route)
+            }
+            refreshClipContent()
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("-expandFirstTopic"),
-               let first = topics.snapshot(for: selected)?.topics.first {
+               let first = topics.snapshot(for: selected).map({ TopicTimelineOrder.newestFirst($0.topics).first }) ?? nil {
                 expanded.insert(first.id)
             }
-            // 设置入口统一在话题页：兼容旧的 `-openSettings` 验收参数。
+            // 设置入口已统一到录音页；旧参数转到录音页并打开设置。
             if ProcessInfo.processInfo.arguments.contains("-showSettings")
                 || ProcessInfo.processInfo.arguments.contains("-openSettings") {
-                showSettings = true
+                AppNavigation.shared.openSettings()
+            }
+            if ProcessInfo.processInfo.arguments.contains("-openFirstShare"),
+               let snapshot = topics.snapshot(for: selected),
+               let topic = TopicTimelineOrder.newestFirst(snapshot.topics).first {
+                expanded.insert(topic.id)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    openTopicShare(topic)
+                }
+            }
+            if ProcessInfo.processInfo.arguments.contains("-openFirstTranscript"),
+               let snapshot = topics.snapshot(for: selected),
+               let topic = TopicTimelineOrder.newestFirst(snapshot.topics).first {
+                expanded.insert(topic.id)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    openTranscript(topic)
+                }
+            }
+            // 隔离可写演示：自动点击第一条待办的「加入承诺」，用于验证非阻塞反馈与本机已加入状态。
+            if ProcessInfo.processInfo.arguments.contains("-joinFirstAction"),
+               let snapshot = topics.snapshot(for: selected) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    let resolution = actionStore.resolution(for: selected, topics: snapshot.topics)
+                    let ordered = TopicTimelineOrder.newestFirst(snapshot.topics)
+                    if let first = ordered.first(where: { !(resolution.itemsByTopic[$0.id] ?? []).isEmpty }),
+                       let item = resolution.itemsByTopic[first.id]?.first {
+                        expanded.insert(first.id)
+                        joinAction(topicID: first.id, item: item)
+                    }
+                }
+            }
+            if ProcessInfo.processInfo.arguments.contains("-openIssues") {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    showIssues = true
+                }
+            }
+            if ProcessInfo.processInfo.arguments.contains("-openLog") {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    showLog = true
+                }
+            }
+            if ProcessInfo.processInfo.arguments.contains("-openMonthCalendar") {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    showMonthCalendar = true
+                }
+            }
+            if ProcessInfo.processInfo.arguments.contains("-editFirstAction"),
+               let snapshot = topics.snapshot(for: selected) {
+                let resolution = actionStore.resolution(for: selected, topics: snapshot.topics)
+                let ordered = TopicTimelineOrder.newestFirst(snapshot.topics)
+                if let topic = ordered.first(where: { !(resolution.itemsByTopic[$0.id] ?? []).isEmpty }) {
+                    let items = resolution.itemsByTopic[topic.id] ?? []
+                    expanded.insert(topic.id)
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 700_000_000)
+                        if let first = items.first { openEditor(topic: topic, item: first) }
+                    }
+                }
             }
             #endif
+        }
+        .onReceive(AppNavigation.shared.$route.compactMap { $0 }) { route in
+            handleNavigation(route)
         }
         .onChange(of: localModel.state) { _, newState in
             // 模型下载/载入/重试就绪：清除历史失败标记，立刻补跑缺失或过期的话题整理。
             if newState == .ready {
                 topics.modelDidBecomeReady()
             }
+        }
+        .onChange(of: topics.stateRevision) { _, _ in
+            refreshClipContent()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             // R03-C：模型恢复可用 / App 回前台时补偿扫描缺失或过期的话题
@@ -103,77 +242,293 @@ struct TopicTimelineView: View {
         }
     }
 
+    /// 跨 Tab 路由：持久路由状态在首次加载/切 Tab 过程中也不会丢（review F11）。
+    private func handleNavigation(_ route: AppNavigation.Route) {
+        guard route.tab == 0, let day = route.day else { return }
+        let dayStart = calendar.startOfDay(for: day)
+        selected = dayStart
+        expanded.removeAll()
+        playingSentenceID = nil
+        playingTopicID = nil
+        playback.stop()
+        if let topicID = route.topicID {
+            expanded.insert(topicID)
+        }
+        topics.focus(on: dayStart)
+        refreshClipContent()
+        AppNavigation.shared.consume(route.id)
+    }
+
+    /// 选中日期切换（含日期密度条、月历选择）。
+    private func selectDay(_ day: Date, focus: Bool) {
+        let dayStart = calendar.startOfDay(for: day)
+        selected = dayStart
+        expanded.removeAll()
+        playingSentenceID = nil
+        playingTopicID = nil
+        playback.stop()
+        if focus {
+            topics.focus(on: dayStart)
+        }
+        refreshClipContent()
+    }
+
+    /// 当前日期话题快照变化时让该日过期切片失效，并对就绪内容做一次按日管理的预热调度。
+    /// 签名按日期分别保存：切换日期只改变展示，绝不因选中日变化而删除另一天仍有效的缓存（review R08）。
+    private func refreshClipContent() {
+        let capturedDay = selected
+        let dayKey = TopicClipRules.dayKey(for: capturedDay, calendar: calendar)
+        let sources = AudioClipExporter.catalog(items: AudioLibrary.shared.items).sources
+        let signature = topics.snapshot(for: capturedDay).map {
+            TopicClipRules.snapshotSignature(dayKey: dayKey, snapshot: $0, sources: sources)
+                + "|" + (topics.hasPartialTranscription(on: capturedDay) ? "p" : "f")
+        } ?? "nil"
+        if let previous = clipSignaturesByDay[dayKey], previous != signature {
+            TopicClipCoordinator.shared.invalidate(dayKey: dayKey)
+        }
+        clipSignaturesByDay[dayKey] = signature
+        guard let snapshot = topics.snapshot(for: capturedDay),
+              !snapshot.isStale,
+              topics.status(for: capturedDay) != .organizing,
+              !topics.isDemoMode || topics.allowsIsolatedDemoWrites else { return }
+        let topicsList = snapshot.topics
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            // 延迟执行时仍使用捕获的日期与快照，不读取可能已切换的 selected。
+            let nowSources = AudioClipExporter.catalog(items: AudioLibrary.shared.items).sources
+            let nowSignature = topics.snapshot(for: capturedDay).map {
+                TopicClipRules.snapshotSignature(dayKey: dayKey, snapshot: $0, sources: nowSources)
+                    + "|" + (topics.hasPartialTranscription(on: capturedDay) ? "p" : "f")
+            } ?? "nil"
+            guard clipSignaturesByDay[dayKey] == nowSignature else { return }
+            TopicClipCoordinator.shared.prewarm(day: capturedDay, dayKey: dayKey, topics: topicsList)
+        }
+    }
+
     // MARK: - 顶栏与日期
 
+    private var activeIssues: [ActiveIssue] {
+        let snapshot = topics.snapshot(for: selected)
+        let status = topics.status(for: selected)
+        let dayFailed: String?
+        if case .failed(let message) = status { dayFailed = message } else { dayFailed = nil }
+        var notes: [String] = []
+        if let snapshot, !snapshot.isStale {
+            notes.append(contentsOf: snapshot.completenessNotes)
+            notes.append(contentsOf: snapshot.reviewNotes)
+        }
+        let display = LocalCommitmentProjectionBuilder.display(
+            records: outbox.projectionSnapshots(),
+            officialCommitmentIDs: Set(promiseStore.ledger.commitments.map(\.id))
+        )
+        let failedCommitments = display.attention.filter { $0.syncState == .failed }.count
+        // review R13 复核：问题中心告警数与修复弹层共用同一展示口径（含被去重隐藏的待修复项）。
+        let attentionCommitments = display.linkRepairCount
+        let modelFailed: String?
+        if case .failed(let reason) = localModel.state { modelFailed = reason } else { modelFailed = nil }
+        let modelUnavailable = !topics.isDemoMode && !TopicModelProvider.isAvailable
+            && !topics.sentences(on: selected).isEmpty
+        return issueTracker.update(IssueSnapshot(
+            day: selected,
+            storeReadOnly: topics.storeReadOnly,
+            storeError: topics.lastError,
+            dayFailedMessage: dayFailed,
+            dayNotes: notes,
+            isStale: snapshot?.isStale ?? false,
+            isOrganizing: status == .organizing,
+            pendingTranscription: topics.hasPendingTranscription(on: selected),
+            failedTranscription: topics.hasFailedTranscription(on: selected),
+            partialTranscription: topics.hasPartialTranscription(on: selected),
+            modelUnavailable: modelUnavailable,
+            modelFailedReason: modelFailed,
+            actionStoreReadOnly: actionStore.storeReadOnly,
+            actionStoreError: actionStore.lastError,
+            failedCommitmentCount: failedCommitments,
+            commitmentAttentionCount: attentionCommitments
+        ))
+    }
+
+    private func handleIssueAction(_ kind: IssueActionKind) {
+        switch kind {
+        case .organize:
+            Task { await topics.organize(day: selected) }
+        case .openAudio:
+            AppNavigation.shared.openAudio(day: selected)
+        case .openSettings:
+            AppNavigation.shared.openSettings()
+        case .recoverStorage:
+            showToast("可在页面顶部的恢复卡片中备份并重建话题记录。")
+        case .openPromises:
+            AppNavigation.shared.openPromises(day: selected, showsLocalSheet: true)
+        case .openLog:
+            showLog = true
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.easeOut(duration: 0.18)) { toast = text }
+        let current = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) {
+            if toast == current {
+                withAnimation(.easeIn(duration: 0.2)) { toast = nil }
+            }
+        }
+    }
+
     private var topBar: some View {
-        HStack(alignment: .center) {
-            Text("话题")
-                .font(.system(size: 26, weight: .bold))
-                .foregroundStyle(Theme.ink)
+        HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("话题")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(Theme.ink)
+                Text("按聊天话题整理每天的录音")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
 
-            Spacer()
+            Spacer(minLength: 0)
 
+            // 告警收起为一个图标：无问题时绿色对勾，有新问题时黄色提醒；点开进问题中心/日志。
+            let hasIssues = !activeIssues.isEmpty
+            let iconTint: Color = hasIssues ? Theme.warningYellow : Color.green
             Button {
-                showSettings = true
+                showIssues = true
             } label: {
-                Image(systemName: "gearshape")
+                Image(systemName: hasIssues ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
-                    .frame(width: 34, height: 32)
+                    .foregroundStyle(iconTint)
+                    .frame(width: 36, height: 32)
+                    .background(Theme.card.opacity(0.9), in: Capsule())
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(iconTint.opacity(0.28), lineWidth: 1)
+                    )
+                    // 视觉尺寸不变，把可点击区域扩到 44×44（review R14）。
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Theme.ink.opacity(0.82))
-            .background(Theme.card.opacity(0.82), in: Capsule())
-            .accessibilityLabel("设置")
+            .accessibilityLabel(issueIconAccessibilityLabel)
+            .accessibilityHint(hasIssues ? "展开查看需要处理的问题与运行日志" : "当前没有需要处理的问题，点按查看运行日志")
         }
+    }
+
+    private var issueIconAccessibilityLabel: String {
+        if activeIssues.isEmpty { return "没有需要处理的问题，图标为绿色对勾" }
+        let critical = activeIssues.filter { $0.severity == .critical }.count
+        if critical > 0 {
+            return "有 \(activeIssues.count) 项需要处理，其中 \(critical) 项严重问题"
+        }
+        return "有 \(activeIssues.count) 项提醒，点按查看"
     }
 
     private var header: some View {
-        Text(dayTitle(selected))
-            .font(.system(size: 20, weight: .semibold))
-            .foregroundStyle(Theme.ink)
-    }
+        let snapshot = topics.snapshot(for: selected)
+        let status = topics.status(for: selected)
+        let density = topics.density(for: selected)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(dayTitle(selected))
+                        .font(.system(size: 22, weight: .bold))
+                        .foregroundStyle(Theme.ink)
+                    Text(yearMonthText(selected))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                Button {
+                    AppNavigation.shared.openReview(day: selected)
+                } label: {
+                    Label("看漫画", systemImage: "photo.on.rectangle.angled")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 7)
+                        .background(Theme.accent.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看这一天的话题漫画")
+            }
 
-    private var dayStrip: some View {
-        let days = topics.availableDays()
-        return Group {
-            if !days.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(days, id: \.self) { day in
-                            dayChip(day)
-                        }
+            HStack(spacing: 6) {
+                summaryPill(
+                    text: density.isKnownCount ? "\(density.countText) 个话题" : stateSummaryText(status: status, density: density),
+                    icon: "text.bubble",
+                    highlight: density.isKnownCount
+                )
+                if status == .organizing {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("整理中")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Theme.accent.opacity(0.08), in: Capsule())
+                } else if let snapshot, !snapshot.isStale, !isFailed(status) {
+                    summaryPill(
+                        text: snapshot.actionCount > 0 ? "\(snapshot.actionCount) 条待办" : "无待办",
+                        icon: "checklist",
+                        highlight: snapshot.actionCount > 0
+                    )
+                    if let range = snapshot.timeRange {
+                        summaryPill(
+                            text: "\(clockText(range.lowerBound))–\(clockText(range.upperBound))",
+                            icon: "clock",
+                            highlight: false
+                        )
                     }
                 }
+                Spacer(minLength: 0)
             }
         }
     }
 
-    private func dayChip(_ day: Date) -> some View {
-        let isSelected = calendar.isDate(day, inSameDayAs: selected)
-        return Button {
-            let dayStart = calendar.startOfDay(for: day)
-            selected = dayStart
-            expanded.removeAll()
-            playingSentenceID = nil
-            playback.stop()
-            topics.focus(on: dayStart)
-        } label: {
-            VStack(spacing: 2) {
-                Text(dayNumber(day))
-                    .font(.system(size: 18, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                Text(calendar.isDateInToday(day) ? "今天" : weekdayShort(day))
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .foregroundStyle(isSelected ? Color.white : Theme.ink)
-            .frame(width: 54, height: 52)
-            .background(isSelected ? Theme.accent : Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .contentShape(Rectangle())
+    private func stateSummaryText(status: TopicStore.DayStatus, density: TopicDayDensity) -> String {
+        switch density.state {
+        case .organizing: return "整理中"
+        case .failed: return "整理未完成"
+        case .stale: return "话题已过期"
+        case .ready, .partial: return "\(density.countText) 个话题"
+        case .empty:
+            return isFailed(status) ? "整理未完成" : "暂无话题记录"
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(dayTitle(day))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func summaryPill(text: String, icon: String, highlight: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .lineLimit(1)
+        }
+        .foregroundStyle(highlight ? Theme.accent : Theme.ink.opacity(0.72))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background((highlight ? Theme.accent.opacity(0.10) : Theme.card.opacity(0.9)), in: Capsule())
+    }
+
+    private var densitySection: some View {
+        let days = TopicDensityRules.weekDays(containing: selected, calendar: calendar)
+            .map { topics.density(for: $0) }
+        return WeekDensityStrip(
+            weekDays: days,
+            selected: selected,
+            calendar: calendar,
+            onSelect: { selectDay($0, focus: true) },
+            onPreviousWeek: { shiftWeek(-7) },
+            onNextWeek: { shiftWeek(7) },
+            onOpenMonth: { showMonthCalendar = true }
+        )
+    }
+
+    private func shiftWeek(_ days: Int) {
+        guard let target = calendar.date(byAdding: .day, value: days, to: selected) else { return }
+        selectDay(target, focus: true)
     }
 
     // MARK: - 内容
@@ -183,48 +538,38 @@ struct TopicTimelineView: View {
         let status = topics.status(for: selected)
         let snapshot = topics.snapshot(for: selected)
 
-        if topics.storeReadOnly {
-            storageRecoveryCard
-        } else if let error = topics.lastError {
-            errorBanner(error)
-        }
+        // 告警已收起到顶栏单个图标：这里只保留进行中的进度和必要的空态/恢复入口。
         if status == .organizing {
             organizingCard
-        }
-        if case .failed(let message) = status {
-            failureCard(message, hasOldSnapshot: snapshot != nil && snapshot?.isStale == false)
         }
 
         if let snapshot {
             if snapshot.isStale {
-                staleCard
+                emptyCard(
+                    title: "话题内容已过期",
+                    detail: "这一天的转写内容有更新（新增、删除或重新转写），旧话题与待办已收起以避免引用错误的原话。",
+                    showsOrganize: canOrganize && status != .organizing
+                )
             } else {
-                if !snapshot.completenessNotes.isEmpty {
-                    noticeCard(snapshot.completenessNotes.joined(separator: "\n"))
-                }
-                if !snapshot.reviewNotes.isEmpty {
-                    noticeCard(snapshot.reviewNotes.joined(separator: "\n"))
-                }
-                if topics.hasPendingTranscription(on: selected) {
-                    noticeCard("这一天还有录音在等待转写，转写完成后会自动重新整理。")
-                }
-                if topics.hasFailedTranscription(on: selected) {
-                    noticeCard("这一天有录音转写失败，可在录音页重试；重试成功后会自动重新整理。")
-                }
-                if topics.hasPartialTranscription(on: selected) {
-                    noticeCard("有录音存在识别缺口（部分内容未转出文字），原话与话题可能不完整，可在录音页重试补转。")
-                }
-                snapshotSummary(snapshot, status: status)
-                if snapshot.topics.isEmpty {
+                let resolution = actionStore.resolution(for: selected, topics: snapshot.topics)
+                // 话题按时间从最新到最早展示（快照内部仍保持连续时间线顺序）。
+                let ordered = TopicTimelineOrder.newestFirst(snapshot.topics)
+                if ordered.isEmpty {
                     emptyCard(
                         title: "还没有整理出话题",
                         detail: "这一天的转写内容暂时无法归入任何话题，可以重新整理试试。",
                         showsOrganize: canOrganize && status != .organizing
                     )
                 } else {
-                    ForEach(snapshot.topics) { topic in
-                        topicCard(topic)
+                    if canOrganize, status != .organizing {
+                        organizeBar
                     }
+                    ForEach(ordered) { topic in
+                        topicCard(topic, resolution: resolution)
+                    }
+                }
+                if !resolution.unlinked.isEmpty {
+                    unlinkedSection(resolution.unlinked)
                 }
             }
         } else if status != .organizing, !isFailed(status) {
@@ -260,6 +605,33 @@ struct TopicTimelineView: View {
                     showsOrganize: false
                 )
             }
+        } else if isFailed(status), snapshot == nil, let message = topics.error(on: selected) {
+            emptyCard(
+                title: "本次整理没有完成",
+                detail: message,
+                showsOrganize: canOrganize
+            )
+        }
+    }
+
+    private var organizeBar: some View {
+        HStack {
+            Text("整理完成 · 可回听、分享语音或导出文字稿")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Button {
+                Task { await topics.organize(day: selected) }
+            } label: {
+                Label("重新整理", systemImage: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Theme.accent.opacity(0.10), in: Capsule())
+                    .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("重新整理话题")
         }
     }
 
@@ -269,7 +641,7 @@ struct TopicTimelineView: View {
         let partial = topics.hasPartialTranscription(on: selected)
         var details: [String] = []
         if !TopicModelProvider.isAvailable {
-            details.append("本机语义模型暂不可用（\(unavailableMessage)）。转写内容与回听仍可用；在设置下载本机 Qwen3-4B 模型（或开启 Apple 智能）后会自动整理成话题。")
+            details.append("本机语义模型暂不可用（\(unavailableMessage)）。转写内容与回听仍可用；可在录音页右上角进入设置，下载本机 Qwen3-4B 模型（不依赖 Apple 智能）后会自动整理成话题。")
         } else if partial {
             details.append("部分转写存在识别缺口，可先整理已有内容，缺口句仍可在原话中核对。")
         } else {
@@ -318,88 +690,6 @@ struct TopicTimelineView: View {
         .background(Theme.pending.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    /// 本机语义模型未就绪且有可整理原话时的引导卡：直接在话题页下载 Qwen3-4B（不依赖 Apple Intelligence）。
-    @ViewBuilder
-    private var localModelCard: some View {
-        if !topics.isDemoMode, !TopicModelProvider.isAvailable, !topics.sentences(on: selected).isEmpty {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                    Text("本机语义模型尚未就绪")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Theme.ink)
-                }
-                Text(localModelDetail)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                localModelControl
-            }
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-    }
-
-    private var localModelDetail: String {
-        switch localModel.state {
-        case .notDownloaded:
-            return "已转写的原话还在。下载 \(LocalTopicModelSpec.displayName)（\(LocalTopicModelSpec.approximateSizeText)）后，不依赖 Apple Intelligence 也能在本机按话题整理，下载一次后可离线使用。"
-        case .downloading(let progress):
-            return "正在下载 \(Int((min(1, max(0, progress)) * 100).rounded()))% · 请保持 Athos 在前台，完成后会自动开始整理。"
-        case .loading:
-            return "正在载入模型…"
-        case .failed(let reason):
-            return "上次未能就绪：\(reason)"
-        case .ready:
-            return ""
-        }
-    }
-
-    @ViewBuilder
-    private var localModelControl: some View {
-        switch localModel.state {
-        case .notDownloaded:
-            Button {
-                localModel.downloadModel()
-            } label: {
-                Label("下载本机模型（\(LocalTopicModelSpec.approximateSizeText)）", systemImage: "arrow.down.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Theme.accent, in: Capsule())
-                    .foregroundStyle(.white)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("下载本机语义模型")
-        case .downloading(let progress):
-            ProgressView(value: min(1, max(0, progress)))
-                .tint(Theme.accent)
-        case .loading:
-            ProgressView()
-                .tint(Theme.accent)
-        case .failed:
-            Button {
-                localModel.retry()
-            } label: {
-                Label("重试", systemImage: "arrow.clockwise.circle.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Theme.accent, in: Capsule())
-                    .foregroundStyle(.white)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("重试本机语义模型")
-        case .ready:
-            EmptyView()
-        }
-    }
-
     /// 只有真实数据、存储可写且模型可用时才显示整理入口（R11）。
     private var canOrganize: Bool {
         !topics.isDemoMode && !topics.storeReadOnly && TopicModelProvider.isAvailable
@@ -408,59 +698,6 @@ struct TopicTimelineView: View {
     private func isFailed(_ status: TopicStore.DayStatus) -> Bool {
         if case .failed = status { return true }
         return false
-    }
-
-    private func noticeCard(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "info.circle")
-                .font(.system(size: 11, weight: .semibold))
-                .padding(.top, 1)
-            Text(message)
-                .font(.system(size: 12))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(Theme.accent.opacity(0.9))
-        .padding(10)
-        .background(Theme.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func errorBanner(_ message: String) -> some View {        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 11))
-                .padding(.top, 2)
-            Text(message)
-                .font(.system(size: 12, weight: .medium))
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(Theme.pending)
-        .padding(10)
-        .background(Theme.pending.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-
-    private func snapshotSummary(_ snapshot: TopicDaySnapshot, status: TopicStore.DayStatus) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            let parts = summaryParts(snapshot)
-            Text(parts)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(Theme.ink.opacity(0.78))
-            Spacer(minLength: 4)
-            if status != .organizing, canOrganize {
-                Button {
-                    Task { await topics.organize(day: selected) }
-                } label: {
-                    Label(snapshot.topics.isEmpty ? "整理话题" : "重新整理", systemImage: "sparkles")
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(Theme.accent.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Theme.accent)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(snapshot.topics.isEmpty ? "整理话题" : "重新整理话题")
-            }
-        }
     }
 
     private var organizingCard: some View {
@@ -485,76 +722,6 @@ struct TopicTimelineView: View {
         .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("正在整理话题")
-    }
-
-    private func failureCard(_ message: String, hasOldSnapshot: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
-                Text("本次整理没有完成")
-                    .font(.system(size: 13, weight: .semibold))
-            }
-            .foregroundStyle(Theme.pending)
-            Text(message)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if hasOldSnapshot {
-                Text("下面显示的是上一次成功保存的内容，可能已与最新转写不一致。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.tertiary)
-            }
-            if canOrganize {
-                Button {
-                    Task { await topics.organize(day: selected) }
-                } label: {
-                    Text("重试整理")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Theme.pending.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Theme.pending)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.pending.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    }
-
-    /// 转写变化后旧 digest 已不可信：隐藏旧摘要与待办，只保留重新整理入口。
-    private var staleCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 12, weight: .semibold))
-                Text("话题已过期")
-                    .font(.system(size: 13, weight: .semibold))
-            }
-            .foregroundStyle(Theme.pending)
-            Text("这一天的转写内容有更新（新增、删除或重新转写），旧话题与待办已隐藏，避免引用错误的原话。请重新整理。")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if canOrganize {
-                Button {
-                    Task { await topics.organize(day: selected) }
-                } label: {
-                    Label("重新整理", systemImage: "sparkles")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Theme.pending.opacity(0.14), in: Capsule())
-                        .foregroundStyle(Theme.pending)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.pending.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func emptyCard(title: String, detail: String, showsOrganize: Bool) -> some View {
@@ -588,8 +755,13 @@ struct TopicTimelineView: View {
 
     // MARK: - 话题卡片
 
-    private func topicCard(_ topic: TopicDisplayItem) -> some View {
+    private var canEditActions: Bool {
+        (!topics.isDemoMode || topics.allowsIsolatedDemoWrites) && !actionStore.storeReadOnly
+    }
+
+    private func topicCard(_ topic: TopicDisplayItem, resolution: ActionDayResolution) -> some View {
         let isExpanded = expanded.contains(topic.id)
+        let actionItems = resolution.itemsByTopic[topic.id] ?? []
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Text(timeRangeText(topic))
@@ -612,33 +784,52 @@ struct TopicTimelineView: View {
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if topic.showsActionSection {
-                actionSection(topic)
+            quickActions(topic)
+
+            if !actionItems.isEmpty || canEditActions {
+                actionSection(topic, items: actionItems)
             }
 
             Divider().opacity(0.6)
 
-            Button {
-                if isExpanded {
-                    expanded.remove(topic.id)
-                } else {
-                    expanded.insert(topic.id)
+            HStack(spacing: 8) {
+                Button {
+                    if isExpanded {
+                        expanded.remove(topic.id)
+                    } else {
+                        expanded.insert(topic.id)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("\(topic.sentences.count) 句原话")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer(minLength: 0)
+                        Text(isExpanded ? "收起" : "展开")
+                            .font(.system(size: 12))
+                    }
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("\(topic.sentences.count) 句原话")
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer(minLength: 0)
-                    Text(isExpanded ? "收起" : "查看原话与回听")
-                        .font(.system(size: 12))
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "收起原话" : "展开原话")
+
+                if isExpanded, !topic.sentences.isEmpty {
+                    Button {
+                        openShare(topic: topic, selection: Set(topic.sentences.map(\.id)))
+                    } label: {
+                        Text("多选分享")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Theme.accent.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("多选句子分享语音")
                 }
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(isExpanded ? "收起原话" : "展开原话")
 
             if isExpanded {
                 sentenceList(topic)
@@ -653,56 +844,321 @@ struct TopicTimelineView: View {
         )
     }
 
-    /// 只有话题里确实有待办项时才会调用。
-    private func actionSection(_ topic: TopicDisplayItem) -> some View {
+    /// 折叠状态可直接使用的核心能力入口：回听话题、分享这个话题对应的语音切片、导出文字稿。
+    private func quickActions(_ topic: TopicDisplayItem) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if topic.sentences.contains(where: { !$0.text.isEmpty }) {
+                    let isPlayingTopic = playingTopicID == topic.id && playback.isPlaying
+                    Button {
+                        if isPlayingTopic {
+                            playback.stop()
+                            playingTopicID = nil
+                        } else {
+                            playTopic(topic)
+                        }
+                    } label: {
+                        Label(isPlayingTopic ? "停止回听" : "回听话题",
+                              systemImage: isPlayingTopic ? "stop.fill" : "play.circle")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Theme.accent.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("按顺序回听整个话题")
+                    .accessibilityHint("按话题内句子的媒体时间区间依次播放，不包含未选内容")
+                }
+                if !topic.sentences.isEmpty {
+                    Button {
+                        openTopicShare(topic)
+                    } label: {
+                        Label("分享语音", systemImage: "waveform.badge.mic")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Theme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("分享这个话题对应的语音切片")
+                    .accessibilityHint("把整个话题的原话录音拼成一个语音片段，可试听、分享或存储到文件")
+
+                    Button {
+                        openTranscript(topic)
+                    } label: {
+                        Label("分享文字稿", systemImage: "doc.text")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.ink.opacity(0.85))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Theme.ink.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("预览并分享这个话题的文字稿")
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .scrollClipDisabled()
+    }
+
+    private func actionSection(_ topic: TopicDisplayItem, items: [ResolvedActionItem]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 5) {
                 Image(systemName: "checklist")
                     .font(.system(size: 11, weight: .semibold))
-                Text("待办 \(topic.actionItems.count) 项")
+                Text(items.isEmpty ? "待办" : "待办 \(items.count) 项")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 0)
+                if canEditActions {
+                    Button {
+                        openNewAction(topic)
+                    } label: {
+                        Label("新增待办", systemImage: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Theme.pending.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.pending)
+                    .accessibilityLabel("新增待办")
+                }
             }
             .foregroundStyle(Theme.pending)
 
-            ForEach(topic.actionItems) { item in
-                HStack(alignment: .top, spacing: 8) {
-                    Circle()
-                        .strokeBorder(Theme.pending, lineWidth: 1.5)
-                        .frame(width: 14, height: 14)
-                        .padding(.top, 2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.text)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        if let deadline = item.deadlineText?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !deadline.isEmpty {
-                            Text("期限：\(deadline)")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Theme.pending)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
+            ForEach(items) { item in
+                actionRow(topic, item: item)
+            }
+
+            if actionStore.storeReadOnly {
+                Text(actionStore.lastError ?? "待办编辑记录当前只读，暂时无法修改。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.pending)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(10)
         .background(Theme.pending.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("待办 \(topic.actionItems.count) 项")
+        .accessibilityLabel("待办 \(items.count) 项")
+    }
+
+    private func actionRow(_ topic: TopicDisplayItem, item: ResolvedActionItem) -> some View {
+        let record = item.localID.flatMap { outbox.activeRecord(forSourceAction: $0) }
+        return HStack(alignment: .top, spacing: 8) {
+            Circle()
+                .strokeBorder(Theme.pending, lineWidth: 1.5)
+                .frame(width: 14, height: 14)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.text)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 5) {
+                    if let deadline = item.deadlineText, !deadline.isEmpty {
+                        Text("期限：\(deadline)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.pending)
+                    }
+                    if item.isEdited {
+                        actionTag("已修改", color: Theme.accent)
+                    }
+                    if item.isManual {
+                        actionTag("手动", color: Theme.done)
+                    }
+                    if item.needsRelink {
+                        actionTag("待重新关联", color: Theme.pending)
+                    }
+                }
+                if let record, let localID = item.localID, item.linkedCommitmentID == nil {
+                    Text(outbox.statusText(forSourceAction: localID) ?? "已加入 · 待同步")
+                        .font(.system(size: 11))
+                        .foregroundStyle(record.state == .failed ? Theme.pending : Theme.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+
+            if let linked = item.linkedCommitmentID {
+                Button {
+                    AppNavigation.shared.openPromises(commitmentID: linked, day: selected)
+                } label: {
+                    Label("已加入 · 查看承诺", systemImage: "checkmark.seal.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.done)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Theme.done.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("已加入承诺，查看")
+            } else if let localID = item.localID,
+                      let pendingRecord = outbox.activeRecord(forSourceAction: localID),
+                      pendingRecord.state != .failed {
+                // 队列有效状态统一决定保护：waiting/pending/needsRetry/needsLink 期间不提供编辑/删除（R2-04）
+                HStack(spacing: 6) {
+                    if pendingRecord.state == .pending {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(outbox.statusText(forSourceAction: localID) ?? "已加入 · 待同步")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.accent)
+                    Button("查看") {
+                        AppNavigation.shared.openPromises(day: selected, sourceActionID: localID)
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityLabel("查看已加入的本机承诺")
+                    // pending 超时/回执丢失时也提供手动核对重试（复用同一命令 ID，review P1-03）
+                    Button("重试") {
+                        outbox.retry(commandID: pendingRecord.commandID)
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .accessibilityLabel("重试加入承诺")
+                    if outbox.canCancel(commandID: pendingRecord.commandID) {
+                        Button("取消") {
+                            if !outbox.cancel(commandID: pendingRecord.commandID) {
+                                hint = outbox.lastError ?? "暂时无法取消加入，请稍后重试。"
+                            }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.pending)
+                        .accessibilityLabel("取消加入承诺")
+                    }
+                }
+            } else if canEditActions {
+                HStack(spacing: 6) {
+                    Button {
+                        openEditor(topic: topic, item: item)
+                    } label: {
+                        Text("编辑")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.ink.opacity(0.75))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Theme.ink.opacity(0.06), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("编辑待办")
+
+                    Button {
+                        joinAction(topicID: topic.id, item: item)
+                    } label: {
+                        Label("加入承诺", systemImage: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Theme.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("加入承诺")
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func actionTag(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.12), in: Capsule())
+    }
+
+    /// 重新整理后无法唯一匹配回新待办的编辑记录：仍展示，不丢用户修改。
+    private func unlinkedSection(_ items: [ResolvedActionItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 11, weight: .semibold))
+                Text("待重新关联的待办 \(items.count) 项")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(Theme.accent)
+
+            ForEach(items) { item in
+                let record = item.localID.flatMap { outbox.activeRecord(forSourceAction: $0) }
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.text)
+                            .font(.system(size: 13, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let record, let localID = item.localID, item.linkedCommitmentID == nil {
+                            HStack(spacing: 6) {
+                                Text(outbox.statusText(forSourceAction: localID) ?? "已加入 · 待同步")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(Theme.accent)
+                                if record.state == .pending || record.state == .waiting
+                                    || record.state == .needsRetry || record.state == .needsLink {
+                                    Button("重试") {
+                                        outbox.retry(commandID: record.commandID)
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.accent)
+                                    .buttonStyle(.plain)
+                                }
+                                if outbox.canCancel(commandID: record.commandID) {
+                                    Button("取消") {
+                                        if !outbox.cancel(commandID: record.commandID) {
+                                            hint = outbox.lastError ?? "暂时无法取消加入，请稍后重试。"
+                                        }
+                                    }
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(Theme.pending)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if let linked = item.linkedCommitmentID {
+                        Button("已加入 · 查看承诺") {
+                            AppNavigation.shared.openPromises(commitmentID: linked, day: selected)
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.done)
+                        .buttonStyle(.plain)
+                    } else if let localID = item.localID, !outbox.blocksSourceAction(localID), canEditActions {
+                        Button("编辑") {
+                            openEditor(topicID: item.topicID, topicTitle: "", item: item)
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.ink.opacity(0.75))
+                        .buttonStyle(.plain)
+                        Button("加入承诺") {
+                            joinAction(topicID: item.topicID, item: item, localIDHint: localID)
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.accent.opacity(0.07), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     private func sentenceList(_ topic: TopicDisplayItem) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach(topic.sentences) { sentence in
-                sentenceRow(sentence)
+                sentenceRow(sentence, topic: topic)
             }
         }
         .padding(.top, 2)
     }
 
-    private func sentenceRow(_ sentence: TranscriptSentence) -> some View {
+    private func sentenceRow(_ sentence: TranscriptSentence, topic: TopicDisplayItem) -> some View {
         let isPlaying = playingSentenceID == sentence.id && playback.isPlaying
         return Button {
             play(sentence)
@@ -741,12 +1197,26 @@ struct TopicTimelineView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(sentence.text)
-        .accessibilityHint(isPlaying ? "点按停止播放" : "点按回听这句原话")
+        .accessibilityHint(isPlaying ? "点按停止播放" : "点按回听这句原话，长按可分享这句语音")
+        .contextMenu {
+            Button {
+                openShare(topic: topic, selection: [sentence.id])
+            } label: {
+                Label("分享这句语音", systemImage: "square.and.arrow.up")
+            }
+            Button {
+                expanded.insert(topic.id)
+                openShare(topic: topic, selection: Set(topic.sentences.map(\.id)))
+            } label: {
+                Label("选择多句分享…", systemImage: "checklist")
+            }
+        }
     }
 
     // MARK: - 操作
 
     private func play(_ sentence: TranscriptSentence) {
+        playingTopicID = nil
         // R12：演示模式不访问真实录音库，直接禁用回听并说明原因
         if topics.isDemoMode {
             playingSentenceID = nil
@@ -772,22 +1242,294 @@ struct TopicTimelineView: View {
         }
     }
 
-    // MARK: - 文案
-
-    private func summaryParts(_ snapshot: TopicDaySnapshot) -> String {
-        var parts = ["\(snapshot.topicCount) 个话题"]
-        parts.append(snapshot.actionCount > 0 ? "\(snapshot.actionCount) 条待办" : "无待办")
-        if let range = snapshot.timeRange {
-            parts.append("\(clockText(range.lowerBound))–\(clockText(range.upperBound))")
+    /// 回听整个话题（review F14）：用裁剪规划器得到按媒体时间排列的区间序列，
+    /// 跨文件/跨区间按顺序连续播放，只播句子所属区间。
+    private func playTopic(_ topic: TopicDisplayItem) {
+        guard !topics.isDemoMode else {
+            hint = "演示数据没有独立录音文件，不能回听。"
+            return
         }
-        return parts.joined(separator: " · ")
+        let catalog = AudioClipExporter.catalog(items: AudioLibrary.shared.items)
+        let plan = AudioClipPlanner.makePlan(sentences: topic.sentences, sources: catalog.sources,
+                                             allowPartial: true)
+        let clips = plan.ranges.compactMap { range -> AudioPlayback.SequenceClip? in
+            guard let url = catalog.urls[range.segmentID] else { return nil }
+            return AudioPlayback.SequenceClip(id: range.segmentID, url: url,
+                                              start: range.startSeconds, end: range.endSeconds)
+        }
+        guard !clips.isEmpty else {
+            playingTopicID = nil
+            hint = plan.issues.first?.message ?? "这个话题没有可回听的语音。"
+            return
+        }
+        playingSentenceID = nil
+        if playback.playSequence(clips, sequenceID: topic.id) {
+            playingTopicID = topic.id
+        } else {
+            playingTopicID = nil
+            hint = playback.lastError ?? "这段录音暂时无法播放。"
+        }
     }
+
+    private func topicShareRequest(for topic: TopicDisplayItem, selection: Set<String>) -> AudioShareRequest {
+        let startedAt = topic.sentences.map(\.wallTime).min() ?? topic.startAt
+        return AudioShareRequest(
+            title: topic.title,
+            sentences: topic.sentences,
+            initialSelection: selection,
+            startedAt: startedAt,
+            isPartialTranscription: topics.hasPartialTranscription(on: selected)
+        )
+    }
+
+    private func openShare(topic: TopicDisplayItem, selection: Set<String>) {
+        guard !topics.isDemoMode else {
+            hint = "演示数据没有对应录音文件，不能分享语音。"
+            return
+        }
+        playback.stop()
+        playingSentenceID = nil
+        shareRequest = topicShareRequest(for: topic, selection: selection)
+    }
+
+    /// 分享整个话题对应的语音切片（一个话题一段语音，默认整段；面板内可再切换逐句挑选）。
+    private func openTopicShare(_ topic: TopicDisplayItem) {
+        guard !topics.isDemoMode || topics.allowsIsolatedDemoWrites else {
+            hint = "演示数据没有对应录音文件，不能分享语音。"
+            return
+        }
+        guard !topic.sentences.isEmpty else {
+            hint = "这个话题还没有可分享的原话。"
+            return
+        }
+        playback.stop()
+        playingSentenceID = nil
+        playingTopicID = nil
+        topicShareRequest = TopicShareRequest(
+            day: selected,
+            dayKey: TopicClipRules.dayKey(for: selected, calendar: calendar),
+            topic: topic,
+            isPartial: topics.hasPartialTranscription(on: selected)
+        )
+    }
+
+    /// 预览并分享话题文字稿（整理稿 / 原始转写可切换，支持复制、分享与导出 txt）。
+    /// 记录打开时的来源签名并提供最新状态解析闭包：预览期间来源变化会立即让旧稿失效（review R03）。
+    private func openTranscript(_ topic: TopicDisplayItem) {
+        guard !topic.sentences.isEmpty || !topic.summary.isEmpty else {
+            hint = "这个话题还没有可导出的文字内容。"
+            return
+        }
+        let capturedDay = selected
+        let topicID = topic.id
+        let resolution = actionStore.resolution(for: capturedDay, topics: [topic])
+        let actions = resolution.itemsByTopic[topic.id] ?? []
+        var notes = topics.completenessNotes(on: capturedDay)
+        if let review = topics.snapshot(for: capturedDay), !review.isStale {
+            notes.append(contentsOf: review.reviewNotes)
+        }
+        let partial = topics.hasPartialTranscription(on: capturedDay)
+        let sources = AudioClipExporter.catalog(items: AudioLibrary.shared.items).sources
+        let signature = TopicTranscriptSourceSignature.make(
+            topic: topic,
+            day: capturedDay,
+            actions: actions,
+            isPartial: partial,
+            notes: notes,
+            sources: sources,
+            calendar: calendar
+        )
+        transcriptPreview = TranscriptPreviewRequest(
+            initialTopic: topic,
+            day: capturedDay,
+            initialActions: actions,
+            initialIsPartial: partial,
+            notes: notes,
+            expectedSignature: signature,
+            resolve: {
+                guard let snapshot = TopicStore.shared.snapshot(for: capturedDay),
+                      !snapshot.isStale,
+                      TopicStore.shared.status(for: capturedDay) != .organizing,
+                      let current = snapshot.topics.first(where: { $0.id == topicID }) else {
+                    return nil
+                }
+                let currentResolution = ActionEditStore.shared.resolution(for: capturedDay, topics: [current])
+                let currentActions = currentResolution.itemsByTopic[current.id] ?? []
+                var currentNotes = TopicStore.shared.completenessNotes(on: capturedDay)
+                currentNotes.append(contentsOf: snapshot.reviewNotes)
+                return TranscriptPreviewSource(
+                    topic: current,
+                    actions: currentActions,
+                    isPartial: TopicStore.shared.hasPartialTranscription(on: capturedDay),
+                    notes: currentNotes,
+                    sources: AudioClipExporter.catalog(items: AudioLibrary.shared.items).sources
+                )
+            }
+        )
+    }
+
+    // MARK: - 待办编辑与加入承诺
+
+    private func openNewAction(_ topic: TopicDisplayItem) {
+        editorContext = TopicActionEditorSheet.Context(
+            day: selected,
+            dayKey: actionStore.dayKey(selected),
+            topicID: topic.id,
+            topicTitle: topic.title,
+            originalAction: nil,
+            record: nil,
+            initialText: "",
+            initialDeadline: "",
+            initialDue: nil
+        )
+    }
+
+    private func openEditor(topic: TopicDisplayItem, item: ResolvedActionItem) {
+        let dayKey = actionStore.dayKey(selected)
+        if let localID = item.localID, let record = actionStore.record(localID: localID) {
+            editorContext = TopicActionEditorSheet.Context(
+                day: selected, dayKey: dayKey,
+                topicID: record.sourceTopicID ?? topic.id, topicTitle: topic.title,
+                originalAction: nil, record: record,
+                initialText: record.effectiveText,
+                initialDeadline: record.deadlineText ?? "",
+                initialDue: record.due
+            )
+            return
+        }
+        guard let sourceID = item.sourceActionID else { return }
+        let action = TopicActionItem(
+            id: sourceID,
+            text: item.originalText ?? item.text,
+            evidenceSentenceIDs: item.evidenceSentenceIDs,
+            deadlineText: item.deadlineText
+        )
+        guard let record = actionStore.ensureRecord(dayKey: dayKey, topicID: topic.id, action: action) else {
+            hint = actionStore.lastError ?? "无法保存这条待办"
+            return
+        }
+        editorContext = TopicActionEditorSheet.Context(
+            day: selected, dayKey: dayKey,
+            topicID: topic.id, topicTitle: topic.title,
+            originalAction: action, record: record,
+            initialText: record.effectiveText,
+            initialDeadline: record.deadlineText ?? "",
+            initialDue: record.due
+        )
+    }
+
+    private func openEditor(topicID: String, topicTitle: String, item: ResolvedActionItem) {
+        guard let localID = item.localID, let record = actionStore.record(localID: localID) else { return }
+        editorContext = TopicActionEditorSheet.Context(
+            day: selected, dayKey: actionStore.dayKey(selected),
+            topicID: record.sourceTopicID ?? topicID, topicTitle: topicTitle,
+            originalAction: nil, record: record,
+            initialText: record.effectiveText,
+            initialDeadline: record.deadlineText ?? "",
+            initialDue: record.due
+        )
+    }
+
+    private func joinAction(topicID: String, item: ResolvedActionItem, localIDHint: UUID? = nil) {
+        guard !topics.isDemoMode || topics.allowsIsolatedDemoWrites else {
+            hint = "演示数据不会加入承诺。"
+            return
+        }
+        let dayKey = actionStore.dayKey(selected)
+        let localID: UUID
+        if let hintID = localIDHint ?? item.localID,
+           actionStore.activeRecord(forSourceAction: hintID) != nil {
+            localID = hintID
+        } else if let created = actionStore.ensureRecord(
+            dayKey: dayKey,
+            topicID: topicID,
+            action: TopicActionItem(
+                id: item.sourceActionID ?? item.id,
+                text: item.originalText ?? item.text,
+                evidenceSentenceIDs: item.evidenceSentenceIDs,
+                deadlineText: item.deadlineText
+            )
+        ) {
+            localID = created.id
+        } else {
+            hint = actionStore.lastError ?? "无法保存这条待办"
+            return
+        }
+        submitJoin(topicID: topicID, localID: localID)
+    }
+
+    /// 把用户确认的待办正文交给持久命令队列；手表确认落账后才在待办上显示「已加入・查看承诺」。
+    private func submitJoin(topicID: String?, localID: UUID) {
+        guard let record = actionStore.record(localID: localID), !record.isDeleted else {
+            hint = "这条待办已不存在。"
+            return
+        }
+        guard record.linkedCommitmentID == nil else { return }
+        // 本地落盘即完成加入：不弹阻塞提示，不要求手表在线；由命令队列在条件满足时自动同步。
+        if outbox.blocksSourceAction(record.id) {
+            if let active = outbox.activeRecord(forSourceAction: record.id), active.state != .failed {
+                showToast(outbox.joinFeedback(forSourceAction: record.id)?.message ?? "已加入承诺，正在同步")
+            }
+            return
+        }
+        if let active = outbox.activeRecord(forSourceAction: record.id), active.state != .failed {
+            showToast(outbox.joinFeedback(forSourceAction: record.id)?.message ?? "已加入承诺，正在同步")
+            return
+        }
+        if record.pendingCommandID != nil {
+            // 队列已丢失或命令已失效：清掉残留的等待标记，允许重新发起创建
+            _ = actionStore.setPending(localID: record.id, commandID: nil)
+        }
+        let text = record.effectiveText
+        guard !text.isEmpty else {
+            hint = "待办内容为空。"
+            return
+        }
+        var due = record.due
+        // review R05：用户明确清除过截止时间后，不得再从原话日期提示自动回填。
+        if due == nil, record.dueCleared != true, let deadline = record.deadlineText, !deadline.isEmpty {
+            // 相对日期以待办所属录音日（而不是今天）为参考，避免历史录音的「明天」被解析到未来（review F21）
+            let reference = calendar.date(bySettingHour: 12, minute: 0, second: 0, of: selected) ?? selected
+            due = ChineseDueParser().parse(deadline, reference: reference)?.date
+        }
+        let submitted = outbox.submitCreate(
+            sourceActionID: record.id,
+            text: text,
+            due: due,
+            dayKey: selected,
+            editVersion: record.editVersion
+        )
+        guard submitted != nil else {
+            hint = outbox.lastError ?? "无法加入承诺，请稍后重试。"
+            return
+        }
+        // 成功即给出非阻塞反馈；反馈文案完全由队列真实状态生成（未绑定账本不会提示自动同步，review R06）。
+        if let feedback = outbox.joinFeedback(forSourceAction: record.id) {
+            if feedback.isFailure {
+                hint = feedback.message
+            } else {
+                showToast(feedback.message)
+            }
+        } else {
+            showToast("已加入承诺，仅保存在本机")
+        }
+    }
+
+    // MARK: - 文案
 
     private func dayTitle(_ day: Date) -> String {
         let formatter = DateFormatter()
         formatter.calendar = calendar
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "M月d日 EEEE"
+        return formatter.string(from: day)
+    }
+
+    private func yearMonthText(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "yyyy年M月"
         return formatter.string(from: day)
     }
 

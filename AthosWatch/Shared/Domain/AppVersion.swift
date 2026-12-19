@@ -23,12 +23,10 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-18 09时 该小时第一版：切 Tab 卡顿修复——AudioLibrary.reload() 按文件/sidecar 大小与
-    /// 修改时间缓存元数据与摘要，内容未变不再发布 items；视图 onAppear 不再清空重扫；
-    /// TopicStore.focus 调度异步化并缓存已确认新鲜的日期；界面简化——设置入口只在话题页、
-    /// 提示合并为一张同步状态卡、移除 24 小时活动柱与重复的长期记忆/版本号提示，
-    /// 长期记忆并入复盘「全部记忆」；录音详情新增「分享语音」临时副本导出分享）
-    public static let current = "0900261218"
+    /// （2026-12-18 11时第四版：产品体验优化——本机优先加入承诺投影、话题告警收起与问题中心/运行日志、
+    /// 每日漫画 2.0（最多 4 格、重要内容整合与灵动视觉）、按话题语音切片与整理稿分享、日期密度条与月历热力、
+    /// 设置集中到录音页入口）
+    public static let current = "0807261219"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

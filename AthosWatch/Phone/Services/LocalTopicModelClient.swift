@@ -602,7 +602,7 @@ final class LocalTopicModelStore: ObservableObject {
                 try await self.ensureLoaded()
             } catch {
                 // ensureLoaded 已把失败原因写进 state；这里只记日志
-                LinkLog.write("语义模型：下载/载入失败 \(error.localizedDescription)")
+                LinkLog.write("语义模型：下载/载入失败 \(DiagnosticLogParser.errorCode(error))")
             }
             self.downloadTask = nil
         }
@@ -622,7 +622,7 @@ final class LocalTopicModelStore: ObservableObject {
             do {
                 try await self.ensureLoaded()
             } catch {
-                LinkLog.write("语义模型：重试载入失败 \(error.localizedDescription)")
+                LinkLog.write("语义模型：重试载入失败 \(DiagnosticLogParser.errorCode(error))")
             }
             self.downloadTask = nil
         }
@@ -651,7 +651,7 @@ final class LocalTopicModelStore: ObservableObject {
                 LinkLog.write("语义模型：已删除本地模型权重")
             } catch {
                 self?.state = .failed("删除本地模型失败：\(error.localizedDescription)")
-                LinkLog.write("语义模型：删除失败 \(error.localizedDescription)")
+                LinkLog.write("语义模型：删除失败 \(DiagnosticLogParser.errorCode(error))")
             }
         }
     }

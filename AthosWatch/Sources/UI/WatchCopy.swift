@@ -29,10 +29,10 @@ enum WatchCopy {
 
     // MARK: 导航
     static let promises = "答应了什么"
-    static let review = "本周复盘"
+    static let review = "每日漫画"
     static let syncAndLibrary = "同步与录音"
     static let promisesSubtitle = "记录对话，整理承诺"
-    static let reviewSubtitle = "看看这周的习惯"
+    static let reviewSubtitle = "每天一张，从对话画出来"
     static let library = "手表上的录音"
     static let promiseDetail = "承诺详情"
     static let segmentDetail = "录音详情"
@@ -72,10 +72,13 @@ enum WatchCopy {
     static let feedbackCompleted = "已完成"
     static let feedbackRemoved = "已移除"
 
-    // MARK: 复盘
-    static let reviewEmptyTitle = "本周还没有记到明确承诺"
-    static let reviewEmptyMessage = "下次记录对话后，再来看看。"
-    static let reviewFooterView = "在 iPhone 上查看完整复盘"
+    // MARK: 复盘（每日漫画引导）
+    /// 手表端不生成漫画，也不展示任何统计数字：只引导到 iPhone 上查看当天漫画。
+    static let reviewGuideTitle = "每日一张漫画"
+    static let reviewGuideMessage = "在 iPhone 的 Athos 里，每一天的录音会画成一张漫画。"
+    static let reviewGuideFooter = "手表上没有统计数字，也不做排名。"
+    /// 手机「加入承诺」手动创建出来的承诺，在手表上标注来源。
+    static let manualBadge = "手动加入"
 
     // MARK: 同步与录音
     static let syncNow = "立即同步"

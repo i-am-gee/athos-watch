@@ -169,6 +169,30 @@ public enum TopicDigestError: Error, Equatable {
     case outputBudgetExceeded(String)
 }
 
+extension TopicDigestError {
+    /// 日志安全错误分类：只输出枚举分类名，绝不包含正文、原话或模型输出片段（review R04）。
+    public var logCode: String {
+        switch self {
+        case .emptyTopics: return "emptyTopics"
+        case .emptySentenceIDs: return "emptySentenceIDs"
+        case .emptyTitle: return "emptyTitle"
+        case .emptySummary: return "emptySummary"
+        case .unknownSentence: return "unknownSentence"
+        case .duplicateSentence: return "duplicateSentence"
+        case .unknownIgnoredSentence: return "unknownIgnoredSentence"
+        case .uncoveredSentences: return "uncoveredSentences"
+        case .nonContiguousTopic: return "nonContiguousTopic"
+        case .actionWithoutEvidence: return "actionWithoutEvidence"
+        case .actionUnknownEvidence: return "actionUnknownEvidence"
+        case .actionEvidenceOutsideTopic: return "actionEvidenceOutsideTopic"
+        case .actionEmptyText: return "actionEmptyText"
+        case .actionUnsupportedEvidence: return "actionUnsupportedEvidence"
+        case .summaryUnsupportedToken: return "summaryUnsupportedToken"
+        case .outputBudgetExceeded: return "outputBudgetExceeded"
+        }
+    }
+}
+
 /// 模型草稿的语义证据保护（R13）。
 ///
 /// 确定性规则，宁可拦下让模型重试，也不把否定/未确定/已完成/对方的话变成待办，
@@ -1628,6 +1652,14 @@ public enum TopicDigestPrompt {
 public enum TopicDigestParseError: Error, Equatable {
     case invalidUTF8
     case invalidJSON(String)
+
+    /// 日志安全分类名（不包含模型输出片段，review R04）。
+    public var logCode: String {
+        switch self {
+        case .invalidUTF8: return "invalidUTF8"
+        case .invalidJSON: return "invalidJSON"
+        }
+    }
 }
 
 /// 统一语义模型接口：端侧 Foundation Models、Qwen3-4B/MLX 或显式授权的云端
@@ -1939,8 +1971,7 @@ public enum TopicDigestService {
                 lastError = .parsing(error)
                 feedback = "上一次的标签不符合要求：请为这 \(window.count) 句按顺序各给一个标签（\"K\" 保留 / \"I\" 忽略），标签数量必须等于句子数"
                 #if DEBUG
-                let sample = raw.prefix(160).replacingOccurrences(of: "\n", with: "⏎")
-                LinkLog.write("话题：原话标记输出不符（\(raw.count) 字，\(error)）开头：\(sample)")
+                LinkLog.write("话题：原话标记输出不符（\(raw.count) 字，分类 \(error.logCode)）")
                 #endif
             } catch let error as TopicDigestError {
                 lastError = .validation(error)
@@ -2219,15 +2250,14 @@ public enum TopicDigestService {
                 lastError = .parsing(error)
                 feedback = "输出不是符合要求的 JSON：请只输出包含 title、summary、actionItems 的 JSON 对象"
                 #if DEBUG
-                let sample = raw.prefix(200).replacingOccurrences(of: "\n", with: "⏎")
-                LinkLog.write("话题：\(subject)内容无法解析（\(raw.count) 字，\(error)）开头：\(sample)")
+                LinkLog.write("话题：\(subject)内容无法解析（\(raw.count) 字，分类 \(error.logCode)）")
                 #endif
             } catch let error as TopicDigestError {
                 lastError = .validation(error)
                 let message = describe(error, shortID: { shortID(for: $0, in: group) })
                 feedback = message
                 #if DEBUG
-                LinkLog.write("话题：\(subject)内容未通过校验（\(raw.count) 字）：\(message)")
+                LinkLog.write("话题：\(subject)内容未通过校验（\(raw.count) 字，分类 \(error.logCode)）")
                 #endif
                 // 待办证据不成立（原话存在但不支持这条待办）由降级路径确定性修复或略去，
                 // 整段重试几乎不会改出合格待办，只会再空耗一次 25–30 秒的模型调用；
@@ -2368,14 +2398,13 @@ public enum TopicDigestService {
                 lastError = .parsing(error)
                 feedback = "输出不是符合要求的 JSON：请只输出包含 title、summary 的 JSON 对象"
                 #if DEBUG
-                let sample = raw.prefix(160).replacingOccurrences(of: "\n", with: "⏎")
-                LinkLog.write("话题：第 \(ordinal) 个话题汇总无法解析（\(raw.count) 字）：\(sample)")
+                LinkLog.write("话题：第 \(ordinal) 个话题汇总无法解析（\(raw.count) 字，分类 \(error.logCode)）")
                 #endif
             } catch let error as TopicDigestError {
                 lastError = .validation(error)
                 feedback = describe(error)
                 #if DEBUG
-                LinkLog.write("话题：第 \(ordinal) 个话题汇总未通过校验：\(feedback ?? "")")
+                LinkLog.write("话题：第 \(ordinal) 个话题汇总未通过校验（分类 \(error.logCode)）")
                 #endif
                 if attempt >= min(2, maxAttempts) { break }
             }
@@ -2590,9 +2619,9 @@ public enum TopicDigestService {
                 droppedActions += 1
                 continue
             }
-            if let problem = TopicEvidenceGuard.actionEvidenceProblem(
+            if TopicEvidenceGuard.actionEvidenceProblem(
                 text: text, deadlineText: deadline, evidence: evidence
-            ) {
+            ) != nil {
                 // 先尝试保住这条待办：去掉无原话依据的期限 → 或按原话分句修正正文
                 var fixed = false
                 if deadline != nil,
@@ -2610,7 +2639,7 @@ public enum TopicDigestService {
                 if !fixed {
                     droppedActions += 1
                     #if DEBUG
-                    LinkLog.write("话题：\(label)略去待办「\(text)」：\(problem)")
+                    LinkLog.write("话题：\(label)略去 1 条待办（证据校验未通过）")
                     #endif
                     continue
                 }

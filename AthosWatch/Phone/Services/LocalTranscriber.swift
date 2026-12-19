@@ -183,7 +183,7 @@ enum LocalTranscriber {
                 }
             } catch {
                 failures.append("WhisperKit：\(error.localizedDescription)")
-                LinkLog.write("手机：WhisperKit 本机转写不可用/失败 → \(error.localizedDescription)，改用 Apple 端侧识别")
+                LinkLog.write("手机：WhisperKit 本机转写不可用/失败 → \(DiagnosticLogParser.errorCode(error))，改用 Apple 端侧识别")
             }
         }
 
@@ -247,7 +247,7 @@ enum LocalTranscriber {
                 }
             } catch {
                 failures.append("SpeechAnalyzer：\(error.localizedDescription)")
-                LinkLog.write("手机：SpeechAnalyzer 不可用/失败 → \(error.localizedDescription)，改走分窗识别")
+                LinkLog.write("手机：SpeechAnalyzer 不可用/失败 → \(DiagnosticLogParser.errorCode(error))，改走分窗识别")
             }
         }
 
@@ -275,7 +275,7 @@ enum LocalTranscriber {
             return bestOutcome(Outcome(sentences: sentences, engine: result.engine, audit: audit), whisperCandidate)
         } catch {
             if let whisperCandidate {
-                LinkLog.write("手机：Apple 分窗识别失败（\(error.localizedDescription)），保留 WhisperKit 候选结果")
+                LinkLog.write("手机：Apple 分窗识别失败（\(DiagnosticLogParser.errorCode(error))），保留 WhisperKit 候选结果")
                 return whisperCandidate
             }
             let detail = (failures + [error.localizedDescription]).joined(separator: "；")

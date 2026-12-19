@@ -104,6 +104,46 @@ struct CommandReceipt: Codable, Equatable {
     let commandID: UUID
     let commitmentID: UUID
     let outcome: Outcome
+    /// 创建命令已存在时指向实际承诺（如同来源/同动作的已有承诺，手机据此关联而不是重复创建）。
+    var resolvedCommitmentID: UUID? = nil
+    /// 拒绝/失效的具体原因，如 `ledgerChanged`、`sourceConflict`、`similarExisting`。
+    var reasonCode: String? = nil
+}
+
+/// 协议能力标识（P5 创建承诺）：旧手表无法解码未知 `LinkCommand.Action`，
+/// 所以手机只有看到快照里明确声明支持 `create` 才发创建命令。
+enum LinkCapability {
+    static let currentProtocolVersion = 2
+    static let create = "create"
+    static let drop = "drop"
+    static let complete = "complete"
+
+    static let watchSupportedActions = [drop, complete, create]
+}
+
+/// 手机 → 手表：创建一条手动加入的承诺（来自话题待办）。
+/// 不携带音频、整段转写或完整 digest，只带用户确认过的正文、可选截止时间与来源引用。
+struct CreateCommitmentPayload: Codable, Equatable {
+    struct Evidence: Codable, Equatable {
+        let segmentID: String
+        let revision: Int?
+        let mediaStart: Double
+        let mediaDuration: Double
+        let textFingerprint: String?
+    }
+
+    /// 待办在手机端的稳定本地 ID（UUID 字符串形式见 ActionOverlay；这里用 UUID 保证去重身份）。
+    let sourceActionID: UUID
+    /// 用户确认/编辑后的正文
+    let action: String
+    /// 用户确认的截止日期（不是解析猜测）
+    let due: Date?
+    /// 待办所属录音日期
+    let sourceDay: Date
+    /// 创建时待办编辑版本
+    let sourceEditVersion: Int
+    /// 可选来源引用（仅用于回听，不伪造原话）
+    var evidence: [Evidence]? = nil
 }
 
 /// 手表端账本的完整快照。手机拿到它就能画出和手表一模一样的首页。
@@ -128,6 +168,12 @@ struct LedgerSnapshot: Codable {
     var acknowledgedCommandIDs: [UUID]?
     /// 每条已处理指令的明确结果（手机据此给出准确反馈）。
     var commandReceipts: [CommandReceipt]?
+    /// 手表当前支持的命令动作（能力协商；旧端为空/缺失视为不支持 create）。
+    var supportedCommandActions: [String]?
+    /// 账本协议版本（旧端为 nil）。
+    var commandProtocolVersion: Int?
+    /// 账本当前是否可写（只读保护时为 false；旧端 nil 视为未知/支持旧动作）。
+    var ledgerWritable: Bool?
 
     init(
         commitments: [Commitment],
@@ -139,7 +185,10 @@ struct LedgerSnapshot: Codable {
         ledgerID: UUID? = nil,
         acknowledgedCommandID: UUID? = nil,
         acknowledgedCommandIDs: [UUID]? = nil,
-        commandReceipts: [CommandReceipt]? = nil
+        commandReceipts: [CommandReceipt]? = nil,
+        supportedCommandActions: [String]? = nil,
+        commandProtocolVersion: Int? = nil,
+        ledgerWritable: Bool? = nil
     ) {
         self.commitments = commitments
         self.utterances = utterances
@@ -151,6 +200,9 @@ struct LedgerSnapshot: Codable {
         self.acknowledgedCommandID = acknowledgedCommandID
         self.acknowledgedCommandIDs = acknowledgedCommandIDs
         self.commandReceipts = commandReceipts
+        self.supportedCommandActions = supportedCommandActions
+        self.commandProtocolVersion = commandProtocolVersion
+        self.ledgerWritable = ledgerWritable
     }
 }
 
@@ -210,6 +262,40 @@ enum SnapshotApplyDecision: Equatable {
     case ignore
 }
 
+/// 手机端能力刷新独立游标（review R3-05）：能力状态不能只跟随业务快照游标，
+/// 必须按账本身份 + 提交序号 + 生成时间单调推进，避免同序号多次刷新乱序回退。
+struct CapabilityCursor: Equatable {
+    var ledgerID: UUID
+    var sequence: Int?
+    var generatedAt: Date
+}
+
+/// 能力快照是否可接受的纯规则（review R3-05）：
+/// - 仅现代快照（带 ledgerID）、非退役账本、同账本实例；
+/// - 序号更大接受；同序号要求生成时间不早于游标；无序号只允许在无序号游标上按时间单调推进。
+enum CapabilityRefreshGate {
+    static func accepts(
+        snapshot: LedgerSnapshot,
+        cursor: CapabilityCursor?,
+        retiredLedgerIDs: Set<UUID> = []
+    ) -> Bool {
+        guard let ledger = snapshot.ledgerID, !retiredLedgerIDs.contains(ledger) else { return false }
+        guard let cursor else { return true }
+        guard cursor.ledgerID == ledger else { return false }
+        if let incoming = snapshot.ledgerSequence {
+            if let last = cursor.sequence {
+                if incoming < last { return false }
+                if incoming == last { return snapshot.generatedAt >= cursor.generatedAt }
+                return true
+            }
+            return snapshot.generatedAt >= cursor.generatedAt
+        }
+        // 已建立提交序号游标后，不带序号的旧协议快照不能刷新能力。
+        guard cursor.sequence == nil else { return false }
+        return snapshot.generatedAt >= cursor.generatedAt
+    }
+}
+
 /// 手机快照入口的纯决策（P1-07 / P0-R05 / P0-R06）：序列、账本实例、旧协议与指令回执。
 enum SnapshotApplyGate {
 
@@ -222,13 +308,14 @@ enum SnapshotApplyGate {
 
     static func acknowledgedPendingIDs(
         snapshot: LedgerSnapshot,
-        pending: [PendingCommand]
+        pending: [PendingCommand],
+        extraCommandIDs: [UUID] = []
     ) -> Set<UUID> {
         var acknowledged = Set<UUID>()
         if let single = snapshot.acknowledgedCommandID { acknowledged.insert(single) }
         if let list = snapshot.acknowledgedCommandIDs { acknowledged.formUnion(list) }
         if let receipts = snapshot.commandReceipts { acknowledged.formUnion(receipts.map(\.commandID)) }
-        let pendingIDs = Set(pending.map(\.commandID))
+        let pendingIDs = Set(pending.map(\.commandID)).union(extraCommandIDs)
         return acknowledged.intersection(pendingIDs)
     }
 
@@ -236,13 +323,38 @@ enum SnapshotApplyGate {
         snapshot.commandReceipts?.last { $0.commandID == commandID }
     }
 
+    /// 同账本同序号、生成时间不早于业务游标的快照允许进入能力刷新分支，
+    /// 但不替换业务账本、不推进/回退游标（review R2-02）。
+    /// 低序号、旧协议、已退役/未知账本实例一律不允许刷新能力。
+    /// 注意：这只是业务游标前置门控；同序号连续刷新之间的乱序回退由
+    /// `CommandOutbox` 持有的独立 `CapabilityCursor` + `CapabilityRefreshGate` 最终拒绝（review R3-05）。
+    static func allowsCapabilityRefresh(snapshot: LedgerSnapshot, cursor: SnapshotCursor) -> Bool {
+        guard let ledgerID = snapshot.ledgerID,
+              cursor.lastLedgerID == ledgerID,
+              !cursor.retiredLedgerIDs.contains(ledgerID) else { return false }
+        if let sequence = snapshot.ledgerSequence {
+            guard let lastSequence = cursor.lastSequence, sequence == lastSequence else {
+                return false
+            }
+        } else if cursor.lastSequence != nil {
+            // 现代账本已建立序号游标后，不带序号的旧协议快照不得刷新能力。
+            return false
+        }
+        guard let lastGenerated = cursor.lastGeneratedAt else { return true }
+        return snapshot.generatedAt >= lastGenerated
+    }
+
+    /// `extraCommandIDs` 为手机持久创建队列中仍等待回执的命令（review P1-01）：
+    /// 手表拒绝/只读/保存失败/关联已有承诺这些回执不增加账本序号，也必须让同序号快照进入回执消费分支。
     static func decide(
         snapshot: LedgerSnapshot,
         cursor: SnapshotCursor,
         pending: [PendingCommand],
-        hasLedger: Bool = true
+        hasLedger: Bool = true,
+        extraCommandIDs: [UUID] = []
     ) -> SnapshotApplyDecision {
-        let hasAck = !acknowledgedPendingIDs(snapshot: snapshot, pending: pending).isEmpty
+        let hasAck = !acknowledgedPendingIDs(snapshot: snapshot, pending: pending,
+                                            extraCommandIDs: extraCommandIDs).isEmpty
 
         guard let ledgerID = snapshot.ledgerID else {
             // 旧协议快照：已有新账本游标时绝不覆盖现代账本，只允许处理回执（P0-R06 场景三）。
@@ -334,6 +446,8 @@ struct LinkCommand: Codable {
         case confirm
         case drop
         case complete
+        /// 手机端从话题待办手动加入承诺（需要手表快照声明支持 create 才发送）。
+        case create
     }
 
     let action: Action
@@ -345,6 +459,12 @@ struct LinkCommand: Codable {
     var expectedBusinessVersion: Int?
     /// 操作幂等标识（客户端生成，用于回执精确对应）
     var commandID: UUID?
+    /// 创建命令限定的目标账本实例（换表/重装后旧命令不得自动写入新账本）。
+    var targetLedgerID: UUID?
+    /// 创建承诺的载荷（action == .create 时必填）。
+    var createPayload: CreateCommitmentPayload?
+    /// 命令使用的协议版本标识（旧端省略）。
+    var protocolVersion: Int?
 
     init(
         action: Action,
@@ -352,7 +472,10 @@ struct LinkCommand: Codable {
         at: Date,
         expectedUpdatedAt: Date? = nil,
         expectedBusinessVersion: Int? = nil,
-        commandID: UUID? = nil
+        commandID: UUID? = nil,
+        targetLedgerID: UUID? = nil,
+        createPayload: CreateCommitmentPayload? = nil,
+        protocolVersion: Int? = nil
     ) {
         self.action = action
         self.commitmentID = commitmentID
@@ -360,6 +483,9 @@ struct LinkCommand: Codable {
         self.expectedUpdatedAt = expectedUpdatedAt
         self.expectedBusinessVersion = expectedBusinessVersion
         self.commandID = commandID
+        self.targetLedgerID = targetLedgerID
+        self.createPayload = createPayload
+        self.protocolVersion = protocolVersion
     }
 }
 

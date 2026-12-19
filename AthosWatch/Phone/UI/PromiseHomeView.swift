@@ -1,37 +1,51 @@
+import Combine
 import AVFoundation
 import SwiftUI
 
-/// 首页：我答应了什么——按天的「时光」时间线（v2.2.6，按参考稿重做）。
+/// 首页：我答应了什么——按天分组的承诺瀑布流。
 ///
-/// 顶部「时光」+ 大号日期 + 星期 / 年月 + 一周数字条 + 24 小时录音活动柱；
-/// 下面是「当日事件」：左侧时间列（开始时刻、结束时刻、分类标签），
-/// 右侧带图标的承诺卡片。点卡片展开原话时间线与确认 / 完成操作。
-///
-/// 默认只显示选中那一天，所以跨天还没结束的承诺收在今天的页面底部
-/// 「还没结束」里，点一条跳回它被说下的那天并展开。
+/// - 默认加载最近 7 天（有承诺的日期），下滑到末尾每次再加载 7 天更早日期；
+/// - 顶部右上角把「本机已加入 / 待处理（未绑定手表时的本机记录）」折叠成一个带条数的图标，
+///   点开才是明细，让首屏主要内容留给承诺本身；
+/// - 单条承诺沿用可展开卡片（点开看原话时间线与确认 / 完成操作）。
 struct PromiseHomeView: View {
 
     @EnvironmentObject private var store: PromiseStore
     @ObservedObject private var library = AudioLibrary.shared
     @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var outbox = CommandOutbox.shared
 
-    @State private var selected: Date = Calendar.current.startOfDay(for: Date())
-    @State private var filter: EventFilter = .all
+    @State private var filter: EventFilter = .active
+    @State private var visibleDayCount = DayFeedPaging.defaultPageSize
     @State private var hint: String?
+    @State private var showLocalSheet = false
+    /// 顶部日期条默认折叠；点按才展开月历（review R03，与录音页同款交互）。
+    @State private var showCalendar = false
+    @State private var month = Calendar.current.startOfDay(for: Date())
+    @State private var selectedDay = Calendar.current.startOfDay(for: Date())
+    @State private var emptyNoticeDay: Date?
+    /// 分组结果缓存：仅在筛选/账本/记忆时段变化时重建，界面其他状态刷新不再全量分组排序（review R11）。
+    @State private var feedCache: FeedCache?
+
+    private struct FeedCache {
+        let filter: EventFilter
+        let commitments: [Commitment]
+        let startHour: Int
+        let endHour: Int
+        let groups: DayFeedGroups<Commitment>
+    }
 
     private enum EventFilter: String, CaseIterable {
-        case all = "全部"
         case active = "进行中"
-        case closed = "已完成"
+        case done = "已完成"
+        /// 全部记忆：所有记下过的承诺（含历史归档状态）。
+        case memory = "全部记忆"
 
-        /// 所有筛选共用同一口径：只显示本人有效承诺（进行中 / 已完成）。
-        /// 待确认归档、对方请求、已移除、已被取代都不进入默认列表。
         func matches(_ commitment: Commitment) -> Bool {
-            guard commitment.promisor.isMe else { return false }
             switch self {
-            case .all: return commitment.status == .active || commitment.status == .done
             case .active: return commitment.status == .active
-            case .closed: return commitment.status == .done
+            case .done: return commitment.status == .done
+            case .memory: return true
             }
         }
     }
@@ -51,17 +65,80 @@ struct PromiseHomeView: View {
         return calendar
     }
 
+    /// 当前筛选下参与列表的承诺。
+    private var filteredCommitments: [Commitment] {
+        switch filter {
+        case .active:
+            return validCommitments.filter { $0.status == .active && inMemoryRange($0.createdAt) }
+        case .done:
+            return validCommitments.filter { $0.status == .done && inMemoryRange($0.createdAt) }
+        case .memory:
+            return store.ledger.commitments
+        }
+    }
+
+    /// 按天分组，天从新到旧；天内沿用时间正序（一天的先后经过）。
+    private var feed: DayFeedGroups<Commitment> {
+        if let cache = feedCache,
+           cache.filter == filter,
+           cache.commitments == store.ledger.commitments,
+           cache.startHour == settings.memoryRange.startHour,
+           cache.endHour == settings.memoryRange.endHour {
+            return cache.groups
+        }
+        return makeFeed()
+    }
+
+    private func makeFeed() -> DayFeedGroups<Commitment> {
+        DayFeedPaging.group(
+            filteredCommitments,
+            calendar: calendar,
+            date: { $0.createdAt },
+            sorted: { $0.createdAt < $1.createdAt }
+        )
+    }
+
+    private func refreshFeedCache() {
+        feedCache = FeedCache(
+            filter: filter,
+            commitments: store.ledger.commitments,
+            startHour: settings.memoryRange.startHour,
+            endHour: settings.memoryRange.endHour,
+            groups: makeFeed()
+        )
+    }
+
+    /// 本机加入记录统一展示口径（含被正式承诺去重隐藏的待修复记录，review R13 复核）。
+    private var localDisplay: LocalCommitmentDisplay {
+        LocalCommitmentProjectionBuilder.display(
+            records: outbox.projectionSnapshots(),
+            officialCommitmentIDs: Set(store.ledger.commitments.map(\.id))
+        )
+    }
+
+    /// 右上角图标徽标：与弹层实际展示的记录总数完全一致。
+    private var localProjectionCount: Int { localDisplay.totalCount }
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     topBar
-                    header
-                    weekStrip
-                    eventsSection
-                    if isToday {
-                        leftoverSection
+                    dateHeader(proxy: proxy)
+                    if showCalendar {
+                        MonthCalendar(
+                            month: $month,
+                            selected: $selectedDay,
+                            marked: Set(feed.days.map { calendar.startOfDay(for: $0.day) }),
+                            calendar: calendar,
+                            onSelect: { day in focusDay(day, proxy: proxy) }
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
+                    if let notice = emptyNoticeDay, !hasDays(on: notice) {
+                        emptyDayNotice(notice)
+                    }
+                    feedContent
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 6)
@@ -72,23 +149,12 @@ struct PromiseHomeView: View {
                 LinearGradient(colors: [Theme.sky, Theme.page], startPoint: .top, endPoint: .bottom)
                     .ignoresSafeArea()
             }
-            .onAppear {
-                #if DEBUG
-                // 验收用：模拟器没有点击接口，加 -selectPreviousDay 直接看前一天。
-                if ProcessInfo.processInfo.arguments.contains("-selectPreviousDay"),
-                   let yesterday = calendar.date(byAdding: .day, value: -1, to: selected) {
-                    selected = calendar.startOfDay(for: yesterday)
-                }
-                // 验收用：开场滚到当日事件。
-                if ProcessInfo.processInfo.arguments.contains("-scrollToEvents") {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 700_000_000)
-                        withAnimation(nil) { proxy.scrollTo("events", anchor: .top) }
-                    }
-                }
-                #endif
+            .sheet(isPresented: $showLocalSheet) {
+                LocalCommitmentsSheet(
+                    officialCommitmentIDs: Set(store.ledger.commitments.map(\.id))
+                )
             }
-            .alert("无法播放", isPresented: Binding(
+            .alert("提示", isPresented: Binding(
                 get: { hint != nil },
                 set: { if !$0 { hint = nil } }
             )) {
@@ -96,151 +162,354 @@ struct PromiseHomeView: View {
             } message: {
                 Text(hint ?? "")
             }
+            .onAppear {
+                refreshFeedCache()
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("-showLocalSheet") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        showLocalSheet = true
+                    }
+                }
+                if ProcessInfo.processInfo.arguments.contains("-openPromiseCalendar") {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 400_000_000)
+                        withAnimation(.snappy(duration: 0.2)) { showCalendar = true }
+                    }
+                }
+                if let pickIndex = ProcessInfo.processInfo.arguments.firstIndex(of: "-promisePickDay"),
+                   pickIndex + 1 < ProcessInfo.processInfo.arguments.count,
+                   let dayNumber = Int(ProcessInfo.processInfo.arguments[pickIndex + 1]) {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 500_000_000)
+                        var comps = calendar.dateComponents([.year, .month], from: Date())
+                        comps.day = dayNumber
+                        if let picked = calendar.date(from: comps) {
+                            focusDay(picked, proxy: proxy)
+                        }
+                    }
+                }
+                // 验收用：模拟器没有点击接口，加 -selectPreviousDay 直接定位到前一天。
+                if ProcessInfo.processInfo.arguments.contains("-selectPreviousDay"),
+                   let yesterday = calendar.date(byAdding: .day, value: -1, to: Date()) {
+                    let target = calendar.startOfDay(for: yesterday)
+                    if let needed = DayFeedPaging.limitToInclude(
+                        day: target,
+                        in: feed.days.map(\.day),
+                        calendar: calendar
+                    ) {
+                        visibleDayCount = max(visibleDayCount, needed)
+                    }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        withAnimation(nil) { proxy.scrollTo(calendar.startOfDay(for: target), anchor: .top) }
+                    }
+                }
+                #endif
+                if let route = AppNavigation.shared.route {
+                    handleNavigation(route, proxy: proxy)
+                }
+            }
+            .onReceive(AppNavigation.shared.$route.compactMap { $0 }) { route in
+                handleNavigation(route, proxy: proxy)
+            }
+            .onChange(of: store.ledger.commitments) { _, _ in refreshFeedCache() }
+            .onChange(of: filter) { _, _ in refreshFeedCache() }
+            .onChange(of: settings.memoryRange.startHour) { _, _ in refreshFeedCache() }
+            .onChange(of: settings.memoryRange.endHour) { _, _ in refreshFeedCache() }
         }
     }
 
     // MARK: - 顶栏
 
     private var topBar: some View {
-        HStack(alignment: .center) {
-            Text("承诺")
+        HStack(spacing: 8) {
+            Text("答应了什么")
                 .font(.system(size: 26, weight: .bold))
                 .foregroundStyle(Theme.ink)
-            Spacer()
-        }
-    }
-
-    // MARK: - 日期
-
-    private var isToday: Bool { calendar.isDateInToday(selected) }
-
-    private var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Text(String(calendar.component(.day, from: selected)))
-                .font(.system(size: 68, weight: .regular, design: .serif))
-                .foregroundStyle(Theme.ink)
-                .monospacedDigit()
-                .fixedSize()
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(weekdayText(selected))
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
-                Text(monthText(selected))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-            }
-
             Spacer(minLength: 4)
+            filterMenu
+            localProjectionButton
+        }
+    }
 
-            if isToday {
-                Label("今天", systemImage: "calendar")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.accent)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Theme.accent.opacity(0.12), in: Capsule())
-            } else {
+    private var filterMenu: some View {
+        Menu {
+            ForEach(EventFilter.allCases, id: \.self) { option in
                 Button {
-                    select(calendar.startOfDay(for: Date()))
+                    filter = option
+                    visibleDayCount = DayFeedPaging.defaultPageSize
+                    showCalendar = false
+                    emptyNoticeDay = nil
                 } label: {
-                    Label("今天", systemImage: "arrow.uturn.backward")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Theme.accent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(Theme.accent.opacity(0.10), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.top, 2)
-    }
-
-    private func weekdayText(_ day: Date) -> String {
-        let names = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"]
-        let weekday = calendar.component(.weekday, from: day)
-        return names[((weekday - 1) % 7 + 7) % 7]
-    }
-
-    private func monthText(_ day: Date) -> String {
-        let parts = calendar.dateComponents([.year, .month], from: day)
-        return "\(parts.year ?? 0)年\(parts.month ?? 0)月"
-    }
-
-    // MARK: - 一周数字条
-
-    private var weekStrip: some View {
-        let days = Timeline.weekDays(containing: selected, calendar: calendar)
-        return HStack(spacing: 0) {
-            weekArrow(systemName: "chevron.left", offset: -7, label: "上一周")
-            ForEach(days, id: \.self) { day in
-                dayChip(day)
-            }
-            weekArrow(systemName: "chevron.right", offset: 7, label: "下一周")
-        }
-    }
-
-    private func weekArrow(systemName: String, offset: Int, label: String) -> some View {
-        Button {
-            guard let moved = calendar.date(byAdding: .day, value: offset, to: selected) else { return }
-            select(calendar.startOfDay(for: moved))
-        } label: {
-            Image(systemName: systemName)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .frame(width: 20, height: 40)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-    }
-
-    private func dayChip(_ day: Date) -> some View {
-        let isSelected = calendar.isDate(day, inSameDayAs: selected)
-        let isFuture = day > calendar.startOfDay(for: Date())
-        let hasContent = dayHasContent(day)
-        return Button {
-            select(calendar.startOfDay(for: day))
-        } label: {
-            VStack(spacing: 3) {
-                Text(String(calendar.component(.day, from: day)))
-                    .font(.system(size: 15, weight: isSelected ? .bold : .medium, design: .rounded))
-                    .foregroundStyle(isSelected ? Color.white : (isFuture ? Color.secondary.opacity(0.7) : Theme.ink.opacity(0.82)))
-                    .monospacedDigit()
-                    .frame(width: 32, height: 32)
-                    .background {
-                        if isSelected {
-                            Circle().fill(Theme.accent)
-                        }
+                    if filter == option {
+                        Label(option.rawValue, systemImage: "checkmark")
+                    } else {
+                        Text(option.rawValue)
                     }
-                Circle()
-                    .fill(hasContent ? (isSelected ? Theme.accent : Theme.bar) : Color.clear)
-                    .frame(width: 4, height: 4)
+                }
             }
-            .frame(maxWidth: .infinity)
+        } label: {
+            HStack(spacing: 3) {
+                Text(filter.rawValue)
+                    .font(.system(size: 12, weight: .semibold))
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
+            .foregroundStyle(Theme.ink.opacity(0.78))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Theme.card.opacity(0.9), in: Capsule())
+        }
+        .accessibilityLabel("筛选承诺：\(filter.rawValue)")
+    }
+
+    /// 未绑定手表 / 本机已加入信息折叠为右上角一个带条数的图标。
+    private var localProjectionButton: some View {
+        let count = localProjectionCount
+        return Button {
+            showLocalSheet = true
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "applewatch")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(count > 0 ? Theme.accent : Theme.ink.opacity(0.5))
+                    .frame(width: 36, height: 32)
+                    .background(Theme.card.opacity(0.9), in: Capsule())
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4)
+                        .frame(minWidth: 15, minHeight: 15)
+                        .background(Theme.pending, in: Capsule())
+                        .offset(x: 5, y: -4)
+                }
+            }
+            .frame(width: 44, height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(shortDayText(day))\(hasContent ? "，有记录" : "")\(isSelected ? "，已选中" : "")")
+        .accessibilityLabel(count > 0
+            ? "本机已加入与待处理共 \(count) 条，点按查看"
+            : "查看本机已加入与待处理记录，当前 0 条")
+        .accessibilityHint("本机已加入、等待手表绑定或需要处理的加入记录")
     }
 
-    private func shortDayText(_ day: Date) -> String {
-        let parts = calendar.dateComponents([.month, .day], from: day)
-        return "\(parts.month ?? 0)月\(parts.day ?? 0)日"
+    // MARK: - 折叠日期条与月历
+
+    private var selectedDaySummary: String {
+        dayTitle(selectedDay)
     }
 
-    private func select(_ day: Date) {
-        withAnimation(.snappy(duration: 0.22)) {
-            selected = calendar.startOfDay(for: day)
+    /// 折叠后的紧凑日期条：只占一行，点按展开/收起月历。
+    private func dateHeader(proxy: ScrollViewProxy) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.2)) { showCalendar.toggle() }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                Text(selectedDaySummary)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(showCalendar ? "收起" : "选择日期")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Theme.accent)
+                Image(systemName: showCalendar ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(selectedDaySummary)，\(showCalendar ? "收起日历" : "展开日历选择日期")")
+    }
+
+    private func emptyDayNotice(_ day: Date) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.pending)
+            Text("\(dayTitle(day))没有承诺记录")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.ink)
+            Spacer(minLength: 4)
+            Button("关闭") { emptyNoticeDay = nil }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+                .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Theme.pending.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func hasDays(on day: Date) -> Bool {
+        feed.days.contains { calendar.isDate($0.day, inSameDayAs: day) }
+    }
+
+    /// 从月历/路由定位到某天：折叠日历、按页补齐并滚动；没有承诺则给出提示。
+    private func focusDay(_ day: Date, proxy: ScrollViewProxy) {
+        let target = calendar.startOfDay(for: day)
+        selectedDay = target
+        month = target
+        withAnimation(.snappy(duration: 0.2)) { showCalendar = false }
+        let groups = feed
+        if let index = groups.index(of: target, calendar: calendar) {
+            emptyNoticeDay = nil
+            if let needed = DayFeedPaging.limitToInclude(
+                day: target,
+                in: groups.days.map(\.day),
+                calendar: calendar,
+                minimum: visibleDayCount
+            ), needed > visibleDayCount {
+                visibleDayCount = max(visibleDayCount, needed)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 90_000_000)
+                withAnimation(nil) { proxy.scrollTo(groups.days[index].day, anchor: .top) }
+            }
+        } else {
+            emptyNoticeDay = target
         }
     }
 
-    private func dayHasContent(_ day: Date) -> Bool {
-        if visibleRecordingCount(on: day) > 0 { return true }
-        return !Timeline.commitments(on: day, from: validCommitments, calendar: calendar)
-            .filter { inMemoryRange($0.createdAt) }
-            .isEmpty
+    // MARK: - 瀑布流内容
+
+    @ViewBuilder
+    private var feedContent: some View {
+        let data = feed
+        if data.isEmpty {
+            emptyCard
+            Text("暂无承诺记录")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+        } else {
+            let visible = data.visibleDays(limit: visibleDayCount)
+            LazyVStack(alignment: .leading, spacing: 16) {
+                ForEach(visible) { group in
+                    dayGroup(day: group.day, items: group.items)
+                }
+                feedFooter(totalDays: data.totalDays)
+            }
+        }
+    }
+
+    private func dayGroup(day: Date, items: [Commitment]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(dayTitle(day))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                Spacer(minLength: 4)
+                Text("\(items.count) 条承诺")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 2)
+
+            LazyVStack(spacing: 10) {
+                ForEach(items) { commitment in
+                    Group {
+                        if filter == .memory, Self.isArchivedStatus(commitment.status) {
+                            MemoryArchiveRow(commitment: commitment)
+                        } else {
+                            PromiseEventRow(commitment: commitment)
+                        }
+                    }
+                    .id(commitment.id)
+                }
+            }
+        }
+        .id(day)
+    }
+
+    /// 底部提示：还有更早日期时自动追加 7 天；到底后提示已展示全部。
+    @ViewBuilder
+    private func feedFooter(totalDays: Int) -> some View {
+        if visibleDayCount < totalDays {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("正在加载更早的承诺…")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .onAppear {
+                visibleDayCount = DayFeedPaging.nextLimit(current: visibleDayCount, totalDays: totalDays)
+            }
+        } else {
+            Text("没有更早的承诺了 · 已显示全部 \(totalDays) 天")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .accessibilityLabel("没有更早的承诺了，已显示全部 \(totalDays) 天")
+        }
+    }
+
+    private var emptyCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(emptyTitle)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.ink)
+            Text(emptyDetail)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
+    }
+
+    private var emptyTitle: String {
+        switch filter {
+        case .active: return "还没有进行中的承诺"
+        case .done: return "还没有已完成的承诺"
+        case .memory: return "还没有记下任何承诺"
+        }
+    }
+
+    private var emptyDetail: String {
+        switch filter {
+        case .active:
+            return "手表录音转写完、识别出你要答应的事，或在话题页点「加入承诺」后，会出现在这里。"
+        case .done:
+            return "把进行中的承诺标记完成后，会按日期归档到这里。"
+        case .memory:
+            return "手表录音转写完、识别出承诺后，会按日期出现在这里。"
+        }
+    }
+
+    /// 历史归档状态：全部记忆里改用归档行（review R12）。
+    static func isArchivedStatus(_ status: CommitmentStatus) -> Bool {
+        switch status {
+        case .needsConfirmation, .dropped, .superseded: return true
+        case .active, .done: return false
+        }
+    }
+
+    private func dayTitle(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = calendar
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 EEEE"
+        let date = formatter.string(from: day)
+        if calendar.isDateInToday(day) { return "今天 · \(date)" }
+        if calendar.isDateInYesterday(day) { return "昨天 · \(date)" }
+        return date
     }
 
     // MARK: - 记忆范围
@@ -254,197 +523,567 @@ struct PromiseHomeView: View {
         )
     }
 
-    private func visibleRecordingCount(on day: Date) -> Int {
-        if store.isDemoMode {
-            return store.demoRecordings.filter {
-                calendar.isDate($0.startedAt, inSameDayAs: day) && inMemoryRange($0.startedAt)
-            }.count
+    // MARK: - 跨 Tab 路由
+
+    /// 跨 Tab 路由：按承诺日期加载到对应天并滚动；本机加入记录直接展开右上角明细。
+    private func handleNavigation(_ route: AppNavigation.Route, proxy: ScrollViewProxy) {
+        guard route.tab == 1 else { return }
+
+        if route.opensLocalCommitments {
+            showLocalSheet = true
+            AppNavigation.shared.consume(route.id)
+            return
         }
-        return library.items.filter {
-            calendar.isDate($0.startedAt, inSameDayAs: day) && inMemoryRange($0.startedAt)
-        }.count
-    }
 
-    // MARK: - 当日事件
-
-    private var allDayCommitments: [Commitment] {
-        Timeline.commitments(on: selected, from: validCommitments, calendar: calendar)
-            .filter { inMemoryRange($0.createdAt) }
-    }
-
-    private var eventsSection: some View {
-        let items = allDayCommitments.filter { filter.matches($0) }
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                    .fill(Theme.accent)
-                    .frame(width: 3, height: 15)
-                Text("当日承诺")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-                Spacer(minLength: 4)
-
-                Menu {
-                    ForEach(EventFilter.allCases, id: \.self) { option in
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) { filter = option }
-                        } label: {
-                            if filter == option {
-                                Label(option.rawValue, systemImage: "checkmark")
-                            } else {
-                                Text(option.rawValue)
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text(filter.rawValue)
-                            .font(.system(size: 11, weight: .medium))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .foregroundStyle(Theme.ink.opacity(0.72))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(Theme.card.opacity(0.85), in: Capsule())
+        // 1) 具体承诺 ID 优先于日期；找不到时明确提示，不静默落入日期分支（review R12）。
+        if let commitmentID = route.commitmentID {
+            guard let commitment = store.ledger.commitments.first(where: { $0.id == commitmentID }) else {
+                store.expandedIDs.remove(commitmentID)
+                hint = "这条承诺已不在当前账本中（可能已删除或尚未同步到手机）。"
+                AppNavigation.shared.consume(route.id)
+                return
+            }
+            let preferred: EventFilter
+            switch commitment.status {
+            case .done: preferred = .done
+            case .active: preferred = .active
+            default: preferred = .memory
+            }
+            filter = preferred
+            visibleDayCount = DayFeedPaging.defaultPageSize
+            let targetDay = calendar.startOfDay(for: commitment.createdAt)
+            // 记忆时段或筛选可能排除该条；退到「全部记忆」保证目标一定能被渲染出来。
+            if !filteredCommitments.contains(where: { $0.id == commitmentID }) {
+                filter = .memory
+            }
+            selectedDay = targetDay
+            month = targetDay
+            showCalendar = false
+            emptyNoticeDay = nil
+            ensureLoaded(day: targetDay)
+            store.expandedIDs.insert(commitment.id)
+            AppNavigation.shared.consume(route.id)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                withAnimation(.snappy(duration: 0.25)) {
+                    proxy.scrollTo(commitmentID, anchor: .top)
                 }
             }
+            return
+        }
 
-            if items.isEmpty {
-                emptyEventsCard
-            } else {
-                VStack(spacing: 10) {
-                    ForEach(items) { commitment in
-                        PromiseEventRow(commitment: commitment)
-                    }
-                }
+        if let sourceActionID = route.sourceActionID {
+            let display = localDisplay
+            if display.active.contains(where: { $0.sourceActionID == sourceActionID })
+                || display.attention.contains(where: { $0.sourceActionID == sourceActionID })
+                || display.repairs.contains(where: { $0.sourceActionID == sourceActionID }) {
+                showLocalSheet = true
+                AppNavigation.shared.consume(route.id)
+                return
             }
         }
-        .id("events")
-    }
 
-    private var emptyEventsCard: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(emptyEventsTitle)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(Theme.ink)
-            Text(emptyEventsDetail)
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        // 2) 指定日期：当前筛选没有该日时回落到「全部记忆」；仍没有则提示后再消费路由。
+        if let day = route.day {
+            let target = calendar.startOfDay(for: day)
+            selectedDay = target
+            month = target
+            if !hasDays(on: target) {
+                filter = .memory
+                visibleDayCount = DayFeedPaging.defaultPageSize
+            }
+            if hasDays(on: target) {
+                showCalendar = false
+                emptyNoticeDay = nil
+                ensureLoaded(day: target)
+                AppNavigation.shared.consume(route.id)
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    withAnimation(nil) { proxy.scrollTo(target, anchor: .top) }
+                }
+                return
+            }
+            hint = "\(dayTitle(target))没有承诺记录。"
+            AppNavigation.shared.consume(route.id)
+            return
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
+
+        AppNavigation.shared.consume(route.id)
     }
 
-    private var emptyKind: PromiseDayEmptyKind {
-        let dayItems = library.items.filter {
-            calendar.isDate($0.startedAt, inSameDayAs: selected) && inMemoryRange($0.startedAt)
+    private func ensureLoaded(day: Date) {
+        let days = feed.days.map(\.day)
+        if let needed = DayFeedPaging.limitToInclude(
+            day: day,
+            in: days,
+            calendar: calendar,
+            minimum: visibleDayCount
+        ) {
+            visibleDayCount = max(visibleDayCount, needed)
         }
-        let demoRecordings = store.demoRecordings.filter {
-            calendar.isDate($0.startedAt, inSameDayAs: selected) && inMemoryRange($0.startedAt)
-        }
-        let pending = store.isDemoMode ? 0 : dayItems.filter { $0.status == .pending }.count
-        let partial = store.isDemoMode ? 0 : dayItems.filter { $0.status == .partial }.count
-        let complete = store.isDemoMode
-            ? demoRecordings.count
-            : dayItems.filter { $0.status == .transcribed }.count
-        let failed = store.isDemoMode ? 0 : dayItems.filter { $0.status == .failed }.count
-        return PromiseDayEmptyStatePolicy.kind(for: PromiseDayEmptyInput(
-            filterLabel: filter != .all && !allDayCommitments.isEmpty ? filter.rawValue : nil,
-            memoryRangeRestricted: settings.memoryRange != .allDay && allDayCommitments.isEmpty,
-            pendingAudio: pending,
-            partialAudio: partial,
-            completeAudio: complete,
-            failedAudio: failed
-        ))
+    }
+}
+
+// MARK: - 本机已加入 / 需要处理（右上角图标弹层）
+
+private struct LocalCommitmentsSheet: View {
+
+    let officialCommitmentIDs: Set<UUID>
+
+    @ObservedObject private var outbox = CommandOutbox.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var hint: String?
+
+    /// 弹层统一展示口径：活动 / 需要处理 / 待修复一次算出，条数与顶栏徽标同源。
+    private var display: LocalCommitmentDisplay {
+        LocalCommitmentProjectionBuilder.display(
+            records: outbox.projectionSnapshots(),
+            officialCommitmentIDs: officialCommitmentIDs
+        )
     }
 
-    private var emptyEventsTitle: String {
-        PromiseDayEmptyStatePolicy.title(for: emptyKind)
-    }
-
-    private var emptyEventsDetail: String {
-        PromiseDayEmptyStatePolicy.detail(for: emptyKind)
-    }
-
-    // MARK: - 还没完成（其他日子记下的）
-
-    private var leftoverSection: some View {
-        let others = store.mine
-            .filter { $0.createdAt < selected }
-        return Group {
-            if !others.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(Theme.ink.opacity(0.25))
-                            .frame(width: 3, height: 13)
-                        Text("还没完成")
-                            .font(.system(size: 16, weight: .bold))
+    var body: some View {
+        NavigationStack {
+            Group {
+                if display.totalCount == 0 {
+                    VStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 30))
+                            .foregroundStyle(Theme.accent)
+                        Text("没有本机待同步的加入记录")
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Theme.ink)
-                        Spacer()
+                        Text("在话题页点「加入承诺」后，手表未绑定时的记录会先保存在本机并显示在这里；绑定后会自动同步。")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    VStack(spacing: 0) {
-                        ForEach(Array(others.enumerated()), id: \.element.id) { index, commitment in
-                            Button {
-                                store.expandedIDs.insert(commitment.id)
-                                filter = .all
-                                select(calendar.startOfDay(for: commitment.createdAt))
-                            } label: {
-                                leftoverRow(commitment)
-                            }
-                            .buttonStyle(.plain)
-                            if index < others.count - 1 {
-                                Divider().opacity(0.45).padding(.leading, 32)
-                            }
+                    .padding(28)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            localSection
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
-                    .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .shadow(color: .black.opacity(0.05), radius: 8, x: 0, y: 3)
                 }
+            }
+            .background(Theme.page.ignoresSafeArea())
+            .navigationTitle("本机加入记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .alert("提示", isPresented: Binding(
+                get: { hint != nil },
+                set: { if !$0 { hint = nil } }
+            )) {
+                Button("知道了", role: .cancel) { hint = nil }
+            } message: {
+                Text(hint ?? "")
             }
         }
     }
 
-    private func leftoverRow(_ commitment: Commitment) -> some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(Theme.accent)
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(store.title(for: commitment))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
-                Text(leftoverSubline(commitment))
+    @ViewBuilder
+    private var localSection: some View {
+        let data = display
+        if !data.active.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionTitle("本机已加入", tint: Theme.accent, count: data.active.count)
+                Text(localSectionSubtitle)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 0) {
+                    ForEach(Array(data.active.enumerated()), id: \.element.id) { index, item in
+                        projectionRow(item)
+                        if index < data.active.count - 1 {
+                            Divider().opacity(0.45).padding(.leading, 14)
+                        }
+                    }
+                }
+                .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
-            Spacer(minLength: 4)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
+        }
+        if !data.attention.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionTitle("需要处理", tint: Theme.pending, count: data.attention.count)
+                Text("这些加入记录未完成同步或本机关联待修复；可重新加入、查看来源或清理已终止的记录。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 0) {
+                    ForEach(Array(data.attention.enumerated()), id: \.element.id) { index, item in
+                        attentionRow(item)
+                        if index < data.attention.count - 1 {
+                            Divider().opacity(0.45).padding(.leading, 14)
+                        }
+                    }
+                }
+                .background(Theme.pending.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.pending.opacity(0.18), lineWidth: 1)
+                )
+            }
+        }
+        let repairs = data.repairs
+        if !repairs.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionTitle("本机记录待修复", tint: Theme.warningYellow, count: repairs.count)
+                Text("这些承诺已同步到手表，但本机待办关联尚未写入；点「重试」补齐即可，不会重新发送承诺。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                VStack(spacing: 0) {
+                    ForEach(Array(repairs.enumerated()), id: \.element.id) { index, item in
+                        repairRow(item)
+                        if index < repairs.count - 1 {
+                            Divider().opacity(0.45).padding(.leading, 14)
+                        }
+                    }
+                }
+                .background(Theme.warningYellow.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(Theme.warningYellow.opacity(0.22), lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func repairRow(_ item: LocalCommitmentRepairItem) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "link.badge.plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.warningYellow)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.action)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(2)
+                    Text("已同步 · 本机记录待修复")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.warningYellow)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(repairMetaLine(item))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+            HStack(spacing: 8) {
+                smallAction("重试", tint: Theme.accent) {
+                    outbox.retry(commandID: item.commandID)
+                    if outbox.records.contains(where: { $0.commandID == item.commandID && $0.state == .needsLink }),
+                       let error = outbox.lastError {
+                        hint = error
+                    }
+                }
+                .accessibilityLabel("重试写入本机关联")
+                if item.sourceActionID != nil {
+                    smallAction("查看来源", tint: Theme.accent) {
+                        openRepairSource(item)
+                    }
+                    .accessibilityLabel("查看这条承诺的来源话题")
+                }
+                Spacer(minLength: 0)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .contentShape(Rectangle())
     }
 
-    private func leftoverSubline(_ commitment: Commitment) -> String {
-        let day = shortDayText(commitment.createdAt)
-        if let due = commitment.due {
-            return "\(day)记下 · 截止 \(DueText.relative(due))"
+    private func repairMetaLine(_ item: LocalCommitmentRepairItem) -> String {
+        var parts = ["来源 \(Self.shortDay(item.sourceDay))", "加入 \(Self.dayMinute(item.createdAt))"]
+        if let due = item.due {
+            parts.append("期限 \(DueText.relative(due))")
         }
-        return "\(day)记下 · 没定时间"
+        return parts.joined(separator: " · ")
     }
 
-    // MARK: - 版本号
+    private func openRepairSource(_ item: LocalCommitmentRepairItem) {
+        let record = item.sourceActionID.flatMap { outbox.actionStore.record(localID: $0) }
+        dismiss()
+        AppNavigation.shared.openTopics(day: item.sourceDay, topicID: record?.sourceTopicID)
+    }
 
+    private var localSectionSubtitle: String {
+        outbox.knownLedgerID == nil
+            ? "已直接加入承诺并保存在本机；首次绑定手表账本时需要你确认，绑定后再自动同步。正式记录到达后自动接替这里。"
+            : "已直接加入承诺并保存在本机；手表连接后自动同步到承诺账本，正式记录到达后自动接替这里。"
+    }
+
+    private func sectionTitle(_ title: String, tint: Color, count: Int) -> some View {
+        HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(tint)
+                .frame(width: 3, height: 15)
+            Text(title)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(Theme.ink)
+            Text("\(count)")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+
+    private func projectionRow(_ item: LocalCommitmentProjection) -> some View {
+        let record = outbox.records.first(where: { $0.commandID == item.commandID })
+        return HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.action)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(2)
+                HStack(spacing: 6) {
+                    if item.syncState == .syncing {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(item.statusText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(item.syncState == .failed ? Theme.pending : Theme.accent)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text(metaLine(item))
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            if let record {
+                if item.syncState == .needsLocalLink || (item.needsManualSyncAction && item.syncState != .failed) {
+                    Button {
+                        outbox.retry(commandID: record.commandID)
+                    } label: {
+                        Text("重试")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Theme.accent.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("重试同步这条本机承诺")
+                }
+                if outbox.canCancel(commandID: record.commandID) {
+                    Button {
+                        if !outbox.cancel(commandID: record.commandID) {
+                            hint = outbox.lastError ?? "暂时无法取消加入，请稍后重试。"
+                        }
+                    } label: {
+                        Text("取消")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.pending)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Theme.pending.opacity(0.10), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("取消加入承诺")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private func attentionRow(_ item: LocalCommitmentProjection) -> some View {
+        let record = outbox.records.first(where: { $0.commandID == item.commandID })
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Theme.pending)
+                    .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.action)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(2)
+                    Text(item.statusText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.pending)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(metaLine(item))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            if let record {
+                HStack(spacing: 8) {
+                    smallAction("查看来源", tint: Theme.accent) {
+                        openSource(item)
+                    }
+                    .accessibilityLabel("查看这条承诺的来源话题")
+                    smallAction("重新加入", tint: Theme.pending) {
+                        if !outbox.rejoin(commandID: record.commandID) {
+                            hint = outbox.lastError ?? "重新加入失败，请稍后重试。"
+                        }
+                    }
+                    .accessibilityLabel("重新加入这条承诺")
+                    smallAction("清理记录", tint: .secondary) {
+                        if !outbox.dismissFailed(commandID: record.commandID) {
+                            hint = outbox.lastError ?? "暂时无法清理这条记录。"
+                        }
+                    }
+                    .accessibilityLabel("清理这条已失败的加入记录")
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private func smallAction(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(tint.opacity(0.10), in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func metaLine(_ item: LocalCommitmentProjection) -> String {
+        var parts = ["来源 \(Self.shortDay(item.sourceDay))", "加入 \(Self.dayMinute(item.createdAt))"]
+        if let due = item.due {
+            parts.append("期限 \(DueText.relative(due))")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func openSource(_ item: LocalCommitmentProjection) {
+        let record = outbox.actionStore.record(localID: item.sourceActionID ?? item.id)
+        dismiss()
+        AppNavigation.shared.openTopics(day: item.sourceDay, topicID: record?.sourceTopicID)
+    }
+
+    private static func shortDay(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = .current
+        formatter.dateFormat = "M月d日"
+        return formatter.string(from: date)
+    }
+
+    private static func dayMinute(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = .current
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: date)
+    }
+}
+
+// MARK: - 全部记忆：按月归档的一行（保留原话入口）
+
+struct MemoryArchiveRow: View {
+    let commitment: Commitment
+
+    @EnvironmentObject private var store: PromiseStore
+    @State private var expanded = false
+
+    private var utterances: [Utterance] { store.utterances(for: commitment) }
+
+    private var category: EventCategory {
+        EventCategory.classify(commitment.action + " " + utterances.map(\.text).joined(separator: " "))
+    }
+
+    private var statusLabel: String {
+        commitment.status == .needsConfirmation ? "历史归档" : commitment.status.label
+    }
+
+    private var sourceText: String {
+        if commitment.isManual {
+            return utterances.isEmpty ? "手动加入 · 手动记录" : "手动加入 · \(utterances.count) 句原话"
+        }
+        return "\(utterances.count) 句原话"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                guard !utterances.isEmpty else { return }
+                withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+            } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Theme.categoryColor(category).opacity(0.14))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: category.symbol)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.categoryColor(category))
+                    }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(store.title(for: commitment))
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(commitment.status == .done ? .secondary : Theme.ink)
+                            .strikethrough(commitment.status == .done)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text("\(Self.dayText(commitment.createdAt)) · \(statusLabel) · \(sourceText)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    if !utterances.isEmpty {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(utterances) { utterance in
+                        HStack(alignment: .top, spacing: 6) {
+                            Text(DueText.stamp(utterance.recordedAt))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                            Text("「\(utterance.text)」")
+                                .font(.footnote)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.leading, 40)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private static func dayText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = .current
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: date)
+    }
 }
 
 // MARK: - 单条事件：左时间列 + 右卡片
@@ -662,12 +1301,17 @@ struct PromiseEventRow: View {
 
     private var badges: [(text: String, color: Color)] {
         var list: [(String, Color)] = []
+        if commitment.isManual {
+            list.append(("手动加入", Theme.accent))
+        }
         if store.isSyncing(commitment.id) {
             list.append(("正在同步", Theme.pending))
         }
         switch commitment.status {
         case .done: list.append(("已完成", .green))
-        case .needsConfirmation, .dropped, .superseded: break
+        case .needsConfirmation: list.append(("历史归档", Color.secondary))
+        case .dropped: list.append(("已放弃", Color.secondary))
+        case .superseded: list.append(("已被替代", Color.secondary))
         case .active: list.append(("进行中", Theme.accent))
         }
         if commitment.wasRescheduled {
@@ -712,14 +1356,11 @@ struct PromiseEventRow: View {
 
             Spacer(minLength: 0)
 
-            HStack(spacing: 3) {
-                ForEach(0..<min(utterances.count, 4), id: \.self) { _ in
-                    Circle().fill(Theme.accent.opacity(0.35)).frame(width: 4, height: 4)
-                }
-                Text("\(utterances.count) 句原话")
+            Text(utterances.isEmpty
+                 ? (commitment.isManual ? "手动记录" : "0 句原话")
+                 : "\(utterances.count) 句原话")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
-            }
         }
     }
 

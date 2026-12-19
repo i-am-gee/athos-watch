@@ -593,7 +593,7 @@ final class PhoneLink: NSObject, ObservableObject {
                 LinkLog.write("手机：\(descriptor.id) 转写异常前录音已被删除/替换，忽略本次失败")
                 return
             }
-            LinkLog.write("手机：转写失败 \(descriptor.id) → \(error.localizedDescription)")
+            LinkLog.write("手机：转写失败 \(descriptor.id) → \(DiagnosticLogParser.errorCode(error))")
             appendLog("转写失败：\(error.localizedDescription)")
             AudioLibrary.shared.markFailed(descriptor.id, reason: error.localizedDescription)
         }
@@ -648,7 +648,7 @@ final class PhoneLink: NSObject, ObservableObject {
                     LinkLog.write("手机：落地回执已确认 \(descriptor.id)")
                 }
             }, errorHandler: { error in
-                LinkLog.write("手机：落地回执未确认 → \(error.localizedDescription)，改排队")
+                LinkLog.write("手机：落地回执未确认 → \(DiagnosticLogParser.errorCode(error))，改排队")
                 Task { @MainActor in sendFallback() }
             })
         } else {
@@ -673,7 +673,7 @@ final class PhoneLink: NSObject, ObservableObject {
                     LinkLog.write("手机：回传已确认 \(identifier)")
                 }
             }, errorHandler: { error in
-                LinkLog.write("手机：回传未确认 → \(error.localizedDescription)，改排队")
+                LinkLog.write("手机：回传未确认 → \(DiagnosticLogParser.errorCode(error))，改排队")
                 WCSession.default.transferUserInfo(payload)
             })
         } else {
@@ -815,6 +815,13 @@ final class PhoneLink: NSObject, ObservableObject {
     /// 用 `transferUserInfo` 而不是 `sendMessage`：手表多半不在前台，
     /// `sendMessage` 在不可达时直接失败，这个动作却必须最终送达。
     func send(_ command: LinkCommand) {
+        #if DEBUG
+        // review R02：隔离演示绝不向真实手表下发任何命令。
+        if ProcessInfo.processInfo.arguments.contains("-isolatedDemo") {
+            LinkLog.write("手机：隔离演示已拦截下发 \(command.action.rawValue)")
+            return
+        }
+        #endif
         guard let payload = LinkPayload.envelope(command) else { return }
         WCSession.default.transferUserInfo(payload)
         LinkLog.write("手机：下发 \(command.action.rawValue)")
@@ -879,7 +886,7 @@ extension PhoneLink: WCSessionDelegate {
         Task { @MainActor in
             self.refresh(from: session)
             if let error {
-                LinkLog.write("手机：激活失败 \(error.localizedDescription)")
+                LinkLog.write("手机：激活失败 \(DiagnosticLogParser.errorCode(error))")
             } else {
                 LinkLog.write("手机：激活完成 state=\(activationState.rawValue) reachable=\(session.isReachable) paired=\(session.isPaired) watchApp=\(session.isWatchAppInstalled)")
             }

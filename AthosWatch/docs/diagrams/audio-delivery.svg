@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1320 760" width="1320" height="760" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="a" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0,0 L0,6 L8,3 z" fill="#334155"/></marker>
+  </defs>
+  <rect width="1320" height="760" fill="#ffffff"/>
+  <text x="32" y="40" font-size="24" font-weight="700" fill="#0f172a">图 2 · 录音交付时序（Watch → iPhone）</text>
+  <text x="32" y="64" font-size="13" fill="#64748b">同一个 m4a 原件只保留一份：手机核验落盘后，手表才能清理本地段。</text>
+
+  <!-- lifelines -->
+  <g font-size="14" font-weight="700" fill="#0f172a">
+    <rect x="60" y="92" width="220" height="44" rx="8" fill="#ccfbf1" stroke="#14b8a6"/><text x="170" y="119" text-anchor="middle">WatchLink / SegmentStore</text>
+    <rect x="480" y="92" width="220" height="44" rx="8" fill="#dbeafe" stroke="#3b82f6"/><text x="590" y="119" text-anchor="middle">PhoneLink / AudioLibrary</text>
+    <rect x="900" y="92" width="280" height="44" rx="8" fill="#fef3c7" stroke="#f59e0b"/><text x="1040" y="119" text-anchor="middle">LocalTranscriber / WatchLedger</text>
+  </g>
+  <line x1="170" y1="136" x2="170" y2="712" stroke="#94a3b8" stroke-dasharray="6 6"/>
+  <line x1="590" y1="136" x2="590" y2="712" stroke="#94a3b8" stroke-dasharray="6 6"/>
+  <line x1="1040" y1="136" x2="1040" y2="712" stroke="#94a3b8" stroke-dasharray="6 6"/>
+
+  <!-- steps -->
+  <g font-size="12" fill="#1e293b">
+    <line x1="170" y1="188" x2="580" y2="188" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="190" y="178">1. 小段走消息体 / 大段 transferFile(url, metadata: SegmentDescriptor)</text>
+    <text x="190" y="206" fill="#64748b">descriptor 随消息或文件 metadata 一起传输；手表记录待发状态</text>
+
+    <line x1="590" y1="252" x2="180" y2="252" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="200" y="242">2. 写入 .part 临时文件 → 校验字节数/摘要 → 原子改名 Received/&lt;id&gt;.m4a</text>
+
+    <line x1="590" y1="306" x2="180" y2="306" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="200" y="296">3. LandedReceipt(segmentID, at, bytes, digest)（旧版可能无 digest）</text>
+
+    <line x1="170" y1="360" x2="170" y2="400" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="186" y="384">4. 仅在 landed 且核验通过后清理手表本地原件</text>
+
+    <line x1="590" y1="446" x2="590" y2="486" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="606" y="470">5. 转写（WhisperKit / Apple Speech / 服务端可选）→ 保存 transcripts.json</text>
+
+    <line x1="580" y1="532" x2="180" y2="532" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="200" y="522">6. TranscriptEnvelope(segmentID, chunks, revision, complete, gaps)</text>
+
+    <line x1="170" y1="586" x2="1030" y2="586" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="190" y="576">7. WatchLedger.ingest：版本门控（同/旧版本幂等）→ 判断承诺 → 原子写 ledger.json</text>
+
+    <line x1="1040" y1="640" x2="600" y2="640" stroke="#334155" stroke-width="2" marker-end="url(#a)"/>
+    <text x="620" y="630">8. push LedgerSnapshot(applicationContext)：承诺/原话/序号/实例 ID/能力字段</text>
+
+    <text x="606" y="676" fill="#64748b">手机 PromiseStore 按序号与账本实例过滤乱序快照，刷新承诺/话题/漫画输入</text>
+  </g>
+  <rect x="48" y="696" width="1224" height="44" rx="8" fill="#f1f5f9"/>
+  <text x="64" y="723" font-size="12" fill="#475569">错误路径：摘要/字节不匹配 → 手表保留原件并显示「接收核验失败」；手机落盘失败 → 返回 keptLocal，不删原件。</text>
+</svg>

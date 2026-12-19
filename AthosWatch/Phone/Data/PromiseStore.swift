@@ -70,7 +70,12 @@ final class PromiseStore: ObservableObject {
     private var pendingCommands: [UUID: PendingCommand] = [:]
 
     init(seedDemo: Bool = false) {
-        isDemo = seedDemo || ProcessInfo.processInfo.arguments.contains("-seedDemo")
+        let isolatedDemo = ProcessInfo.processInfo.arguments.contains("-isolatedDemo")
+        // 隔离演示（review R02）：不恢复正式快照、不连真实手表，也不把正式能力交给隔离队列。
+        isDemo = seedDemo
+            || ProcessInfo.processInfo.arguments.contains("-seedDemo")
+            || isolatedDemo
+        CommandOutbox.shared.demoMode = isDemo && !isolatedDemo
 
         if isDemo {
             seed()
@@ -107,6 +112,7 @@ final class PromiseStore: ObservableObject {
                 lastSyncAt = restored.generatedAt
                 legacyWatchDetected = (restored.extractionPolicyVersion ?? 0) < 1
                 watchPendingSegments = restored.pendingSegments
+                CommandOutbox.shared.consume(snapshot: restored)
             }
             // 真实模式下，手机首页完全由手表推来的快照驱动。
             // 手机不自己判断——判断的真相在手表，这里只负责显示与提醒事项同步。
@@ -147,14 +153,28 @@ final class PromiseStore: ObservableObject {
             )
         }
         let hasLedger = hasRestoredLedger || hasReceivedSnapshot
+        // 创建承诺队列中等待回执的命令也纳入门控：拒绝/只读/保存失败/关联已有承诺的回执
+        // 不增加账本序号，必须允许同序号快照进入回执消费分支（review P1-01）。
+        let outboxCommands = CommandOutbox.shared.awaitingReceiptCommandIDs
         let decision = SnapshotApplyGate.decide(snapshot: snapshot, cursor: cursor, pending: pending,
-                                                hasLedger: hasLedger)
+                                                hasLedger: hasLedger, extraCommandIDs: outboxCommands)
         switch decision {
         case .ignore:
+            // 同账本同序号的新快照：不替换账本，但允许刷新能力（只读→可写等，review R2-02）。
+            // 禁止换账本；同序号乱序由队内独立能力游标最终拒绝（review R3-05）。
+            if SnapshotApplyGate.allowsCapabilityRefresh(snapshot: snapshot, cursor: cursor) {
+                CommandOutbox.shared.consume(snapshot: snapshot, updateCapabilities: true, acceptLedgerChange: false)
+            }
             return
         case .applyReceiptOnly:
             // 低序号/旧实例快照只消费指令回执，绝不替换业务账本或回退游标（P0-R06）。
             processReceipts(in: snapshot)
+            // 旧实例/低序号快照不回退能力；仅同账本同序号的新快照允许刷新能力（review P1-02/R2-02/R3-05）。
+            CommandOutbox.shared.consume(
+                snapshot: snapshot,
+                updateCapabilities: SnapshotApplyGate.allowsCapabilityRefresh(snapshot: snapshot, cursor: cursor),
+                acceptLedgerChange: false
+            )
             return
         case .restoreInitial, .applyBusiness:
             break
@@ -210,6 +230,8 @@ final class PromiseStore: ObservableObject {
         }
 
         processReceipts(in: snapshot)
+        // 手动加入承诺的持久命令队列：消费创建回执、更新手表能力并补发等待项
+        CommandOutbox.shared.consume(snapshot: snapshot)
 
         // 旧规则手表或缺少账本实例的快照不进入自动导出（P0-03；协调器内部再次校验）。
         if !legacyWatchDetected {
@@ -256,7 +278,7 @@ final class PromiseStore: ObservableObject {
             switch action {
             case .complete: syncNote = "已完成"
             case .drop: syncNote = "已移除"
-            case .confirm, .none:
+            case .confirm, .create, .none:
                 switch current?.status {
                 case .done: syncNote = "已完成"
                 case .dropped, .superseded: syncNote = "已移除"
@@ -284,7 +306,7 @@ final class PromiseStore: ObservableObject {
                 syncNote = "已完成"
             case .drop where current.status == .dropped || current.status == .superseded:
                 syncNote = "已移除"
-            case .confirm:
+            case .confirm, .create:
                 syncNote = "这条承诺已处理"
             default:
                 syncNote = current.status == .active && unchanged

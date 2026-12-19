@@ -186,7 +186,8 @@ struct CommitmentLedger {
             commitments.append(commitment)
 
         case .dueUpdated(let id, let from, let to):
-            if let index = commitments.firstIndex(where: { $0.id == id }) {
+            // 手动加入的承诺没有原话语义支撑：自动改期/修订绝不覆盖（review P1-06）。
+            if let index = commitments.firstIndex(where: { $0.id == id && !$0.isManual }) {
                 commitments[index].apply(
                     .dueChanged(from: from, to: to),
                     at: utterance.recordedAt,
@@ -355,6 +356,57 @@ extension CommitmentLedger {
         self.init()
         self.commitments = snapshot.commitments
         self.utterances = Self.normalizedDerivedClauses(snapshot.utterances)
+    }
+
+    /// 用户主动把话题待办加入承诺：由手表账本正式落账的手动承诺。
+    /// - 没有真实原话支撑，`Revision.utteranceID` 保持 nil（不伪造证据）；
+    /// - `createdAt` 用用户认领时间（来源录音日期仅由手机端待办保留）；
+    /// - 初始即为明确承诺、本人、进行中、业务版本 1。
+    @discardableResult
+    mutating func createManual(
+        id: UUID,
+        action: String,
+        due: Date?,
+        at time: Date
+    ) -> Commitment? {
+        let trimmed = action.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !commitments.contains(where: { $0.id == id }) else { return nil }
+        let revision = Revision(at: time, utteranceID: nil, change: .created(due: due, strength: .firm))
+        let commitment = Commitment(
+            id: id,
+            action: trimmed,
+            promisor: .me,
+            promisee: nil,
+            due: due,
+            strength: .firm,
+            status: .active,
+            revisions: [revision],
+            createdAt: time,
+            updatedAt: time,
+            businessVersion: 1,
+            origin: .manual
+        )
+        commitments.append(commitment)
+        return commitment
+    }
+
+    /// 与已有承诺动作完全一致（规范化后）且截止时间一致的本人进行中条目；用于避免重复创建。
+    /// 同名但不同截止时间是两件独立任务，不得合并（review P1-04）。
+    func matchingOpenMine(action: String, due: Date? = nil) -> Commitment? {
+        let target = Self.normalizedManualAction(action)
+        guard !target.isEmpty else { return nil }
+        let targetDue = due.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) }
+        return commitments.first {
+            $0.promisor.isMe && $0.status == .active
+                && Self.normalizedManualAction($0.action) == target
+                && $0.due.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) } == targetDue
+        }
+    }
+
+    static func normalizedManualAction(_ text: String) -> String {
+        text.lowercased()
+            .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
+            .joined()
     }
 
     /// 旧版账本里，一句多任务拆出来的派生子句和整段原话共用同一段

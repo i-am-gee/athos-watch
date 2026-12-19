@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 1040" width="1440" height="1040" font-family="'PingFang SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif">
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#475569"/>
+    </marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrowAmber" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+      <path d="M0,0 L0,6 L8,3 z" fill="#b45309"/>
+    </marker>
+  </defs>
+
+  <rect width="1440" height="1040" fill="#f8fafc"/>
+  <text x="40" y="48" font-size="28" font-weight="700" fill="#0f172a">Athos 双端架构总览（iPhone × Apple Watch）</text>
+  <text x="40" y="76" font-size="15" fill="#64748b">真源在手表账本；手机负责转写、话题整理、用户编辑与内容消费；两边通过 WatchConnectivity 同步消息与文件。</text>
+
+  <!-- Phone column -->
+  <rect x="40" y="104" width="580" height="820" rx="18" fill="#eff6ff" stroke="#bfdbfe" stroke-width="2"/>
+  <text x="64" y="142" font-size="20" font-weight="700" fill="#1d4ed8">iPhone · AthosPhone</text>
+
+  <!-- Phone interaction layer -->
+  <rect x="64" y="162" width="532" height="168" rx="12" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="84" y="190" font-size="16" font-weight="700" fill="#1e3a8a">交互层 Phone/UI · App</text>
+  <g font-size="13" fill="#334155">
+    <rect x="84" y="204" width="120" height="46" rx="8" fill="#dbeafe"/><text x="94" y="223">话题 TopicTimelineView</text><text x="94" y="240" font-size="11" fill="#64748b">回听 / 多选分享 / 待办编辑</text>
+    <rect x="212" y="204" width="120" height="46" rx="8" fill="#dbeafe"/><text x="222" y="223">承诺 PromiseHomeView</text><text x="222" y="240" font-size="11" fill="#64748b">答应了什么 / 全部记忆</text>
+    <rect x="340" y="204" width="112" height="46" rx="8" fill="#dbeafe"/><text x="350" y="223">录音 AudioLibraryView</text><text x="350" y="240" font-size="11" fill="#64748b">原件中心 / 整段分享</text>
+    <rect x="460" y="204" width="120" height="46" rx="8" fill="#dbeafe"/><text x="470" y="223">复盘 ReviewView</text><text x="470" y="240" font-size="11" fill="#64748b">每日漫画 / 相册 / 分享</text>
+  </g>
+  <g font-size="12" fill="#475569">
+    <rect x="84" y="262" width="248" height="50" rx="8" fill="#f1f5f9"/><text x="96" y="282">AudioShareSheet · TopicActionEditorSheet</text><text x="96" y="300">多选句子 / 试听 / 存储到文件 / 编辑待办</text>
+    <rect x="340" y="262" width="240" height="50" rx="8" fill="#f1f5f9"/><text x="352" y="282">ComicCanvasView · RootTabView</text><text x="352" y="300">四格漫画视图 / 4 Tab / 跨 Tab 跳转</text>
+  </g>
+
+  <!-- Phone service layer -->
+  <rect x="64" y="346" width="532" height="256" rx="12" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="84" y="374" font-size="16" font-weight="700" fill="#1e3a8a">应用服务层 Phone/Data · Services</text>
+  <g font-size="13" fill="#334155">
+    <rect x="84" y="390" width="160" height="58" rx="8" fill="#e0f2fe"/><text x="96" y="412" font-weight="600">PhoneLink</text><text x="96" y="430" font-size="11" fill="#475569">WCSession 收发 / 文件落地核验</text>
+    <rect x="254" y="390" width="160" height="58" rx="8" fill="#e0f2fe"/><text x="266" y="412" font-weight="600">AudioLibrary · LocalTranscriber</text><text x="266" y="430" font-size="11" fill="#475569">Received 副本 / transcripts.json</text>
+    <rect x="424" y="390" width="156" height="58" rx="8" fill="#e0f2fe"/><text x="436" y="412" font-weight="600">TopicStore · 语义整理</text><text x="436" y="430" font-size="11" fill="#475569">Qwen3-4B / Apple FM / 断点续跑</text>
+    <rect x="84" y="460" width="160" height="58" rx="8" fill="#fef3c7"/><text x="96" y="482" font-weight="600">PromiseStore</text><text x="96" y="500" font-size="11" fill="#475569">账本快照镜像 / 提醒同步 / 回执</text>
+    <rect x="254" y="460" width="160" height="58" rx="8" fill="#fef3c7"/><text x="266" y="482" font-weight="600">ActionEditStore · CommandOutbox</text><text x="266" y="500" font-size="11" fill="#475569">待办覆盖 / 持久创建命令队列</text>
+    <rect x="424" y="460" width="156" height="58" rx="8" fill="#fef3c7"/><text x="436" y="482" font-weight="600">AudioClipExporter · DailyComicService</text><text x="436" y="500" font-size="11" fill="#475569">AVFoundation 裁剪 / ImageRenderer 成图</text>
+    <rect x="84" y="530" width="248" height="54" rx="8" fill="#f1f5f9"/><text x="96" y="552">AudioPlayback · ReminderSyncCoordinator</text><text x="96" y="570" font-size="11" fill="#475569">逐句回听 / 提醒事项写入与状态</text>
+    <rect x="344" y="530" width="236" height="54" rx="8" fill="#f1f5f9"/><text x="356" y="552">ShareFileStore · AppNavigation</text><text x="356" y="570" font-size="11" fill="#475569">tmp/AthosShare 生命周期 / 跨 Tab 事件</text>
+  </g>
+
+  <!-- Phone persistence -->
+  <rect x="64" y="628" width="532" height="270" rx="12" fill="#ffffff" stroke="#93c5fd"/>
+  <text x="84" y="656" font-size="16" font-weight="700" fill="#1e3a8a">持久化（iPhone）</text>
+  <g font-size="12" fill="#334155">
+    <rect x="84" y="672" width="248" height="92" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="96" y="692" font-weight="600">Documents/Received/*.m4a + sidecar</text>
+    <text x="96" y="710" fill="#64748b">音频唯一原件（来自手表，成功后手表删除）</text>
+    <text x="96" y="728" fill="#64748b">transcripts.json · failures.json</text>
+    <text x="96" y="746" fill="#64748b">transcripts-pending-delete / max-revisions</text>
+
+    <rect x="344" y="672" width="236" height="92" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="356" y="692" font-weight="600">Documents/conversation-topics-v2.json</text>
+    <text x="356" y="710" fill="#64748b">话题 digest（按天）</text>
+    <text x="356" y="728" fill="#64748b">topic-organize-checkpoint-&lt;day&gt;.json</text>
+    <text x="356" y="746" fill="#64748b">整理断点，可续跑</text>
+
+    <rect x="84" y="778" width="248" height="102" rx="8" fill="#fefce8" stroke="#fde68a"/>
+    <text x="96" y="798" font-weight="600">topic-action-overrides-v1.json</text>
+    <text x="96" y="816" fill="#64748b">用户待办编辑 / 删除墓碑 / 手动新增 / 关联</text>
+    <text x="96" y="834" fill="#64748b">command-outbox-v1.json</text>
+    <text x="96" y="852" fill="#64748b">创建承诺命令（冻结载荷，重启可续）</text>
+    <text x="96" y="870" fill="#64748b">读失败 → 只读保护，不覆盖原文件</text>
+
+    <rect x="344" y="778" width="236" height="102" rx="8" fill="#f0fdf4" stroke="#bbf7d0"/>
+    <text x="356" y="798" font-weight="600">Library/Caches/DailyComics/v1/</text>
+    <text x="356" y="816" fill="#64748b">&lt;dayKey&gt;/&lt;fingerprint&gt;.jpg</text>
+    <text x="356" y="834" fill="#64748b">+ &lt;fingerprint&gt;-thumb.jpg（270 宽）</text>
+    <text x="356" y="852" fill="#64748b">100MB LRU 预算；可随时重建</text>
+    <text x="356" y="870" fill="#64748b">tmp/AthosShare/&lt;jobID&gt;/ 导出临时件</text>
+  </g>
+
+  <!-- Watch column -->
+  <rect x="820" y="104" width="580" height="820" rx="18" fill="#f0fdfa" stroke="#99f6e4" stroke-width="2"/>
+  <text x="844" y="142" font-size="20" font-weight="700" fill="#0f766e">Apple Watch · AthosWatch</text>
+
+  <!-- Watch interaction layer -->
+  <rect x="844" y="162" width="532" height="168" rx="12" fill="#ffffff" stroke="#5eead4"/>
+  <text x="864" y="190" font-size="16" font-weight="700" fill="#115e59">交互层 Sources/UI · App</text>
+  <g font-size="13" fill="#334155">
+    <rect x="864" y="204" width="120" height="46" rx="8" fill="#ccfbf1"/><text x="874" y="223">录音控制 RecordingControlView</text><text x="874" y="240" font-size="11" fill="#64748b">门控 / 启动停止 / 低亮度</text>
+    <rect x="992" y="204" width="120" height="46" rx="8" fill="#ccfbf1"/><text x="1002" y="223">答应了什么 PromisesView</text><text x="1002" y="240" font-size="11" fill="#64748b">接下来 / 完成 / 移除 / 手动加入</text>
+    <rect x="1120" y="204" width="112" height="46" rx="8" fill="#ccfbf1"/><text x="1130" y="223">录音列表 SegmentsView</text><text x="1130" y="240" font-size="11" fill="#64748b">本地原件 / 试听 / 删除</text>
+    <rect x="1240" y="204" width="120" height="46" rx="8" fill="#ccfbf1"/><text x="1250" y="223">每日漫画 WeeklyReviewView</text><text x="1250" y="240" font-size="11" fill="#64748b">仅引导到 iPhone 查看</text>
+  </g>
+  <g font-size="12" fill="#475569">
+    <rect x="864" y="262" width="246" height="50" rx="8" fill="#f1f5f9"/><text x="876" y="282">RecordingPage · RecordingController</text><text x="876" y="300">会话状态机 / 权限 / 会话隔离</text>
+    <rect x="1120" y="262" width="240" height="50" rx="8" fill="#f1f5f9"/><text x="1132" y="282">PromiseDetailView · SegmentDetailView</text><text x="1132" y="300">回执反馈 / 只读保护 / 不可播解释</text>
+  </g>
+
+  <!-- Watch service layer -->
+  <rect x="844" y="346" width="532" height="256" rx="12" fill="#ffffff" stroke="#5eead4"/>
+  <text x="864" y="374" font-size="16" font-weight="700" fill="#115e59">应用服务 / 采集层 Sources/Link · Audio · Session</text>
+  <g font-size="13" fill="#334155">
+    <rect x="864" y="390" width="160" height="58" rx="8" fill="#d1fae5"/><text x="876" y="412" font-weight="600">WatchLink</text><text x="876" y="430" font-size="11" fill="#475569">WCSession / 待发片段 / 回执处理</text>
+    <rect x="1034" y="390" width="160" height="58" rx="8" fill="#d1fae5"/><text x="1046" y="412" font-weight="600">WatchLedger</text><text x="1046" y="430" font-size="11" fill="#475569">承诺判断唯一真源 / 账本 / 回执</text>
+    <rect x="1204" y="390" width="156" height="58" rx="8" fill="#d1fae5"/><text x="1216" y="412" font-weight="600">AudioCaptureEngine · SonicGate</text><text x="1216" y="430" font-size="11" fill="#475569">麦克风 / 人声门控 / 切片</text>
+    <rect x="864" y="460" width="160" height="58" rx="8" fill="#f0fdf4"/><text x="876" y="482" font-weight="600">SegmentWriter · MP4Compactor</text><text x="876" y="500" font-size="11" fill="#475569">写盘队列 / 退出补写 / 清理</text>
+    <rect x="1034" y="460" width="160" height="58" rx="8" fill="#f0fdf4"/><text x="1046" y="482" font-weight="600">RecordingController</text><text x="1046" y="500" font-size="11" fill="#475569">会话 / 转录探针 / 状态发布</text>
+    <rect x="1204" y="460" width="156" height="58" rx="8" fill="#f0fdf4"/><text x="1216" y="482" font-weight="600">ClockText · PowerLedger</text><text x="1216" y="500" font-size="11" fill="#475569">时间映射 / 功耗预算</text>
+    <rect x="864" y="530" width="496" height="54" rx="8" fill="#f1f5f9"/><text x="876" y="552">WatchPresentation · WatchPolicy · WatchRouter · WatchCopy</text><text x="876" y="570" font-size="11" fill="#475569">纯模型派生 / 动作校验 / 路由 / 统一简体中文文案</text>
+  </g>
+
+  <!-- Watch persistence -->
+  <rect x="844" y="628" width="532" height="270" rx="12" fill="#ffffff" stroke="#5eead4"/>
+  <text x="864" y="656" font-size="16" font-weight="700" fill="#115e59">持久化（Apple Watch）</text>
+  <g font-size="12" fill="#334155">
+    <rect x="864" y="672" width="492" height="92" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="876" y="692" font-weight="600">Documents/ledger.json（StoredLedger 原子写）</text>
+    <text x="876" y="710" fill="#64748b">CommitmentLedger 快照 + 业务版本 + 修订历史 + ledgerSequence</text>
+    <text x="876" y="728" fill="#64748b">ledgerInstanceID · appliedRevisions · processedSegments · extractionIndex</text>
+    <text x="876" y="746" fill="#64748b">manualSources（手动创建来源持久去重索引）</text>
+
+    <rect x="864" y="778" width="240" height="102" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="876" y="798" font-weight="600">Documents/Segments/*.m4a</text>
+    <text x="876" y="816" fill="#64748b">录音原件（手机核验接收后清理）</text>
+    <text x="876" y="834" fill="#64748b">写中占位保护 / 本地试听</text>
+    <text x="876" y="852" fill="#64748b">transcriptRevisions.json（兼容旧版）</text>
+    <text x="876" y="870" fill="#64748b">损坏隔离备份</text>
+
+    <rect x="1116" y="778" width="240" height="102" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
+    <text x="1128" y="798" font-weight="600">UserDefaults · 系统提醒/相册（仅手机）</text>
+    <text x="1128" y="816" fill="#64748b">手机：设置（记忆范围/自动转写/提醒）</text>
+    <text x="1128" y="834" fill="#64748b">手表：无独立数据库，全部文件存储</text>
+    <text x="1128" y="852" fill="#64748b">保存到相册按需申请 addOnly 权限</text>
+    <text x="1128" y="870" fill="#64748b">不写入图片元数据（路径/ID/引擎）</text>
+  </g>
+
+  <!-- Shared domain band -->
+  <rect x="40" y="900" width="1360" height="110" rx="14" fill="#fefce8" stroke="#fde68a" stroke-width="2"/>
+  <text x="64" y="930" font-size="17" font-weight="700" fill="#854d0e">共享领域层 Shared/Domain · Transport（双端编译，同一套纯规则）</text>
+  <g font-size="12" fill="#713f12">
+    <text x="64" y="954">承诺引擎：Commitment · CommitmentLedger · CommitmentMerger · PromiseParser · PromiseDayEmptyStatePolicy · WeeklyReview（仅测试/旧数据兼容，界面已移除统计）</text>
+    <text x="64" y="974">话题/句子：TopicDigest · TopicTimeline · ParagraphGrouper · ConversationTimeline · ChineseDueParser · EventCategory · Timeline · TranscriptAudit · TranscriptPolicies</text>
+    <text x="64" y="994">本轮新增：AudioClipPlan（音频区间规划）· ActionEdit（待办覆盖解析）· DailyComic（漫画分镜/指纹/缓存预算）· LinkProtocol 扩展（create / 能力协商 / 回执原因）</text>
+  </g>
+
+  <!-- Center WatchConnectivity boundary -->
+  <rect x="640" y="104" width="160" height="780" rx="14" fill="#fff7ed" stroke="#fdba74" stroke-width="2" stroke-dasharray="8 6"/>
+  <text x="720" y="136" text-anchor="middle" font-size="15" font-weight="700" fill="#9a3412">WatchConnectivity</text>
+  <text x="720" y="158" text-anchor="middle" font-size="11" fill="#9a3412">WCSession · 唯一跨端通道</text>
+
+  <!-- Arrows and labels -->
+  <line x1="640" y1="220" x2="596" y2="220" stroke="#2563eb" stroke-width="2" marker-end="url(#arrowBlue)"/>
+  <line x1="800" y1="420" x2="844" y2="420" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="844" y1="410" x2="800" y2="410" stroke="#475569" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <g font-size="11" fill="#7c2d12">
+    <text x="648" y="250">↑ 手表 → 手机</text>
+    <text x="648" y="268">SegmentDescriptor + transferFile</text>
+    <text x="648" y="284">transferUserInfo（音频段）</text>
+    <text x="648" y="310">↓ 手机 → 手表</text>
+    <text x="648" y="328">LandedReceipt</text>
+    <text x="648" y="344">（落地成功/保留原件/核验失败）</text>
+    <text x="648" y="388">TranscriptEnvelope</text>
+    <text x="648" y="404">（转写文本/版本/缺口）</text>
+    <text x="648" y="452">LinkCommand</text>
+    <text x="648" y="468">drop/complete/create</text>
+    <text x="648" y="492">applicationContext / transferUserInfo</text>
+    <text x="648" y="544">LedgerSnapshot（applicationContext）</text>
+    <text x="648" y="560">账本镜像+序列+实例ID</text>
+    <text x="648" y="584">LandedReceipt 回执</text>
+    <text x="648" y="600">能力协商字段</text>
+    <text x="648" y="624">supportedCommandActions</text>
+    <text x="648" y="640">protocolVersion / writable</text>
+    <text x="648" y="676">TransferStatus</text>
+    <text x="648" y="692">（传输进度，仅展示）</text>
+    <text x="648" y="752">用户确认的创建载荷</text>
+    <text x="648" y="768">不携带原始音频</text>
+  </g>
+
+  <text x="40" y="1034" font-size="11" fill="#64748b">注：图中“承诺真源”全部位于 Watch 端 WatchLedger；Phone 的 PromiseStore 仅缓存快照并展示。手动加入承诺走 create 命令并在手表账本正式落账。</text>
+</svg>

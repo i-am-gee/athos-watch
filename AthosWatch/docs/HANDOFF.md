@@ -1115,8 +1115,109 @@ Codex Round 3 复审结论仍为**「需整改（CHANGES REQUIRED）」**（报�
 - 回归：`make promises` 316 项全过、`make topiccheck` 176 项全过、`make watchcheck` 202 项全过、`make segmentcheck` 73 项全过、`make enginecheck` 14 项全过、`make gate` 通过。
 - 模拟器（iPhone 17e，iOS 27.2）：用 `-clonedSourcePackagesDirPath build-phone-v4/SourcePackages -disableAutomaticPackageResolution` 构建成功；安装后截图检查「话题（含设置弹窗）/ 承诺（演示数据）/ 录音（含放入示例 m4a 后的同步卡与月历）/ 复盘 / 声音详情（含分享语音按钮）」。分享面板点击动作未自动化验证（待真机/手动点按确认）。
 
+### 13.10 架构梳理与交互优化：每日漫画、按句语音分享、待办编辑并加入承诺（2026-12-18，版本 1000261218）
+
+**架构与文档**
+- `docs/ARCHITECTURE.md`：双端模块边界、存储清单（手机 Documents/Caches/tmp、手表账本与 UserDefaults）、`LinkProtocol` 消息表与三条流程时序说明；`docs/diagrams/architecture.svg`、`content-pipeline.svg`、`audio-delivery.svg`、`commitment-create.svg`（`xmllint` 通过）。
+
+**实现**
+- 语音裁剪分享：`Shared/Domain/AudioClipPlan.swift`（纯逻辑：媒体时间 `audioOffset`、句子版本 `#rN#` 校验、同文件相邻/重叠合并、不连续不吞中间、缺失/已替换/越界阻止或显式部分导出、文件名 `Athos_yyyyMMdd_HHmm_片段.m4a`）；`Phone/Services/AudioClipExporter.swift`（`AVMutableComposition` + `AVAssetExportPresetAppleM4A`，临时目录 `tmp/AthosShare/<UUID>/`，校验导出大小/时长，失败与取消清理）；`Phone/UI/AudioShareSheet.swift`（逐句多选、缺失项提示卡、分享到其他 App / 存储到文件 / 试听）；`TopicTimelineView` 折叠态「回听话题 / 分享语音」，展开逐句长按分享。
+- 每日漫画：`Shared/Domain/DailyComic.swift`（确定性四格分镜、标题、场景时段、FNV 指纹、缓存预算淘汰策略）；`Phone/Services/DailyComicService.swift`（`ImageRenderer` 1080×1440 JPEG + 270 缩略图，缓存 `Library/Caches/DailyComics/v1/<dayKey>/<fingerprint>.jpg`，100MB LRU，待整理/部分转写标签）；`Phone/UI/ComicCanvasView.swift`（原创矢量角色与场景）；`Phone/UI/ReviewView.swift` 重写（日期切换、保存相册 `.addOnly`、分享、重新生成、空态、无统计）；手表 `WeeklyReviewView` 重写为 `WeeklyReviewGuide` 引导页，`WatchPreviewScenario` 更新，删除统计展示。`project.yml` 增 `NSPhotoLibraryAddUsageDescription`。
+- 待办编辑与加入承诺：`Shared/Domain/ActionEdit.swift`（覆盖层、墓碑、模型 ID 变化后原文唯一匹配重新关联、规范化）；`Phone/Data/ActionEditStore.swift`（`Documents/topic-action-overrides-v1.json` 原子写、读失败只读）；`Phone/UI/TopicActionEditorSheet.swift`；`Shared/Domain/Commitment.swift` / `CommitmentLedger.swift`（`CommitmentOrigin.manual`、`createManual`、`matchingOpenMine`、`normalizedManualAction`）；协议 `LinkProtocol` 增 `LinkCommand.Action.create`、`CreateCommitmentPayload`、`LinkCapability`（`commandProtocolVersion=2`、`supportedCommandActions`、`ledgerWritable`）、回执 `resolvedCommitmentID/reasonCode`、快照能力字段；手表 `WatchLedger` 应用 create（`manualSources` 持久指纹去重、`alreadyHandled/similarExisting`、`expired/ledgerChanged`、只读拒绝、写盘失败回滚）；手机 `Phone/Data/CommandOutbox.swift`（`Documents/command-outbox-v1.json` 等待/重试/能力检查，复用 commandID）；`PromiseStore` 消费回执与快照；`PromiseHomeView` 改「答应了什么」+「进行中/已完成/全部记忆」+ 等待同步区 + 手动加入标记；`AppNavigation` 跨 Tab 路由（查看承诺、查看对应话题）。
+- 其他：4 Tab 入口收口（设置仅话题页齿轮）；`AudioLibraryView` 录音详情增「查看对应话题」、删除二次确认、技术信息折叠；`ShareFileStore.sweepStale` 启动清理；版本 `1000261218`，`make gen` 重新生成工程。
+
+**验证**
+- 既有回归全过：`make promises` 316、`make topiccheck` 176、`make watchcheck` 202、`make segmentcheck` 73、`make enginecheck` 14、`make gate`。
+- 新增回归全过：`make clipcheck` 25、`make actioncheck` 17、`make comiccheck` 41、`make commandcheck` 32。
+- 模拟器 `xcodebuild`（AthosPhone scheme 同时编译 AthosWatch）BUILD SUCCEEDED；模拟器截图检查复盘空态、承诺页、录音页；漫画离屏 1080×1440 样例人工检查无溢出。
+- 文档：`docs/acceptance/REPORT.md`、`regression-results.md`、`compatibility-matrix.md`。
+- 未验证（需真机/人工）：微信实际接收 `.m4a`、存到文件后重播、相册授权拒绝路径、离线恢复与双端真机 create 联调、旧版 App 实例兼容、深色/大字体/VoiceOver 走查、逐状态注入截图；`-seedTopicDemo` 既有演示摘要未通过校验（非本轮改动，漫画成图改用离屏样例验证）。
+
+### 13.11 Codex 验收整改（2026-12-18，版本 1100261218）
+
+- 第一轮 `consult.sh review`（基准 `a0649cd` / 版本 `1000261218`）结论「需整改」：P1-01～P1-09（创建承诺事务链路）、F10–F22（交互/漫画/性能/无障碍）与文档偏差。
+- 已整改：快照门控纳入持久队列命令（`SnapshotApplyGate.extraCommandIDs`）；命令入队绑定账本、手表强制目标账本与协议版本；`pending` 超时重发、只读恢复补发、同承诺 ID 核对恢复；关联已有承诺持久来源映射且比对截止时间；队列与关联写盘失败不发送/可重试（`needsLink`）、损坏备份失败只读；手动承诺排除自动改期；`ActionOverlay` 重写（跨话题唯一原文、ID 复用校验、墓碑唯一、按日隔离、`deadlineEdited`）；裁剪规划分组去重合并与导出前后摘要复核；分享临时文件生命周期与漫画缓存失效/LRU/后台编码；持久导航路由、话题区间连续回听、漫画来源签名指纹与无障碍。
+- 复测（1100261218）：promises 316 / topiccheck 176 / watchcheck 202 / segmentcheck 73 / enginecheck 14 / gate；clipcheck 30 / actioncheck 22 / comiccheck 45 / commandcheck 44；`xcodebuild` 双 Target BUILD SUCCEEDED。
+- 验收材料：`docs/acceptance/REPORT.md` §5 整改对照、`regression-results.md`、`compatibility-matrix.md`；架构图 `docs/diagrams/audio-delivery.svg` 已按实际传输方式与回执字段修正。
+- 未验证：真机微信/相册/离线换表/旧包兼容/深色大字体 VoiceOver/实机故障注入；手机 `CommandOutbox` 完整状态机无命令行集成测试（依赖 iOS 环境）。
+
+### 13.12 Codex 第二轮复验与整改（2026-12-18，版本 1101261218）
+
+- 第二轮 `consult.sh review`（审查版本 `1100261218`）结论「需整改，暂不签署验收通过（REJECTED）」：P1-01/P1-04/P1-06 与 F11/F13/F15/F17/F18/F19/F20/F21/F22、`audio-delivery.svg`、`compatibility-matrix.md` 通过；仍需整改 P1-02/R2-03、P1-03/R2-02、P1-05/R2-05、P1-07/R2-01、P1-09/R2-06、P1-08/R2-08、R2-04/R2-07 新发现、F10/F12/F14/F16 及文档 D01–D03。
+- 已整改（1101261218）：
+  - 待办身份：`ActionOverlay.resolve` 有效编辑与墓碑共同参与唯一匹配（歧义不隐藏不套用、编辑进待重新关联）；新增 `ActionOverlay.matches`，`ActionEditStore.ensureRecord` 复用同一规则，ID 复用不同正文不再取回旧记录；`setPending/setLinked/update` 目标不存在返回 false。
+  - 手机命令队列（`CommandOutbox` 重写）：所有状态变更经事务 `commit`，写盘失败回滚内存；`submitCreate` 回滚失败标终态阻止重启自动发送；启动 `reconcileOnLoad` 核对未登记 waiting、已关联/已删除残留与孤立等待标记；`attemptSend` 校验 `commandProtocolVersion == 2`；`consume` 校验目标账本=回执来源账本=当前账本，终态 `failed` 吸收回执；`readOnly/saveFailed` 保持等待保护不清标记；独立可取消重试调度（8s 超时/冷却，前台 `resume()` 触发）；`needsLink` 写盘失败保留队列；`cancel` 仅 waiting/needsRetry。`SnapshotApplyGate.allowsCapabilityRefresh` 与 `PromiseStore` 支持同账本同序号较新快照刷新能力并触发补发。`ActionEditStore` 注入 `commandBlocker`，`update/delete` 以队列有效状态统一保护；话题页/承诺页增加取消入口。
+  - 每日漫画：`DailyComicService` 为每日期维护生成代数，`invalidate(days:)` 取消并移除运行中任务、清结果/磁盘；后台编码写入独立临时目录，回主线程复核代数与重新计算的来源指纹后原子提交；失败/无输入清理幂等，`cacheRevision` 仅在确有清除时递增（消除空态循环）；删除录音按 `DailyComicInvalidation.days`（跨午夜多天）与话题句子归属失效全部日期；`DailyComicSourceSignature` 纯逻辑覆盖 `wallTime/wallEndTime`/估算标记、发言人/时区、话题句子归属顺序、待办全部状态，逐字段测试。
+  - 语音导出/回听/分享：`AudioClipExporter` 开始时 `freezeSources` 冻结 URL/版本/时长/实际文件摘要（摘要缺失也计算冻结），每个 `await` 后与返回前检查取消，完成前与分享前 `verifyFrozen` 重新计算摘要对照；`defer` 清理未交付目录；`AudioShareSheet` 记录 `isVisible`，关闭/取消后不交付并清理；新增 `AudioClipDateRange` 按选中句子最早开始/最晚 `endWallTime` 计算日期范围；`AudioPlayback.playSequence` 改用 `AVPlayer` + `forwardPlaybackEndTime` 精确区间播放并校验播放器/序列身份。
+  - 交互与文档：`PromiseHomeView` 路由目标置顶展示（绕过记忆时段/筛选）并在目标不存在时提示；`ARCHITECTURE.md` 回归数字与实现说明、`commitment-create.svg`、`REPORT.md`（§5 修订说明 + §6）、`regression-results.md`、`compatibility-matrix.md` 同步更新。
+- 复测（1101261218）：promises 316 / topiccheck 176 / watchcheck 202 / segmentcheck 73 / enginecheck 14 / gate；clipcheck 33 / actioncheck 33 / comiccheck 71 / commandcheck 50 / outboxcheck 25（编译真实 `CommandOutbox` + `ActionEditStore`，桩 `PhoneLink`）；`xcodebuild` AthosPhone（含 AthosWatch）Debug 模拟器 BUILD SUCCEEDED。
+- 仍未验证（不作为通过依据）：真机微信接收/重播 `.m4a`、存文件重播、相册权限拒绝、飞行模式离线/换表交叉兼容、持续录音并发、异常退出清理、深色/大字体/VoiceOver、最新截图；`AudioClipExporter`/`DailyComicService`/`AudioPlayback` 运行期与 `SwiftUI` 交互未有命令行测试直接覆盖（源码+构建证据）。
+
+### 13.13 Codex 第三轮复验与整改（2026-12-18，版本 1102261218）
+
+- 第三轮 `consult.sh review`（审查版本 `1101261218`，基准 `a0649cd`）结论：**需整改，暂不签署验收通过（REJECTED）**。确认关闭 R2-02 独立超时重发、R2-07 无输入循环、F10/F12/F14/F16 源码；阻塞项 R3-01～R3-09。
+- 已整改（1102261218）：
+  - 命令队列（`CommandOutbox`）：`needsLink` 仅吸收 `success/alreadyHandled` 且 `resolvedCommitmentID` 一致时才补关联，迟到 `readOnly/saveFailed/rejected` 回执被吸收；`confirm` 再次校验 `targetLedgerID` 与当前账本，无账本保持 `needsLink`、换表转 `failed/ledgerChanged` 不写旧账本并清本地等待标记；`hold` 使已发送（`lastSentAt != nil`）命令在超时/能力降级/协议不符/只读时保持 `pending`（或 `needsRetry`）与内存退避 `retryNotBefore`，不再降级回 `waiting`；`canCancel` 仅 `waiting && lastSentAt == nil` 且 `override.pendingCommandID` 一致；`cancel` 失败写 `lastError`；`reconcileOnLoad` 仅终止未登记等待标记的 waiting，已登记保留，已发送 waiting 归 pending，`needsLink` 换表终止；新增 `capabilityState.v2` 持久化 `CapabilityCursor`/能力/只读。
+  - 协议门控（`LinkProtocol`）：新增 `CapabilityCursor` 与 `CapabilityRefreshGate.accepts`（账本一致、未退役、同序号序号不倒退/`generatedAt` 不早、无序号不能压过有序号）；`PromiseStore` 的 `.ignore`/`.applyReceiptOnly` 调 `consume(acceptLedgerChange: false)`。
+  - 待办：`ActionEditStore.ensureRecord` 改为收集全部匹配生成待办记录，>1 直接返回 nil 提示冲突，唯一墓碑提示已删除；`TopicActionEditorSheet` 中文案保持一致。
+  - 语音：`AudioLibrary.Item.transcriptSourceVerified`（历史无 `sourceDigest` 或摘要不一致为 false）；`AudioClipPlan` 新增 `unverifiedTranscript`；`AudioClipExporter` catalog/freeze/verify 全链路拒绝未校验来源；设置允许部分导出时只导出已校验来源。
+  - 漫画：`DailyComic.ComicRequestPolicy.shouldJoinInFlight`（代数/指纹/强制重生成）与 `displayIsCurrent`；`DailyComicService.InFlight` 带 generation/fingerprint、指纹变化取消旧任务不合并、提交前复核指纹否则清缓存；`ReviewView` 切日/`.task(id:)`/`onChange` 清空不可用结果，保存/分享/放大前校验当前性，加载中禁用。
+  - 交互：`PromiseHomeView`/`TopicTimelineView` 仅 `canCancel` 时显示取消按钮，取消失败展示 `lastError`；只读下不展示不可执行取消入口。
+  - 文档：`ARCHITECTURE.md` §7.1–§7.3/§8、`commitment-create.svg`、`REPORT.md` §1/§3/§4/§6/§7、`regression-results.md`、`compatibility-matrix.md`。
+- 附带修复：`-seedTopicDemo` 演示草稿待办期限「下周一下午」改为「周一下午」（与原话一致），通过校验；重新构建后截图话题/复盘正常。
+- 复测（1102261218，全部通过）：promises 316、topiccheck 176、watchcheck 202、segmentcheck 73、enginecheck 14、gate；clipcheck 36、actioncheck 38、comiccheck 81、commandcheck 59、outboxcheck 45（合计 1040 项）；`xcodebuild` AthosPhone（含 AthosWatch）Debug 模拟器 BUILD SUCCEEDED。
+- 截图：`docs/acceptance/screenshots/1102261218/`（01 话题、02 展开、03 承诺、04 录音、05 复盘漫画、06 设置、07 编辑待办、08 手表首页）。
+- 仍未验证：真机微信接收/重播、存文件重播、相册权限拒绝、飞行模式/离线/换表交叉、持续录音并发、异常退出清理、深色/大字体/VoiceOver、真实语音分享面板（演示数据无对应录音）；`AudioClipExporter`/`DailyComicService`/`AudioPlayback`/`WatchConnectivity`/SwiftUI 生命周期无命令行直接测试；第四轮独立复验待用户确认。
+
 ## 14. 待办（跨阶段，供后续会话）
 - 诚实保留：`documentation` 中 §13/13.1 的未完成项继续跟踪；真机 Foundation Models 可用性、真实中文对话标注集、说话人分离/声纹、Qwen3-4B、ForcedAligner/SenseVoice 复核、正式账本迁移、Release 产物/性能评测。前进前先 `git diff` 确认未提交状态，向用户确认后再提交/推送。
 - **协作规则（2026-12-17 用户指示）**：每次完成代码改动后，按发版规矩更新版本号（`AppVersion.current` + `project.yml` `MARKETING_VERSION`，见 §9.5），运行相关回归（至少 `make promises`，改到话题/共享领域逻辑时加 `make topiccheck`），然后提交并推送到 `https://github.com/i-am-gee/athos-watch.git` 的 `main`，提交信息以当前版本号 `v<HHssyyMMdd>` 开头；不再把多轮改动累积成一次提交。
 
 ---
+
+
+### 13.14 产品体验六项优化验收（2026-12-18，版本 1103261218）
+
+- 依 Codex《Athos v1103261218 产品交付设计与架构方案》实现：
+  1. 本地优先加入承诺：`LocalCommitmentProjection`（纯投影、同来源防御去重、resolved 让位）+ `PromiseHomeView` 本机已加入区 + `ActionEditStore` 保护文案；`CommandOutbox` 队列协议未改。
+  2. 告警收起为单图标：`ActiveIssueCoordinator`（业务状态实时推导）→ `IssueCenterView` → `DiagnosticLogView`；`DiagnosticLogParser` 脱敏/分级/分类；`DiagnosticLogRetention` 7 天 / 2000 条 / 2MiB；`LinkLog.write` 强制脱敏 + 64KB 触发裁剪；移除 `WhisperTranscription` 日志中的识别文本样本。
+  3. 漫画 2.0：`DailyComic` 评分选话题/最多 4 格/多话题整合/模板 3/`ComicVisualPlan`（6 姿态 4 景别 4 构图 4 配色）；`ComicCanvasView` 重绘（奇偶左右交替、五配色、姿态/表情/道具/动作线）。
+  4. 话题语音切片与文字稿：`TopicClip`（缓存键仅来源身份）+ `TopicClipCache`（`Library/Caches/TopicClips/v1/<key>/{audio.m4a,manifest.json}`，256MiB/32MiB/SHA-256）+ `TopicClipCoordinator`（单任务、预热、最新来源复核、取消）+ `TopicShareSheet`；`TopicTranscriptDocument`/`Builder`/`TranscriptTextQuality` + `TopicTranscriptPreview`（整理稿/原始转写、复制/分享/存 txt）；`AudioClipExporter.export` 增加 `latestSources`。
+  5. 日期密度：`TopicDayDensity`/`TopicDensityRules`（0/1–2/3–5/6–9/10–15/≥16 → 0–5 级）+ `TopicStore.density(s)` + `WeekDensityStrip` + `MonthDensitySheet`。
+  6. 设置集中：`SettingsView` 分组重写（录音与转写/识别优化/本机语义模型/记忆与承诺/提醒事项/设备与兼容性/数据与诊断/关于）；`AudioLibraryView` 齿轮入口；话题页移除设置入口并重排首屏（单告警图标/看漫画/摘要药丸/周密度条/话题三入口）。`ReviewView`/`PromiseHomeView`/`AppNavigation` 支持显式日期与 sourceActionID 路由。
+- 测试新增：`projectioncheck` 30、`issuecheck` 42、`densitycheck` 28、`topicclipcheck` 28、`transcriptsharecheck` 47、`mediacheck` 23（AVFoundation 合成 440/660/880Hz 真实导出 + PCM 判频 + 来源冻结拦截）、`comiccheck` 90（+9）、`make comicrender` 1–4 格离屏成图；合计 1247 项全过；`xcodebuild` AthosPhone 与 AthosWatch 模拟器均 BUILD SUCCEEDED。
+- 截图：`docs/acceptance/screenshots/1103261218/`（01–12、14 深色、15 漫画深色、16 大字号 + comic-1..4）。
+- 材料：`docs/acceptance/1103261218/01–08 + transcript-quality-samples.md`；更新 `docs/acceptance/REPORT.md`、`regression-results.md`、`compatibility-matrix.md`、`docs/ARCHITECTURE.md` §8/§10。
+- 未验证：真机未部署（`luna` 描述文件过期 / Xcode No Accounts）；微信真实分享、相册权限、离线/换表真机、P95 计时；演示模式禁写导致一键加入成功 toast、承诺页本机投影区、`TopicShareSheet` 交互未截图；大字号固定字号不放大；ASR 层文字质量未改（仅整理稿确定性清理）。
+- 状态：已提交 `consult.sh review` 待 Codex 验收；工作区所有改动未 commit/push，待用户确认。
+
+
+### 13.15 页面交互与展示七项优化（2026-12-19，版本 0807261219）
+
+- 依用户七项要求实现（均手机端，未改协议/账本/手表端）：
+  1. 复盘页切换卡顿：`ComicRasterView` 直接显示缓存 JPEG（后台 `preparingForDisplay` 解码，`NSCache` 6 张/72MB，替换每次 body 重建的 1080×1440 矢量 `ComicCanvasView`）；`ReviewView` 单次计算 `availableDays`；`actionRow` 不再每次 body 调 `isCurrentResult`（点击保存/分享时复核）；`DailyComicService.plannedDay(for:)` 合并输入构造与规划供 `planFingerprint`/`load` 复用；可访问文本抽为 `ComicAccessibilityText`。
+  2. 录音详情：转写默认 `lineLimit(2)`，超过 2 行才显示「展开全文/收起」；操作区改为图形按钮 `quickActionBar`（分享/话题/重转/提醒/删除），首屏可见。
+  3. 录音列表 `AudioLibrary.items(on:)` 改为 `startedAt` 降序。
+  4. 录音页瀑布流：`DayFeedPaging`（7 天一页、`nextLimit` 追加、`limitToInclude` 定位补齐）+ `AudioLibraryView` 重写（顶部日期条折叠/按需展开月历、页脚加载中/已显示全部/空态底部提示）。
+  5. 承诺页 `PromiseHomeView` 重写为同款按天瀑布流分页（天新→旧、天内正序），筛选收进 `Menu`；保留原 `PromiseEventRow`/`MemoryArchiveRow`。
+  6. 话题页：`TopicTimelineOrder.newestFirst` 最新到最早；顶栏告警图标常显（有活跃问题黄色三角、无问题绿色对勾），`IssueCenterView` 空态绿勾；编辑页日期框按钮 + `DueDatePickerSheet`（日期与时间 wheel 选择器）。
+  7. 承诺页顶部未绑定手表信息收敛为右上角 `applewatch` 图标 + 条数徽标，点击弹出 `LocalCommitmentsSheet`。
+- 测试：新增 `Tests/feed/main.swift`（`make feedcheck`，20 项：按天分组/排序/7 天分页/追加/`limitToInclude`/话题倒序）；全量回归 18 个计项目标 **1350 项全部通过**（promises 316、topiccheck 176、clipcheck 36、actioncheck 38、comiccheck 108、outboxcheck 52、commandcheck 59、projectioncheck 30、issuecheck 54、densitycheck 32、feedcheck 20、topicclipcheck 41、coordinatorcheck 21、transcriptsharecheck 55、mediacheck 23、watchcheck 202、segmentcheck 73、enginecheck 14；另 `gate` 与 `comicrender` 4 图通过）。
+- 构建：`xcodebuild` AthosPhone Debug 模拟器（版本 `0807261219`）BUILD SUCCEEDED，已 `simctl install`。
+- 截图：`docs/acceptance/screenshots/0807261219/` 10 张（录音首屏折叠日期条/12 天按天降序、详情 2 行折叠+图标按钮、展开月历、滚到底经分页显示全部 12 天、承诺页右上角图标徽标、本机加入弹层、话题最新到最早+黄色告警、编辑日期框、日期时间滚轮、复盘位图漫画）+ comic-1..4。
+- 新增 DEBUG 钩子：`-scrollFeedToEnd`（录音页连续滚到底触发追加）、`-showLocalSheet`（承诺页打开本机记录弹层）、`-showDatePicker`（配合 `-editFirstAction` 打开日期时间选择器）。
+- 真机：`luna` 当前 `1103261218`（上轮已成功推送），`0807261219` 尚未推送；手表真机版本因蓝牙隧道超时未能核对。
+- 文档：`docs/acceptance/0807261219/01–08`、`REPORT.md`、`regression-results.md`、`compatibility-matrix.md`（新增 0807261219 增量）、`docs/ARCHITECTURE.md` §10.9、`Makefile` help 补齐。
+- 未验证/遗留：真机人工场景；绿色对勾/录音空态/承诺多页追加无单独截图；复盘性能无量化采样；隔离演示 `localPendingFailed` 根因未定位。
+- 状态：工作区改动（含上轮 `1103261218`）仍未 commit/push；待用户授权后按 `v0807261219` 提交与推送。
+
+### 13.16 Codex 第二轮审查整改（2026-12-19，版本 0807261219）
+
+- 审查结论：需整改（R01–R14：P0×2、P1×5、P2×6、P3×1）。已全部整改：
+  - R01/R02 隔离演示：`CommandOutbox.init` 构造阶段即切 `Caches/AthosIsolatedDemo/command-outbox-v1.json`、不读正式能力游标、不在 init 核对（由 `activateIsolatedDemo` 统一核对）；`PromiseStore` 隔离模式视为演示，不恢复正式快照、不激活 `PhoneLink`；`attemptSend` 隔离时只 `hold` waiting；`PhoneLink.send(command)` DEBUG 拦截隔离演示命令。
+  - R03 承诺页增加折叠日期条 + `MonthCalendar`（`onSelect` → `focusDay`，空日提示）；R04 `DueDatePickerSheet` 内部草稿，仅确定写回；R05 `ActionOverrideRecord.dueCleared` 可选字段，清除后加入承诺不再回填；R06 转写展开入口改为实际容器宽度保守测量；R07 `rejoin`/`submitCreate` 失败记录替换事务化并在 `setPending` 失败时回滚恢复。
+  - R08 `ComicRasterView` 失败态+重试+`reloadToken`，服务写新图后淘汰 `ComicImageCache`；R09 `DailyComicService.plannedDay` 按修订版本缓存、`ReviewView.availableDays` 去重复排序；R10 月历显式回调与空日提示按最新分组隐藏；R11 录音/承诺分组缓存 + `LazyVStack` + 22 天连续追加测试；R12 归档行恢复、路由优先级修正；R13 问题中心 `needsLink` 独立计数、`Theme.warningYellow`、问题中心「查看承诺」直达本机弹层；R14 图标点击区 44×44、日历辅助描述、滚轮 `[.medium, .large]` + ScrollView。
+- 回归（全部 EXIT=0）：19 个计项目标合计 **1358 项**（actioncheck 40、outboxcheck 54、feedcheck 24，其余同 §13.15）。
+- 模拟器验证：隔离演示加入后连续重启 4 次，隔离队列保持 `waiting`、`pendingCommandID == commandID`，弹层显示「本机已加入 1」（不再出现 `localPendingFailed`）；承诺页月历展开/选 15 日自动定位/无承诺日提示；录音详情 2 行折叠与图形按钮回归正常；截图 `11-promise-calendar-expanded.png`、`12-promise-pick-day15.png`、`13-local-sheet-after-rejoin-restarts.png`。
+- 仍未验证：真机 `luna`/手表、真实手表零发送（仅源码拦截）、真实微信/相册/离线/换表、复盘性能量化 P50/P95、绿色对勾/录音空态/承诺多页追加截图。
+- 状态：工作区改动未 commit/push，待用户授权后以 `v0807261219` 提交并推送。

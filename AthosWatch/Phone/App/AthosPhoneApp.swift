@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 @main
@@ -6,7 +7,15 @@ struct AthosPhoneApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // 临时分享文件（语音片段 / 每日漫画）只在分享期间有效：启动时清掉超过 24 小时的残留。
+        ShareFileStore.sweepStale()
         #if DEBUG
+        // 隔离可写演示：承诺加入与话题语音分享只读写 Caches/AthosIsolatedDemo，不触碰真实数据。
+        if ProcessInfo.processInfo.arguments.contains("-isolatedDemo") {
+            let root = IsolatedDemoAudio.prepareRoot()
+            ActionEditStore.shared.activateIsolatedDemo(root: root)
+            CommandOutbox.shared.activateIsolatedDemo(root: root)
+        }
         Self.runWhisperProbeIfRequested()
         Task { @MainActor in
             await LocalTopicModelStore.shared.runSmokeIfRequested()
@@ -40,7 +49,7 @@ struct AthosPhoneApp: App {
                 LinkLog.write("手机：WhisperProbe 完成 engine=\(outcome.engine) 句子=\(outcome.sentences.count) 完整度=\(outcome.audit.completeness.rawValue)")
             } catch {
                 try? "ERROR: \(error)".write(to: output, atomically: true, encoding: .utf8)
-                LinkLog.write("手机：WhisperProbe 失败 \(error.localizedDescription)")
+                LinkLog.write("手机：WhisperProbe 失败 \(DiagnosticLogParser.errorCode(error))")
             }
         }
     }
@@ -60,6 +69,8 @@ struct AthosPhoneApp: App {
             case .active:
                 LocalTopicModelStore.shared.handleWillEnterForeground()
                 TopicStore.shared.refreshIdleTimer()
+                // 前台恢复窗口：立即核查超时/只读重试与漏掉的创建回执（review R2-02）。
+                CommandOutbox.shared.resume()
             default:
                 break
             }
@@ -71,10 +82,12 @@ struct RootTabView: View {
     /// 支持启动参数：模拟器里没法脚本点击 TabBar，
     /// 直接让某一页成为首屏，截图和验收才有稳定的入口。
     @State private var selection = Self.initialTab
+    @StateObject private var navigation = AppNavigation.shared
 
     private static var initialTab: Int {
         let args = ProcessInfo.processInfo.arguments
         if args.contains("-showAudio") { return 2 }
+        if args.contains("-showSettings") || args.contains("-openSettings") { return 2 }
         if args.contains("-showReview") { return 3 }
         if args.contains("-showPromises") { return 1 }
         return 0
@@ -97,8 +110,13 @@ struct RootTabView: View {
                 .tag(2)
 
             ReviewView()
-                .tabItem { Label("复盘", systemImage: "chart.bar.doc.horizontal") }
+                .tabItem { Label("复盘", systemImage: "photo.on.rectangle.angled") }
                 .tag(3)
+        }
+        .onReceive(navigation.$route.compactMap { $0 }) { route in
+            if (0..<4).contains(route.tab) {
+                selection = route.tab
+            }
         }
     }
 }

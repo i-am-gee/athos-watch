@@ -90,6 +90,17 @@ public struct TopicDaySnapshot: Equatable {
     }
 }
 
+/// 话题页展示顺序：按时间从最新到最早（展示层排序，不改快照内部的连续时间线）。
+public enum TopicTimelineOrder {
+    public static func newestFirst(_ topics: [TopicDisplayItem]) -> [TopicDisplayItem] {
+        topics.sorted { lhs, rhs in
+            if lhs.startAt != rhs.startAt { return lhs.startAt > rhs.startAt }
+            if lhs.endAt != rhs.endAt { return lhs.endAt > rhs.endAt }
+            return lhs.id > rhs.id
+        }
+    }
+}
+
 public enum TopicTimelineLayout {
 
     /// 把已校验的话题 digest 还原成可展示的时间线。

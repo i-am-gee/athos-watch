@@ -211,7 +211,7 @@ final class WatchLink: NSObject, ObservableObject {
         do {
             try session.updateApplicationContext(context)
         } catch {
-            LinkLog.write("推送上下文失败：\(error.localizedDescription)")
+            LinkLog.write("推送上下文失败：\(DiagnosticLogParser.errorCode(error))")
         }
     }
 
@@ -303,7 +303,7 @@ final class WatchLink: NSObject, ObservableObject {
             }
         }, errorHandler: { error in
             Task { @MainActor in
-                LinkLog.write("同步：即时通道失败 \(name) → \(error.localizedDescription)，改排队")
+                LinkLog.write("同步：即时通道失败 \(name) → \(DiagnosticLogParser.errorCode(error))，改排队")
                 session.transferUserInfo(dict)
                 self.markSent(name)
             }
@@ -489,6 +489,26 @@ final class WatchLink: NSObject, ObservableObject {
         acknowledgedCommandIDs: [UUID] = [],
         commandReceipts: [CommandReceipt] = []
     ) {
+        push(ledger, sequence: sequence, ledgerID: ledgerID,
+             acknowledgedCommandID: acknowledgedCommandID,
+             acknowledgedCommandIDs: acknowledgedCommandIDs,
+             commandReceipts: commandReceipts,
+             supportedActions: LinkCapability.watchSupportedActions,
+             protocolVersion: LinkCapability.currentProtocolVersion,
+             writable: true)
+    }
+
+    func push(
+        _ ledger: CommitmentLedger,
+        sequence: Int = 0,
+        ledgerID: UUID? = nil,
+        acknowledgedCommandID: UUID? = nil,
+        acknowledgedCommandIDs: [UUID] = [],
+        commandReceipts: [CommandReceipt] = [],
+        supportedActions: [String] = LinkCapability.watchSupportedActions,
+        protocolVersion: Int = LinkCapability.currentProtocolVersion,
+        writable: Bool = true
+    ) {
         let session = WCSession.default
         guard session.activationState == .activated else {
             LinkLog.write("推送：session 未激活，快照留在本地")
@@ -504,6 +524,9 @@ final class WatchLink: NSObject, ObservableObject {
         snapshot.acknowledgedCommandID = acknowledgedCommandID
         snapshot.acknowledgedCommandIDs = acknowledgedCommandIDs
         snapshot.commandReceipts = commandReceipts
+        snapshot.supportedCommandActions = supportedActions
+        snapshot.commandProtocolVersion = protocolVersion
+        snapshot.ledgerWritable = writable
         guard let data = LinkPayload.pack(snapshot) else { return }
         // 不直接写 [payload: data]：那样会把同一上下文里的传输进度冲掉
         context[LinkKey.payload] = data
@@ -600,7 +623,7 @@ extension WatchLink: WCSessionDelegate {
             self.isActivated = activationState == .activated
             self.isReachable = session.isReachable
             if let error {
-                LinkLog.write("激活失败：\(error.localizedDescription)")
+                LinkLog.write("激活失败：\(DiagnosticLogParser.errorCode(error))")
             } else {
                 LinkLog.write("激活完成 state=\(activationState.rawValue) reachable=\(session.isReachable)")
             }
@@ -659,7 +682,7 @@ extension WatchLink: WCSessionDelegate {
             if let error {
                 self.sent.remove(identifier)
                 self.sentAt.removeValue(forKey: identifier)
-                LinkLog.write("同步：文件通道失败 \(identifier) → \(error.localizedDescription)，已撤回标记")
+                LinkLog.write("同步：文件通道失败 \(identifier) → \(DiagnosticLogParser.errorCode(error))，已撤回标记")
                 self.recount()
             } else {
                 // 只代表手机收到了临时文件，不代表它落了盘——落盘与否等回执。
@@ -686,7 +709,7 @@ extension WatchLink: WCSessionDelegate {
                     self.sent.remove(identifier)
                     self.sentAt.removeValue(forKey: identifier)
                 }
-                LinkLog.write("发送失败 \(identifier ?? "?")：\(error.localizedDescription)")
+                LinkLog.write("发送失败 \(identifier ?? "?")：\(DiagnosticLogParser.errorCode(error))")
                 self.recount()
             } else {
                 LinkLog.write("发送确认 \(identifier ?? "?")")

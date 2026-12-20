@@ -39,6 +39,26 @@ public struct ParagraphGrouper {
     /// 未说完的话最多等多久接下一句
     public var pauseForUnfinished: Double = 2.5
 
+    // MARK: - 原话条目（utterance）聚合参数（2026-12-20）
+    //
+    // 旧规则（mergeUnfinished + group）在真机上几乎不生效：7 段 600s 录音被切成 102 条
+    // （中位 3.5s、60% <5s、仅 15% 有句末标点），下游 1 条 chunk 就是一条独立「原话」。
+    // 原因：Whisper 会给短段补句号（mergeUnfinished 失效）；真实录音 92% 相邻段间隔 ≥2s
+    // （中位 12s，多来自未识别的空洞而不是换气，group 的 2s 阈值把所有东西都切开了）。
+    // `utterances(_:)` 用下面的参数重新定义「一条原话」= 一段可独立理解的连续话语。
+
+    /// 相邻片段可合并的最大间隔（未识别空洞不算语意停顿）。
+    public var joinGap: Double = 4.0
+    /// 碎片吸收：过短/字少的片段距邻段不超过该值就并入，不单独成条。
+    public var absorbGap: Double = 6.0
+    /// 一条原话最长时长（秒）与最多字数、最多片段句数。
+    public var maxUtteranceDuration: Double = 45.0
+    public var maxUtteranceCharacters: Int = 140
+    public var maxUtteranceSentences: Int = 6
+    /// 视为碎片：短于该秒数或实字少于该数（会被吸收/丢弃，不单独成条）。
+    public var fragmentDuration: Double = 1.5
+    public var fragmentCharacters: Int = 5
+
     public init() {}
 
     // MARK: - 两次合并
@@ -89,6 +109,139 @@ public struct ParagraphGrouper {
             }
         }
         return paragraphs
+    }
+
+    // MARK: - 原话条目（utterance）聚合
+
+    /// 一次聚合的结果：除了成形的原话条目，还把「吸收了多少碎片 / 丢了几个孤立极短 / 拒识多少重复幻觉」
+    /// 带回去——日志和评测要能看出聚段到底做了什么，而不是只剩结果数字。
+    public struct UtteranceBuild: Equatable {
+        public let utterances: [Sentence]
+        public let absorbedFragments: Int
+        public let droppedIsolatedFragments: Int
+        public let rejectedHallucinations: Int
+    }
+
+    /// 把 ASR 片段整理成「一条原话」：
+    ///   1. 去掉空文本与无实字片段，拒识重复幻觉（同一字连 ≥4 次或去重占比 ≤1/3）；
+    ///   2. 碎片吸收：短于 1.5s 或实字 <5 的片段，6s 内能找到邻段就并入最近邻（前/后取更近者）；
+    ///      找不到邻段的孤立碎片，只有 ≤2 个实字（「嗯」「哦」「二」「ah」）才丢弃，其余保留；
+    ///   3. 合并成 utterance：间隔 ≤4s、总时长 ≤45s、字数 ≤140、片段数 ≤6 就接在同一条；
+    ///      句末标点不再作为硬断点（ASR 的中文标点不可靠，短段常被补句号）。
+    public func utterances(_ input: [Sentence]) -> UtteranceBuild {
+        var rejected = 0
+        var list: [Sentence] = []
+        for sentence in Self.ordered(input) {
+            let text = sentence.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, Self.lexicalCount(text) > 0 else { continue }
+            if Self.isRepetitionHallucination(text) {
+                rejected += 1
+                continue
+            }
+            let start = sentence.start.isFinite ? max(0, sentence.start) : 0
+            let duration = sentence.duration.isFinite && sentence.duration > 0 ? sentence.duration : 0.05
+            list.append(Sentence(text: text, start: start, duration: duration))
+        }
+
+        var absorbed = 0
+        var dropped = 0
+        while true {
+            var changed = false
+            for index in list.indices {
+                let current = list[index]
+                guard isFragment(current) else { continue }
+                let prevGap = index > 0 ? current.start - list[index - 1].end : .infinity
+                let nextGap = index + 1 < list.count ? list[index + 1].start - current.end : .infinity
+                let canPrev = prevGap <= absorbGap
+                let canNext = nextGap <= absorbGap
+                if canPrev || canNext {
+                    if canPrev, !canNext || prevGap <= nextGap {
+                        list[index - 1] = joined(list[index - 1], current)
+                    } else {
+                        list[index + 1] = joined(current, list[index + 1])
+                    }
+                    list.remove(at: index)
+                    absorbed += 1
+                    changed = true
+                    break
+                }
+                if Self.lexicalCount(current.text) <= 2 {
+                    list.remove(at: index)
+                    dropped += 1
+                    changed = true
+                    break
+                }
+            }
+            if !changed { break }
+        }
+
+        var result: [Sentence] = []
+        var sentenceCounts: [Int] = []
+        for sentence in list {
+            if let last = result.last, let index = result.indices.last {
+                let gap = sentence.start - last.end
+                let span = max(last.end, sentence.end) - min(last.start, sentence.start)
+                let characters = last.text.count + sentence.text.count
+                if gap <= joinGap,
+                   span <= maxUtteranceDuration,
+                   characters <= maxUtteranceCharacters,
+                   sentenceCounts[index] < maxUtteranceSentences {
+                    result[index] = joined(last, sentence)
+                    sentenceCounts[index] += 1
+                    continue
+                }
+            }
+            result.append(sentence)
+            sentenceCounts.append(1)
+        }
+        // 拼接后复核重复幻觉：碎片各自看都正常（「哥哥」+「哥哥」+「嘿Siri」、
+        // 「买买」+「买买那」+「课本的课都了」），接成一条原话后才出现 ≥4 连字，
+        // 必须在成条后整条拒识，否则又会作为一条「原话」进入话题整理。
+        let cleaned = result.filter { !Self.isRepetitionHallucination($0.text) }
+        rejected += result.count - cleaned.count
+        return UtteranceBuild(
+            utterances: cleaned,
+            absorbedFragments: absorbed,
+            droppedIsolatedFragments: dropped,
+            rejectedHallucinations: rejected
+        )
+    }
+
+    /// 实字（字母/数字，含汉字）数量：标点、空格不计。
+    public static func lexicalCount(_ text: String) -> Int {
+        text.reduce(into: 0) { count, character in
+            if character.isLetter || character.isNumber { count += 1 }
+        }
+    }
+
+    /// 重复幻觉：同一字连续 ≥4 次，或去重后占比 ≤1/3（「好好好好好好」「哦哦哦哦」「谢谢谢谢」）。
+    /// 真机噪声/音乐段里 Whisper 与 SpeechAnalyzer 都会输出这类重复串，它们不是有效原话。
+    public static func isRepetitionHallucination(_ text: String) -> Bool {
+        let compact = Array(text.filter { $0.isLetter || $0.isNumber })
+        guard compact.count >= 4 else { return false }
+        var maxRun = 1
+        var run = 1
+        for index in 1..<compact.count {
+            if compact[index] == compact[index - 1] {
+                run += 1
+                if run > maxRun { maxRun = run }
+            } else {
+                run = 1
+            }
+        }
+        if maxRun >= 4 { return true }
+        // 去重占比只对汉字判断：英文只有 26 个字母，正常英文句子（50 字）的去重占比
+        // 也常在 0.3 以下，按全字符算会把真英文整句误判成重复幻觉。
+        let han = compact.filter { character in
+            character.unicodeScalars.count == 1
+                && (0x4E00...0x9FFF).contains(character.unicodeScalars.first!.value)
+        }
+        guard han.count >= 4 else { return false }
+        return Double(Set(han).count) / Double(han.count) <= 0.34
+    }
+
+    private func isFragment(_ sentence: Sentence) -> Bool {
+        sentence.duration < fragmentDuration || Self.lexicalCount(sentence.text) < fragmentCharacters
     }
 
     // MARK: - 文本拼接

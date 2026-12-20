@@ -131,8 +131,11 @@ public enum SpeechActivity {
         public var blockSeconds: Double = 0.02
         public var thresholdDB: Double = 8
         public var absoluteGateDB: Double = -62
-        public var minSpeechSeconds: Double = 0.10
-        public var mergeGapSeconds: Double = 0.30
+        /// 最短活动段 0.30s（原 0.10s）：0.1s 级能量抖动在真机噪声里被算成独立语音段，
+        /// 600s 录音被切成 82~171 段（平均 2.5~4.3s），审计缺口/补转窗与后续断句随之碎片化。
+        public var minSpeechSeconds: Double = 0.30
+        /// 活动段合并间隔 0.70s（原 0.30s）：自然换气/音节间停顿不应拆段；同一句内的短降噪不断开。
+        public var mergeGapSeconds: Double = 0.70
         public var paddingSeconds: Double = 0.20
 
         public init() {}

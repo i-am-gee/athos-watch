@@ -48,8 +48,14 @@ enum AudioNormalizer {
 
     /// 目标：说话段 RMS 拉到 −20 dBFS（峰值大约 −6 dBFS，留足余量）。
     static let targetSpeechRMSDB: Double = -20
-    /// 最多放大 42 dB：再低就只是底噪，放大没有意义还容易把噪声识别成字。
-    static let maxGainDB: Double = 42
+    /// 最多放大 36 dB（2026-12-20 21:47 从 42 下调，此前试过 24 但真机回退）。
+    ///
+    /// 真机 2026-12-20 同日同段 600s 对照（`seg-20261220-101435-478.m4a`，语音 RMS −56.5 dB）：
+    ///   - 42 dB 上限（实际 +36.5 dB）：SpeechAnalyzer 覆盖 27.8%→48.8%，WhisperKit 20.4%；
+    ///   - 24 dB 上限（实际 +24.0 dB）：SpeechAnalyzer 降至 29.3%，WhisperKit 仅 8.8%（33 段/90 词）。
+    /// 识别引擎依赖足够的输入电平，放大不足（约 −32 dBFS）带来的漏识别比削波更伤；
+    /// 36 dB 上限对 −52~−57 dB 的录音几乎等同原来的实际增益（+32~+36 dB），只裁掉更极端的过度放大。
+    static let maxGainDB: Double = 36
 
     // MARK: 入口
 

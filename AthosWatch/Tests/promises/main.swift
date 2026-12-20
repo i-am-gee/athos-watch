@@ -272,6 +272,65 @@ check("收尾引号跟在本句后面", split.count >= 3 && split[2].hasSuffix("
       split.count >= 3 ? split[2] : "-")
 check("无标点的整句原样保留", ParagraphGrouper.splitSentences("没有标点的一句话") == ["没有标点的一句话"])
 
+// 7. 原话聚合（2026-12-20）：碎片吸收、桥接未识别空洞、重复幻觉拒识、孤立极短丢弃
+let bridged = grouper.utterances(sentences([
+    ("第一段完整的发言内容。", 0, 3),
+    ("中间隔了三秒半的另一句话。", 6.5, 3),
+    ("隔了十秒才说的下一段。", 19.5, 3),
+]))
+check("4 秒内间隔桥接成一条原话", bridged.utterances.count == 2, "实际 \(bridged.utterances.count) 条：\(bridged.utterances.map(\.text))")
+check("桥接后文本按时间顺序相连",
+      bridged.utterances.first?.text == "第一段完整的发言内容。中间隔了三秒半的另一句话。",
+      bridged.utterances.first?.text ?? "-")
+
+let absorbedFragment = grouper.utterances(sentences([
+    ("今日安排就是这样。", 0, 2),
+    ("嗯", 2.5, 0.5),
+]))
+check("碎片吸收进最近邻", absorbedFragment.utterances.count == 1 && absorbedFragment.absorbedFragments == 1,
+      "\(absorbedFragment.utterances.count) 条 / 吸收 \(absorbedFragment.absorbedFragments)")
+check("吸收后文本保留碎片内容", absorbedFragment.utterances.first?.text == "今日安排就是这样。嗯",
+      absorbedFragment.utterances.first?.text ?? "-")
+
+let isolatedFragment = grouper.utterances(sentences([
+    ("他在说今天的安排。", 0, 2),
+    ("二", 100, 2.2),
+]))
+check("孤立单字碎片不单独成原话", isolatedFragment.utterances.count == 1 && isolatedFragment.droppedIsolatedFragments == 1,
+      "\(isolatedFragment.utterances.count) 条 / 丢弃 \(isolatedFragment.droppedIsolatedFragments)")
+
+let hallucinated = grouper.utterances(sentences([
+    ("哦哦哦哦哦哦", 10, 3),
+    ("正常的一句话内容。", 20, 2),
+    ("好好好好好好", 30, 1),
+]))
+check("重复串被拒识为幻觉", hallucinated.rejectedHallucinations == 2 && hallucinated.utterances.map(\.text) == ["正常的一句话内容。"],
+      "拒识 \(hallucinated.rejectedHallucinations) · \(hallucinated.utterances.map(\.text))")
+check("正常英文句子不因去重占比被误判为重复幻觉",
+      !ParagraphGrouper.isRepetitionHallucination("I think that the thing is that there is the thing that they think"))
+check("中文去重占比低仍拒识", ParagraphGrouper.isRepetitionHallucination("谢谢谢谢"))
+
+let runOnUtterance = grouper.utterances(sentences([
+    ("第一句。", 0, 1), ("第二句。", 1.2, 1), ("第三句。", 2.4, 1),
+    ("第四句。", 3.6, 1), ("第五句。", 4.8, 1),
+]))
+check("连续短句合并成一条原话（不再一句一条）", runOnUtterance.utterances.count == 1,
+      "实际 \(runOnUtterance.utterances.count) 条：\(runOnUtterance.utterances.map(\.text))")
+check("连续短句被碎片吸收后文本不断裂", runOnUtterance.utterances.first?.text == "第一句。第二句。第三句。第四句。第五句。",
+      runOnUtterance.utterances.first?.text ?? "-")
+
+// 真机 2026-12-20 落盘实证：碎片各自正常，拼接后出现「哥哥哥哥嘿Siri」「买买买买那…」→ 成条后整条拒识
+let joinedRun = grouper.utterances(sentences([
+    ("哥哥", 10, 2), ("哥哥", 12, 2), ("嘿Siri", 14.5, 2),
+]))
+check("拼接后才出现的连续重复串整条拒识", joinedRun.utterances.isEmpty && joinedRun.rejectedHallucinations == 1,
+      "\(joinedRun.utterances.map(\.text)) / 拒识 \(joinedRun.rejectedHallucinations)")
+let joinedRun2 = grouper.utterances(sentences([
+    ("买买", 20, 2), ("买买那", 22, 2), ("课本的课都了", 24, 2),
+]))
+check("碎片拼接出的四连字整条拒识", joinedRun2.utterances.isEmpty && joinedRun2.rejectedHallucinations == 1,
+      "\(joinedRun2.utterances.map(\.text)) / 拒识 \(joinedRun2.rejectedHallucinations)")
+
 print()
 print("---------------------------------------------")
 print("时间线（周条、小时活动、当天承诺）：")
@@ -564,6 +623,18 @@ check("新稿 0 字永远保留旧稿", TranscriptDowngradePolicy.shouldKeep(old
 let halfOld = TranscriptDowngradePolicy.Snapshot(complete: nil, characters: 100, gapSeconds: 0)
 let halfNew = TranscriptDowngradePolicy.Snapshot(complete: true, characters: 20, gapSeconds: 0)
 check("新稿不足旧稿一半保留旧稿", TranscriptDowngradePolicy.shouldKeep(old: halfOld, new: halfNew))
+// 新管线（utterance 聚合 + 质量门控）替换旧管线碎片稿：真机实例旧 154 字/缺口 293.4s → 新 141 字/缺口 312.9s
+let fragmentedOld = TranscriptDowngradePolicy.Snapshot(complete: false, characters: 154, gapSeconds: 293.4, pipelineVersion: 0)
+let gatedNew = TranscriptDowngradePolicy.Snapshot(complete: false, characters: 141, gapSeconds: 312.9, pipelineVersion: 2)
+check("新管线稿可替换字数略少、缺口略大的旧管线碎片稿", !TranscriptDowngradePolicy.shouldKeep(old: fragmentedOld, new: gatedNew))
+let gateBroken = TranscriptDowngradePolicy.Snapshot(complete: false, characters: 50, gapSeconds: 312.9, pipelineVersion: 2)
+check("新管线文字不足旧稿六成仍保留旧稿", TranscriptDowngradePolicy.shouldKeep(old: fragmentedOld, new: gateBroken))
+let gateHugeGap = TranscriptDowngradePolicy.Snapshot(complete: false, characters: 150, gapSeconds: 400, pipelineVersion: 2)
+check("新管线缺口显著扩大仍保留旧稿", TranscriptDowngradePolicy.shouldKeep(old: fragmentedOld, new: gateHugeGap))
+let samePipelineOld = TranscriptDowngradePolicy.Snapshot(complete: false, characters: 154, gapSeconds: 293.4, pipelineVersion: 2)
+check("同管线仍按原口径保留字数少且缺口大的旧稿", TranscriptDowngradePolicy.shouldKeep(old: samePipelineOld, new: gatedNew))
+let emptyGateNew = TranscriptDowngradePolicy.Snapshot(complete: false, characters: 0, gapSeconds: 312.9, pipelineVersion: 2)
+check("新管线 0 字仍保留旧稿", TranscriptDowngradePolicy.shouldKeep(old: fragmentedOld, new: emptyGateNew))
 
 // 修订版本门控（H04）：旧协议不占用第 1 版
 check("旧协议处理过后，手机升级 rev1 可作修订进入",

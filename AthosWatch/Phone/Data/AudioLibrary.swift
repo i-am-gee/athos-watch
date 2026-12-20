@@ -95,6 +95,9 @@ final class AudioLibrary: ObservableObject {
         var gaps: [TranscriptGap]? = nil
         /// 这份转写对应的源音频内容摘要（可选）：同 ID 替换文件时用于判断旧记录是否还适用。
         var sourceDigest: String? = nil
+        /// 产出这份转写的切分管线版本（可选，nil=旧管线）：2 = utterance 级聚合 + 质量门控。
+        /// 降级比较时新管线稿可以替换旧管线稿的碎片型旧稿（见 `TranscriptDowngradePolicy`）。
+        var pipelineVersion: Int? = nil
 
         var textCharCount: Int { chunks.reduce(0) { $0 + $1.text.count } }
         var gapSeconds: Double { (gaps ?? []).reduce(0) { $0 + $1.duration } }
@@ -428,7 +431,8 @@ final class AudioLibrary: ObservableObject {
         engine: String,
         gaps: [TranscriptGap] = [],
         complete: Bool? = true,
-        sourceDigest: String? = nil
+        sourceDigest: String? = nil,
+        pipelineVersion: Int? = nil
     ) -> SaveOutcome {
         let old = records[segmentID]
         // 防降级只适用于「同一份音频」的转写：同 ID 但内容已替换（摘要不同）时
@@ -441,12 +445,14 @@ final class AudioLibrary: ObservableObject {
             let oldSnapshot = TranscriptDowngradePolicy.Snapshot(
                 complete: old.complete,
                 characters: old.textCharCount,
-                gapSeconds: old.gapSeconds
+                gapSeconds: old.gapSeconds,
+                pipelineVersion: old.pipelineVersion ?? 0
             )
             let newSnapshot = TranscriptDowngradePolicy.Snapshot(
                 complete: complete,
                 characters: chunks.reduce(0) { $0 + $1.text.count },
-                gapSeconds: gaps.reduce(0) { $0 + $1.duration }
+                gapSeconds: gaps.reduce(0) { $0 + $1.duration },
+                pipelineVersion: pipelineVersion ?? 0
             )
             if TranscriptDowngradePolicy.shouldKeep(old: oldSnapshot, new: newSnapshot) {
                 LinkLog.write("手机：\(segmentID) 新稿不如旧稿（旧 \(old.textCharCount) 字/缺口 \(String(format: "%.1f", old.gapSeconds))s/complete=\(String(describing: old.complete))，新 \(newSnapshot.characters) 字/缺口 \(String(format: "%.1f", newSnapshot.gapSeconds))s/complete=\(String(describing: complete))），保留旧稿")
@@ -465,7 +471,8 @@ final class AudioLibrary: ObservableObject {
             revision: nextRevision,
             complete: complete,
             gaps: gaps,
-            sourceDigest: sourceDigest
+            sourceDigest: sourceDigest,
+            pipelineVersion: pipelineVersion
         )
         // 提交顺序：先让墓碑/版本号可靠落盘，再写正文，最后更新内存；
         // 任何一步失败都恢复旧状态并返回 .failed，不谎报保存成功（G05）。

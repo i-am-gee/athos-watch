@@ -49,17 +49,30 @@ public enum TranscriptDowngradePolicy {
         public var complete: Bool?
         public var characters: Int
         public var gapSeconds: Double
+        /// 切分管线版本：0 = 旧管线（或历史记录无字段），2 = utterance 级聚合 + 质量门控。
+        public var pipelineVersion: Int
 
-        public init(complete: Bool?, characters: Int, gapSeconds: Double) {
+        public init(complete: Bool?, characters: Int, gapSeconds: Double, pipelineVersion: Int = 0) {
             self.complete = complete
             self.characters = characters
             self.gapSeconds = gapSeconds
+            self.pipelineVersion = pipelineVersion
         }
     }
 
     public static func shouldKeep(old: Snapshot, new: Snapshot) -> Bool {
         // 旧稿有字、新稿一个字都没有：任何情况下都不覆盖
         if old.characters > 0 && new.characters == 0 { return true }
+        // 新管线稿替换旧管线稿：2026-12-20 真机旧稿 21 条碎片（154 字、缺口 293.4s），
+        // 新管线聚合+门控后 15 条原话（141 字、缺口 312.9s）——字数略少、缺口略大是因为
+        // 幻觉/极短碎片被拒识，不能按旧口径的「字数与缺口」把它挡回去。
+        // 新管线至少保留旧稿六成文字且缺口不显著扩大（≤20%+5s）时才允许替换。
+        if new.pipelineVersion > old.pipelineVersion {
+            if old.characters == 0 { return false }
+            let enoughText = new.characters * 5 >= old.characters * 3
+            let gapOK = new.gapSeconds <= old.gapSeconds * 1.2 + 5
+            if enoughText && gapOK { return false }
+        }
         // 旧稿至少 20 字，新稿不到一半：明显更差
         if old.characters >= 20 && new.characters * 2 < old.characters { return true }
         // 旧稿是核对过的完整稿，新稿不完整：保留旧稿

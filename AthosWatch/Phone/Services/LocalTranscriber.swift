@@ -190,7 +190,7 @@ enum LocalTranscriber {
                     glossary: glossary,
                     progress: progress
                 )
-                let sentences = grouping(cloud.sentences)
+                let sentences = grouping(cloud.sentences, engine: cloud.engine)
                 guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
                 progress?(TranscriptionProgress(stage: .auditing, engine: cloud.engine, note: "核对转写完整度"))
                 // 纯文本响应的按比例时间只是近似定位，不进入完整度审计的证据。
@@ -296,7 +296,7 @@ enum LocalTranscriber {
                 // 被拆成四句 15 秒不会绕过「只信首尾各 10 秒」的截断（N03）。
                 let mainSpans = analyzerOutput.auditSpans
                 var audit = auditor(mainSpans, report: report, hasText: !raw.isEmpty)
-                let grouped = grouping(raw)
+                let grouped = grouping(raw, engine: "speech-analyzer")
                 if audit.isComplete, !grouped.isEmpty {
                     logAudit(audit, engine: "speech-analyzer")
                     return bestOutcome(
@@ -319,7 +319,7 @@ enum LocalTranscriber {
                         if !merged.isEmpty {
                             logAudit(mergedAudit, engine: "speech-analyzer+repair")
                             return bestOutcome(
-                                Outcome(sentences: grouping(merged), engine: "speech-analyzer", audit: mergedAudit, quality: analyzerQuality),
+                                Outcome(sentences: grouping(merged, engine: "speech-analyzer+repair"), engine: "speech-analyzer", audit: mergedAudit, quality: analyzerQuality),
                                 whisperCandidate
                             )
                         }
@@ -328,7 +328,7 @@ enum LocalTranscriber {
                         // 补转没带来新文字，但主引擎有部分结果：保留部分稿与缺口，不谎称完整。
                         logAudit(audit, engine: "speech-analyzer(partial)")
                         return bestOutcome(
-                            Outcome(sentences: grouping(raw), engine: "speech-analyzer", audit: audit, quality: analyzerQuality),
+                            Outcome(sentences: grouping(raw, engine: "speech-analyzer"), engine: "speech-analyzer", audit: audit, quality: analyzerQuality),
                             whisperCandidate
                         )
                     }
@@ -363,7 +363,7 @@ enum LocalTranscriber {
                     audit = auditor(fineSpans, report: report, failedRanges: failedRanges, hasText: !raw.isEmpty)
                 }
             }
-            let sentences = grouping(raw)
+            let sentences = grouping(raw, engine: result.engine)
             guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
             logAudit(audit, engine: result.engine)
             return bestOutcome(Outcome(sentences: sentences, engine: result.engine, audit: audit), whisperCandidate)
@@ -376,6 +376,10 @@ enum LocalTranscriber {
             throw TranscribeError.failed(detail)
         }
     }
+
+    /// 当前切分管线版本（落盘记录带此版本，供旧稿降级比较识别口径）：
+    /// 2 = utterance 级原话聚合（桥接 4s 空洞、吸收 6s 内碎片、拒识重复幻觉）+ 引擎质量门控。
+    static let pipelineVersion = 2
 
     /// 单个缺口达到该秒数 = 一大段疑似语音没有任何识别文字（不是换气/半句停顿）。
     /// 真机 10 分钟录音上观察到 WhisperKit 首窗偶发整窗未转出（0–30s 丢失、缺口 46.3s 中约 23s 在此），
@@ -414,6 +418,14 @@ enum LocalTranscriber {
         let b = score(alternative)
         if a.complete != b.complete { return a.complete > b.complete ? primary : alternative }
         if a.largeGap != b.largeGap { return a.largeGap < b.largeGap ? primary : alternative }
+        // 2026-12-20 真机同一段 600s 实测：SpeechAnalyzer 覆盖 27.8%~48.8%，WhisperKit 仅 8.8%~20.4%。
+        // 两者都残缺时若仍按「词级时间可靠」把覆盖低 20 多个百分点的 Whisper 判胜，
+        // 近半段内容没有任何文字。覆盖差距悬殊（≥15 个百分点且高覆盖方至少 1.5 倍）时覆盖率优先。
+        let higherCoverage = max(a.coverage, b.coverage)
+        let lowerCoverage = min(a.coverage, b.coverage)
+        if higherCoverage - lowerCoverage >= 0.15, higherCoverage >= lowerCoverage * 1.5 {
+            return a.coverage > b.coverage ? primary : alternative
+        }
         if a.reliableTiming != b.reliableTiming { return a.reliableTiming > b.reliableTiming ? primary : alternative }
         if a.anomalies != b.anomalies { return a.anomalies < b.anomalies ? primary : alternative }
         if abs(a.coverage - b.coverage) > 0.01 { return a.coverage > b.coverage ? primary : alternative }
@@ -437,7 +449,7 @@ enum LocalTranscriber {
             progress: progress
         )
         guard !result.sentences.isEmpty else { return nil }
-        let grouped = grouping(result.sentences)
+        let grouped = grouping(result.sentences, engine: WhisperTranscription.engineLabel)
         guard !grouped.isEmpty else { return nil }
         if result.quality.requiresSecondaryRecognition {
             let quality = result.quality
@@ -471,8 +483,20 @@ enum LocalTranscriber {
         }
     }
 
-    private static func grouping(_ sentences: [Sentence]) -> [Sentence] {
-        grouper.group(grouper.mergeUnfinished(sentences))
+    /// 原话条目聚合（2026-12-20）：输入 ASR 片段，输出可直接当作「一条原话」的 utterance。
+    ///
+    /// 旧实现 `group(mergeUnfinished(...))` 要求「上一句没有句末标点 + 间隔 <2.5s」且每段 ≤3 句，
+    /// 真机上 92% 相邻片段间隔 ≥2s、Whisper 又常给短段补句号，结果 7 段 600s 切成 102 条碎片
+    /// （60% <5s、仅 15% 有句末标点），每条都成了独立原话。现在由 `ParagraphGrouper.utterances`
+    /// 统一做重复幻觉拒识、碎片吸收与按间隔/时长/字数合并，并把计数写进日志便于真机核对。
+    private static func grouping(_ sentences: [Sentence], engine: String) -> [Sentence] {
+        let build = grouper.utterances(sentences)
+        LinkLog.write(String(
+            format: "手机：原话聚合 %@ 输入 %d 句 → %d 条（吸收碎片 %d · 丢弃孤立极短 %d · 拒识重复 %d）",
+            engine, sentences.count, build.utterances.count,
+            build.absorbedFragments, build.droppedIsolatedFragments, build.rejectedHallucinations
+        ))
+        return build.utterances
     }
 
     // MARK: 完整度审计与缺口补转
@@ -720,8 +744,23 @@ enum LocalTranscriber {
             }
             // 审计区间在原始 result 层构造并截断，再交给展示拆句——顺序反了（先拆句
             // 再按句截断）时，一条 60 秒 result 拆成四句 15 秒会全部绕过截断。
-            var rawSpans: [TranscriptSpan] = []
+            //
+            // 质量门控（2026-12-20）：极短（<1s）且低置信（<0.35 占多数）的 result 是噪声碎片
+            // （真机上出现过「嘿Siri」「二」这类），既不进入原话，也不计入已覆盖文字。
+            var keptResults: [SpeechTranscriber.Result] = []
+            var rejectedResults = 0
             for result in results {
+                if isLowConfidenceFragment(result) {
+                    rejectedResults += 1
+                } else {
+                    keptResults.append(result)
+                }
+            }
+            if rejectedResults > 0 {
+                LinkLog.write("手机：SpeechAnalyzer 质量门控 拒识极短低置信 \(rejectedResults) 条")
+            }
+            var rawSpans: [TranscriptSpan] = []
+            for result in keptResults {
                 // 只有真的产出非空文字的 result 才能证明覆盖，也才配带审计区间（R06）：
                 // 空文本 result 的时间不能算已识别；有文字但没有有效时间戳的 result
                 // 不产生区间，交给 `hasRecognizedText: true` 判「未核对」而不是静默。
@@ -734,7 +773,7 @@ enum LocalTranscriber {
                 rawSpans.append(TranscriptSpan(start: lower, end: lower + duration))
             }
             let auditSpans = TranscriptSpans.cappedEdges(rawSpans, maxDuration: 20)
-            return AnalyzerOutput(sentences: sentences(from: results), auditSpans: auditSpans, quality: quality)
+            return AnalyzerOutput(sentences: sentences(from: keptResults), auditSpans: auditSpans, quality: quality)
         } catch {
             collector.cancel()
             await analyzer.cancelAndFinishNow()
@@ -784,6 +823,25 @@ enum LocalTranscriber {
             lowConfidenceRatio: ratio,
             requiresSecondaryRecognition: ratio > 0.4
         )
+    }
+
+    /// 是否应拒识的「极短低置信」result：时长 <1s、实字 ≤3，且置信度样本里低置信（<0.35）过半。
+    /// 没有置信度属性时保守放行（不凭时长臆断）。
+    @available(iOS 26.0, *)
+    private static func isLowConfidenceFragment(_ result: SpeechTranscriber.Result) -> Bool {
+        let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+        let lexical = ParagraphGrouper.lexicalCount(text)
+        let duration = result.range.duration.seconds
+        guard lexical > 0, lexical <= 3, duration.isFinite, duration < 1.0 else { return false }
+        var samples = 0
+        var low = 0
+        for run in result.text.runs {
+            guard let value = run[AttributeScopes.SpeechAttributes.ConfidenceAttribute.self], value.isFinite else { continue }
+            samples += 1
+            if value < 0.35 { low += 1 }
+        }
+        guard samples > 0 else { return false }
+        return Double(low) / Double(samples) > 0.5
     }
 
     /// 把 SpeechTranscriber 的 result 展开成带时间的句子。

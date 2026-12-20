@@ -583,7 +583,8 @@ final class PhoneLink: NSObject, ObservableObject {
                 engine: outcome.engine,
                 gaps: audit.gaps,
                 complete: complete,
-                sourceDigest: identity?.digest
+                sourceDigest: identity?.digest,
+                pipelineVersion: LocalTranscriber.pipelineVersion
             )
             let record: AudioLibrary.TranscriptRecord
             switch saved {

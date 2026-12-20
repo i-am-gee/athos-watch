@@ -182,9 +182,17 @@ enum WhisperTranscription {
         var segmentInvalidTimes = 0
         var droppedNoText = 0
         var droppedSamples: [String] = []
+        // 质量门控（2026-12-20）：低置信 / 高无语音概率 / 极短且低置信的段是噪声或幻觉
+        // （真机日志里的「谢谢」「ah」「二」、平均对数概率 −1.93 的乱码段），
+        // 旧逻辑只要非空且时间合法就全部成句，碎片因此成为独立原话。
+        // 拒识的段其词也不再计入覆盖：审计要如实显示为缺口，而不是拿幻觉文字充数。
+        var gateRejected = 0
+        var gateRejectedSeconds = 0.0
+        var gateSamples: [String] = []
+        var rejectedKeys = Set<String>()
         var sentences: [ParagraphGrouper.Sentence] = []
-        for result in results {
-            for segment in result.segments {
+        for (resultIndex, result) in results.enumerated() {
+            for (segmentIndex, segment) in result.segments.enumerated() {
                 let rawText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let text = language == "zh" ? Self.normalizedChinese(rawText) : rawText
                 guard !text.isEmpty, text.contains(where: { $0.isLetter || $0.isNumber }) else {
@@ -201,16 +209,53 @@ enum WhisperTranscription {
                     segmentInvalidTimes += 1
                     continue
                 }
+                let words = segment.words ?? []
+                let meanProbability: Double? = words.isEmpty
+                    ? nil
+                    : words.reduce(0.0) { $0 + Double($1.probability) } / Double(words.count)
+                let duration = end - start
+                let lexical = ParagraphGrouper.lexicalCount(text)
+                let noSpeech = Double(segment.noSpeechProb)
+                let logProb = Double(segment.avgLogprob)
+                var rejectReason: String?
+                if noSpeech > 0.6 {
+                    rejectReason = "无语音概率"
+                } else if logProb < -1.0 {
+                    rejectReason = "低对数概率"
+                } else if duration < 1.0, lexical <= 3, logProb < -0.7 || (meanProbability ?? 1) < 0.5 {
+                    rejectReason = "极短低置信"
+                }
+                if let rejectReason {
+                    gateRejected += 1
+                    gateRejectedSeconds += duration
+                    rejectedKeys.insert("\(resultIndex)#\(segmentIndex)")
+                    if gateSamples.count < 6 {
+                        gateSamples.append(String(
+                            format: "%.2f-%.2fs %@ lp=%.2f nsp=%.2f p=%@",
+                            start, end, rejectReason, logProb, noSpeech,
+                            meanProbability.map { String(format: "%.2f", $0) } ?? "-"
+                        ))
+                    }
+                    continue
+                }
                 sentences.append(ParagraphGrouper.Sentence(
                     text: text,
                     start: start,
-                    duration: end - start
+                    duration: duration
                 ))
             }
         }
+        if gateRejected > 0 {
+            LinkLog.write(String(
+                format: "手机：WhisperKit 质量门控 拒识 %d 条（低置信/无语音概率/极短）共 %.1fs〔%@〕",
+                gateRejected,
+                gateRejectedSeconds,
+                gateSamples.joined(separator: " | ")
+            ))
+        }
         LinkLog.write(String(
-            format: "手机：WhisperKit 句子过滤 原始段=%d 成句=%d 无文字丢弃=%d〔%@〕 前3段=%@",
-            allSegments.count, sentences.count, droppedNoText, droppedSamples.joined(separator: " | "),
+            format: "手机：WhisperKit 句子过滤 原始段=%d 成句=%d 无文字丢弃=%d 质量拒识=%d〔%@〕 前3段=%@",
+            allSegments.count, sentences.count, droppedNoText, gateRejected, droppedSamples.joined(separator: " | "),
             allSegments.prefix(3).map {
                 String(format: "%.2f-%.2f「%@」", Double($0.start), Double($0.end), String($0.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(14)))
             }.joined(separator: " | ")
@@ -235,7 +280,9 @@ enum WhisperTranscription {
                 Double(result.segments.first?.start ?? -1),
                 Double(result.segments.last?.end ?? -1)
             ))
-            for segment in result.segments {
+            for (segmentIndex, segment) in result.segments.enumerated() {
+                // 质量门控拒识的段：其词不算已覆盖文字，审计要如实显示缺口
+                if rejectedKeys.contains("\(resultIndex)#\(segmentIndex)") { continue }
                 for word in segment.words ?? [] {
                     let token = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !token.isEmpty else { continue }

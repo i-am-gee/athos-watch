@@ -150,6 +150,14 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 4)
+                    if settings.transcriptionMode == .cloud && !settings.isCloudConfigured {
+                        Label("云端转写尚未配置完整：请在下方填写 Base URL、API Key 与模型，否则新录音转写会提示未配置。", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
@@ -481,32 +489,76 @@ struct SettingsView: View {
     }
 
     private var modeSwitch: some View {
-        HStack(spacing: 4) {
-            ForEach(AppSettings.TranscriptionMode.allCases) { mode in
-                let selected = settings.transcriptionMode == mode
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        settings.transcriptionMode = mode
-                    }
-                } label: {
-                    Text(mode.label)
-                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
-                        .foregroundStyle(selected ? Theme.ink : .secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(
-                            selected ? Color(.systemBackground) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        )
-                        .shadow(color: selected ? .black.opacity(0.07) : .clear, radius: 4, x: 0, y: 1)
-                        .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("转写方式")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                HStack(spacing: 4) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("当前：\(settings.transcriptionMode.label)")
+                        .font(.system(size: 11, weight: .semibold))
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
+                .foregroundStyle(Theme.accent)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("当前选择的转写方式：\(settings.transcriptionMode.label)")
+            }
+
+            HStack(spacing: 8) {
+                ForEach(AppSettings.TranscriptionMode.allCases) { mode in
+                    let selected = settings.transcriptionMode == mode
+                    Button {
+                        selectMode(mode)
+                    } label: {
+                        VStack(spacing: 5) {
+                            Image(systemName: modeIcon(mode))
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(height: 20)
+                            Text(mode.label)
+                                .font(.system(size: 12, weight: selected ? .semibold : .regular))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 10, weight: .semibold))
+                                .opacity(selected ? 1 : 0.35)
+                        }
+                        .foregroundStyle(selected ? Color.white : Theme.ink.opacity(0.75))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(selected ? Theme.accent : Color(.tertiarySystemFill))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(selected ? Theme.accent : Theme.ink.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(mode.label)
+                    .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+                    .accessibilityValue(selected ? "已选中" : "未选中")
+                }
             }
         }
-        .padding(4)
-        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func selectMode(_ mode: AppSettings.TranscriptionMode) {
+        guard settings.transcriptionMode != mode else { return }
+        withAnimation(.snappy(duration: 0.2)) {
+            settings.transcriptionMode = mode
+        }
+    }
+
+    private func modeIcon(_ mode: AppSettings.TranscriptionMode) -> String {
+        switch mode {
+        case .local: return "iphone"
+        case .system: return "waveform"
+        case .cloud: return "cloud"
+        }
     }
 
     // MARK: - 语义整理（端侧 Qwen3-4B / MLX）

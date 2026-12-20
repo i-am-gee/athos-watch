@@ -14,6 +14,8 @@ struct TopicTimelineView: View {
     @ObservedObject private var actionStore = ActionEditStore.shared
     @ObservedObject private var outbox = CommandOutbox.shared
     @ObservedObject private var diagnosticAck = DiagnosticAckStore.shared
+    @ObservedObject private var transcriptionMonitor = TranscriptionMonitor.shared
+    @ObservedObject private var audioLibrary = AudioLibrary.shared
     @EnvironmentObject private var promiseStore: PromiseStore
     @StateObject private var playback = AudioPlayback()
 
@@ -526,6 +528,19 @@ struct TopicTimelineView: View {
                     icon: "text.bubble",
                     highlight: density.isKnownCount
                 )
+                if let liveTranscription = dayTranscriptionProgress {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text(liveTranscription.stage == .queued ? "等待转写" : liveTranscription.title)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.accent)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Theme.accent.opacity(0.08), in: Capsule())
+                    .accessibilityLabel("转写进度：\(liveTranscription.title) \(liveTranscription.detailText)")
+                }
                 if status == .organizing {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
@@ -555,6 +570,13 @@ struct TopicTimelineView: View {
         }
     }
 
+    /// 当前选中日期下仍在进行/排队的转写任务（取最早开始的一条用于顶部提示）。
+    private var dayTranscriptionProgress: TranscriptionProgress? {
+        let ids = Set(audioLibrary.items(on: selected).map(\.id))
+        let active = transcriptionMonitor.live.filter { ids.contains($0.key) && $0.value.progress.stage.isActive }
+        return active.values.min { $0.startedAt < $1.startedAt }?.progress
+    }
+
     private func stateSummaryText(status: TopicStore.DayStatus, density: TopicDayDensity) -> String {
         switch density.state {
         case .organizing: return "整理中"
@@ -581,16 +603,11 @@ struct TopicTimelineView: View {
     }
 
     private func densitySection(proxy: ScrollViewProxy) -> some View {
-        let days = TopicDensityRules.weekDays(containing: selected, calendar: calendar)
-            .map { topics.density(for: $0) }
-        return WeekDensityStrip(
-            weekDays: days,
+        DayDensityStrip(
             selected: selected,
             calendar: calendar,
             density: { topics.density(for: $0) },
             onSelect: { selectDay($0, focus: true, proxy: proxy, scroll: true) },
-            onPreviousWeek: { shiftWeek(-7, proxy: proxy) },
-            onNextWeek: { shiftWeek(7, proxy: proxy) },
             onOpenMonth: { showMonthCalendar = true }
         )
     }

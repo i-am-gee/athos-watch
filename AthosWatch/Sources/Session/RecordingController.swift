@@ -69,6 +69,8 @@ final class RecordingController: ObservableObject {
     private var interruptionObserver: NSObjectProtocol?
     /// 本轮采集期间是否收到过保存类错误。
     private var saveFailureThisSession = false
+    /// `-chunk` 调试覆盖：显式指定硬上限时使用，否则默认自适应硬上限 180 秒。
+    private var chunkOverrideSeconds: Double?
 
     init() {
         bind()
@@ -107,11 +109,12 @@ final class RecordingController: ObservableObject {
             config.absoluteGateDBFS = Float(min(max(value, -75), -40))
             LinkLog.write(String(format: "启动参数：绝对门限 absGate=%.1f dBFS", config.absoluteGateDBFS))
         }
-        // 切片长度。默认 600 秒（10 分钟），真机上想快速验「满一片会不会自动
-        // 收尾并传输」就把它调短，比如 `-chunk 40`。下限 5 秒，再短就不是切片了。
+        // 自适应封存：不再固定每 10 分钟切片，有效录音达到软目标后优先在自然停顿处封存，
+        // 长时间静默也会把已有内容先送走；硬上限默认 180 秒兜底。
+        // 真机上想快速验「满一片会不会自动收尾并传输」可用 `-chunk 40` 覆盖硬上限。
         if let value = Self.doubleValue(after: "-chunk", in: args) {
-            config.maxSegmentSeconds = min(max(value, 5), 600)
-            LinkLog.write(String(format: "启动参数：切片 chunk=%.0f 秒", config.maxSegmentSeconds))
+            chunkOverrideSeconds = min(max(value, 5), 600)
+            LinkLog.write(String(format: "启动参数：自适应封存硬上限 chunk=%.0f 秒", chunkOverrideSeconds ?? 180))
         }
         // init 阶段给存储属性赋值不会触发 didSet，需要手动推一次。
         pushConfig()
@@ -265,9 +268,8 @@ final class RecordingController: ObservableObject {
 
     func stop() {
         guard isRunning else { return }
-        // 收片改成按 10 分钟 + 手动停止两处触发后，「用户按停止」就是最常见的
-        // 收片时机。引擎同步返回最后一片的元数据，这里当场记账，界面才能立刻
-        // 回答「这一轮录到了没有」，也才能立刻把它发出去。
+        // 收片由自适应封存（自然停顿 / 长时间静默 / 硬上限）与手动停止触发；
+        // 引擎同步返回整轮元数据，这里当场记账，界面才能立刻回答「这一轮录到了没有」。
         let result = capture.stop()
         stopTicker()
         // 引擎同步返回整轮会话的权威结算（含此前已轮换的片段），以此覆盖本轮的
@@ -356,14 +358,20 @@ final class RecordingController: ObservableObject {
         // 已录时长要含「当前这段还没关闭」的部分，否则录音中会一直显示 0
         recordedSeconds = ledger.recordedSeconds
             + (reading.state == .recording ? reading.segmentSeconds : 0)
-        // 进度弧跟的是**切片墙钟**，不是说话时长：切片按 10 分钟一刀切，
-        // 用说话时长会让弧在半场会时就绕满一圈，看着像马上要停。
+        // 进度弧跟的是当前切片的墙钟进度；自适应模式下到软目标后遇停顿就会封存，
+        // 这里只显示当前片段已累计的墙钟时长。
         segmentSeconds = reading.chunkSeconds
     }
 
     private func pushConfig() {
         config.openAboveFloorDB = sensitivityOffsetDB
         config.closeDwellSeconds = closeDwellSeconds
+        config.adaptiveSealEnabled = true
+        config.softTargetRecordedSeconds = 75
+        config.naturalPauseSeconds = 3
+        config.silenceSealSeconds = 45
+        config.minimumSealContentSeconds = 3
+        config.maxSegmentSeconds = chunkOverrideSeconds ?? 180
         capture.updateConfig(config)
     }
 

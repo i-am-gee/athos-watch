@@ -64,8 +64,20 @@ final class SegmentWriter {
     private(set) var writeFailed = false
     private let fault: SegmentWriterFault
     private var flushCount = 0
+    /// 同一场连续录音的会话标识与片序（写入 sidecar 并随描述符传给手机，
+    /// 手机据此把多片按会话拼接与判定话题边界）。
+    private let sessionID: UUID?
+    private let sequence: Int?
 
-    init(directory: URL, format: AVAudioFormat, fault: SegmentWriterFault = .none) throws {
+    init(
+        directory: URL,
+        format: AVAudioFormat,
+        fault: SegmentWriterFault = .none,
+        sessionID: UUID? = nil,
+        sequence: Int? = nil
+    ) throws {
+        self.sessionID = sessionID
+        self.sequence = sequence
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let started = Date()
         let audioURL = directory.appendingPathComponent(
@@ -272,7 +284,16 @@ final class SegmentWriter {
             return .failed(.finalizePreserved)
         }
 
-        let info = SegmentInfo(url: url, startedAt: startedAt, duration: duration, bytes: size)
+        let info = SegmentInfo(
+            url: url,
+            startedAt: startedAt,
+            duration: duration,
+            bytes: size,
+            sessionID: sessionID,
+            sequence: sequence,
+            wallEndedAt: Date(),
+            schemaVersion: sessionID == nil ? nil : 2
+        )
         let wroteSidecar = fault.failSidecarWrite ? false : SegmentInfo.writeSidecar(info)
         guard wroteSidecar else {
             // 音频本身可读，但没有元数据会被当成历史强杀残留补发：
@@ -392,6 +413,14 @@ struct SegmentInfo: Codable, Identifiable {
     let bytes: Int
     /// 没写完就被杀掉的分段：文件在、moov 没落盘，打不开也播不了，只能删
     var isDamaged: Bool = false
+    /// 同一场连续录音的会话标识（自适应封存后同一场会话可持续产出多个片段）
+    var sessionID: UUID? = nil
+    /// 会话内片序，从 0 开始递增
+    var sequence: Int? = nil
+    /// 该片完成写入的现实时间
+    var wallEndedAt: Date? = nil
+    /// 协议版本（携带会话元数据时为 2）
+    var schemaVersion: Int? = nil
 
     /// sidecar 里**只存文件名**。曾经的实现存绝对路径，App 一重装容器 UUID 就变，
     /// 整库侧写文件全部指向已删除的目录——列表看着有 12 段，点进去一段都打不开。
@@ -402,6 +431,10 @@ struct SegmentInfo: Codable, Identifiable {
         case bytes
         /// 兼容旧版本写入的绝对路径
         case url
+        case sessionID
+        case sequence
+        case wallEndedAt
+        case schemaVersion
     }
 
     static var directory: URL {
@@ -410,12 +443,26 @@ struct SegmentInfo: Codable, Identifiable {
             .appendingPathComponent("Segments", isDirectory: true)
     }
 
-    init(url: URL, startedAt: Date, duration: Double, bytes: Int, isDamaged: Bool = false) {
+    init(
+        url: URL,
+        startedAt: Date,
+        duration: Double,
+        bytes: Int,
+        isDamaged: Bool = false,
+        sessionID: UUID? = nil,
+        sequence: Int? = nil,
+        wallEndedAt: Date? = nil,
+        schemaVersion: Int? = nil
+    ) {
         self.url = url
         self.startedAt = startedAt
         self.duration = duration
         self.bytes = bytes
         self.isDamaged = isDamaged
+        self.sessionID = sessionID
+        self.sequence = sequence
+        self.wallEndedAt = wallEndedAt
+        self.schemaVersion = schemaVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -434,6 +481,10 @@ struct SegmentInfo: Codable, Identifiable {
         self.duration = try container.decode(Double.self, forKey: .duration)
         self.bytes = try container.decode(Int.self, forKey: .bytes)
         self.isDamaged = false
+        self.sessionID = try container.decodeIfPresent(UUID.self, forKey: .sessionID)
+        self.sequence = try container.decodeIfPresent(Int.self, forKey: .sequence)
+        self.wallEndedAt = try container.decodeIfPresent(Date.self, forKey: .wallEndedAt)
+        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -442,6 +493,10 @@ struct SegmentInfo: Codable, Identifiable {
         try container.encode(startedAt, forKey: .startedAt)
         try container.encode(duration, forKey: .duration)
         try container.encode(bytes, forKey: .bytes)
+        try container.encodeIfPresent(sessionID, forKey: .sessionID)
+        try container.encodeIfPresent(sequence, forKey: .sequence)
+        try container.encodeIfPresent(wallEndedAt, forKey: .wallEndedAt)
+        try container.encodeIfPresent(schemaVersion, forKey: .schemaVersion)
     }
 
     /// 写入 sidecar 元数据，返回是否确实写盘成功（P1-R3-02）。

@@ -396,6 +396,7 @@ struct AudioSyncCard: View {
 
     @ObservedObject var link: PhoneLink
     @ObservedObject var library: AudioLibrary
+    @ObservedObject private var monitor = TranscriptionMonitor.shared
     let watchPending: Int?
 
     var body: some View {
@@ -434,6 +435,12 @@ struct AudioSyncCard: View {
                 Text(countsText)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
+            }
+
+            if let live = monitor.live.values.first {
+                HStack(spacing: 6) {
+                    TranscriptionLiveIndicator(progress: live.progress, compact: true)
+                }
             }
 
             if let guidance = linkGuidance {
@@ -685,6 +692,7 @@ struct MonthCalendar: View {
 struct AudioRow: View {
 
     let item: AudioLibrary.Item
+    @ObservedObject private var monitor = TranscriptionMonitor.shared
 
     var body: some View {
         HStack(spacing: 12) {
@@ -704,8 +712,10 @@ struct AudioRow: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
 
-                // 已转写是常态，不再给每行挂「已转写」徽标；只在待处理/异常时提示。
-                if item.status != .transcribed {
+                // 有实时转写进度时优先展示阶段与百分比；否则只在待处理/异常时提示。
+                if let live = monitor.live[item.id] {
+                    TranscriptionLiveIndicator(progress: live.progress, compact: true)
+                } else if item.status != .transcribed {
                     StatusBadge(status: item.status)
                 }
             }
@@ -732,6 +742,10 @@ struct AudioRow: View {
 
     private var primaryText: String {
         if !item.text.isEmpty { return item.text }
+        if let live = monitor.live[item.id], !live.progress.stage.isTerminal,
+           item.status == .pending || item.status == .failed {
+            return live.progress.title
+        }
         switch item.status {
         case .pending: return "已到手机，正在排队转写"
         case .failed: return item.failure ?? "转写失败"
@@ -769,6 +783,7 @@ struct AudioDetailSheet: View {
 
     let item: AudioLibrary.Item
     @ObservedObject var library: AudioLibrary
+    @ObservedObject private var monitor = TranscriptionMonitor.shared
 
     @StateObject private var playback = AudioPlayback()
     @Environment(\.dismiss) private var dismiss
@@ -788,6 +803,11 @@ struct AudioDetailSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     headerRow
+                    if let live = monitor.live[item.id] {
+                        TranscriptionLiveIndicator(progress: live.progress)
+                            .padding(12)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
                     quickActionBar
                     playbackBar
                     transcriptBlock

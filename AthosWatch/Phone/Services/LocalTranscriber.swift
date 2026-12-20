@@ -115,8 +115,14 @@ enum LocalTranscriber {
 
     /// `preferWhisper` 仅供 DEBUG 探针使用：有 WhisperKit 候选时直接返回它（即使不完整），
     /// 用于把 WhisperKit 文本与 Apple 端侧结果单独取出来对比。
-    static func transcribe(url: URL, locale: Locale? = nil, preferWhisper: Bool = false) async throws -> Outcome {
+    static func transcribe(
+        url: URL,
+        locale: Locale? = nil,
+        preferWhisper: Bool = false,
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> Outcome {
         let locale = locale ?? debugLocale ?? Locale(identifier: "zh-CN")
+        progress?(TranscriptionProgress(stage: .normalizing, note: "读取并归一化音频"))
 
         // 1. 归一化：读出 16 kHz 单声道、按说话电平放大、写成临时 WAV
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("athos-asr", isDirectory: true)
@@ -126,10 +132,23 @@ enum LocalTranscriber {
 
         let report: AudioNormalizer.Report
         do {
-            report = try AudioNormalizer.normalize(source: url, destination: normalizedURL)
+            let source = url
+            let destination = normalizedURL
+            // 归一化是同步重任务（整段读入 + 放大 + 写回），放到后台执行，
+            // 让进度能逐阶段刷新到界面，不阻塞主线程。
+            report = try await Task.detached(priority: .userInitiated) {
+                var lastStep = -1
+                return try AudioNormalizer.normalize(source: source, destination: destination) { fraction in
+                    let step = Int((fraction * 100).rounded())
+                    guard step != lastStep else { return }
+                    lastStep = step
+                    progress?(TranscriptionProgress(stage: .normalizing, completed: fraction, total: 1))
+                }
+            }.value
         } catch {
             throw TranscribeError.failed("音频预处理失败：\(error.localizedDescription)")
         }
+        progress?(TranscriptionProgress(stage: .normalizing, completed: 1, total: 1, note: "音频预处理完成"))
         LinkLog.write(String(
             format: "手机：归一化 %@ 片长 %.1fs 语音RMS %.1fdB 增益 +%.1fdB 峰值 %.1f→%.1fdB 限幅 %d 帧 疑似语音 %.1fs/%d段",
             url.lastPathComponent, report.duration, report.speechRMSDB, report.gainDB,
@@ -147,6 +166,36 @@ enum LocalTranscriber {
         let forceServer = Self.forceServerRequested
         let allowServer = mode == .system || forceServer
 
+        // 1.5 云端转写（用户可选）：OpenAI 兼容 /audio/transcriptions。
+        // 录音会上传到用户配置的服务；失败时明确报错并保留音频，不静默切回本机。
+        if mode == .cloud {
+            let settings = AppSettings.shared
+            progress?(TranscriptionProgress(stage: .preparingEngine, engine: "cloud", note: "准备云端转写请求"))
+            do {
+                let cloud = try await CloudTranscriber.transcribe(
+                    url: normalizedURL,
+                    duration: report.duration,
+                    config: settings.cloudConfig,
+                    apiKey: settings.cloudCredential,
+                    glossary: glossary,
+                    progress: progress
+                )
+                let sentences = grouping(cloud.sentences)
+                guard !sentences.isEmpty else { throw TranscribeError.noSpeech }
+                progress?(TranscriptionProgress(stage: .auditing, engine: cloud.engine, note: "核对转写完整度"))
+                // 纯文本响应的按比例时间只是近似定位，不进入完整度审计的证据。
+                let audit = auditor(cloud.timingEstimated ? [] : cloud.spans, report: report, hasText: true)
+                logAudit(audit, engine: cloud.engine)
+                return Outcome(sentences: sentences, engine: cloud.engine, audit: audit, quality: nil)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as TranscribeError {
+                throw error
+            } catch {
+                throw TranscribeError.failed(error.localizedDescription)
+            }
+        }
+
         // 2. 本机转写（默认）：WhisperKit large-v3 端侧模型。
         //    中文口语/标点/语义完整度比 Apple Speech 稳；模型不可用或下载失败时
         //    再回退到下面的 Apple 端侧识别，保证转写链路不中断。
@@ -155,7 +204,7 @@ enum LocalTranscriber {
         var whisperCandidate: Outcome?
         if mode == .local, !forceServer {
             do {
-                if let whisper = try await whisperOutcome(url: normalizedURL, report: report, locale: locale) {
+                if let whisper = try await whisperOutcome(url: normalizedURL, report: report, locale: locale, progress: progress) {
                     if preferWhisper {
                         LinkLog.write("手机：WhisperProbe 强制取 WhisperKit 候选（完整性由日志审计给出，不等 Apple 端侧）")
                         return whisper
@@ -164,6 +213,11 @@ enum LocalTranscriber {
                         return whisper
                     }
                     whisperCandidate = whisper
+                    progress?(TranscriptionProgress(
+                        stage: .auditing,
+                        engine: WhisperTranscription.engineLabel,
+                        note: "转写结果不完整，改用 Apple 端侧识别补核"
+                    ))
                     if whisper.requiresSecondaryRecognition {
                         let quality = whisper.quality
                         LinkLog.write(String(
@@ -183,6 +237,11 @@ enum LocalTranscriber {
                 }
             } catch {
                 failures.append("WhisperKit：\(error.localizedDescription)")
+                progress?(TranscriptionProgress(
+                    stage: .preparingEngine,
+                    engine: "apple-on-device",
+                    note: "本机模型不可用，改用 Apple 端侧识别"
+                ))
                 LinkLog.write("手机：WhisperKit 本机转写不可用/失败 → \(DiagnosticLogParser.errorCode(error))，改用 Apple 端侧识别")
             }
         }
@@ -200,7 +259,8 @@ enum LocalTranscriber {
         // 3. iOS 26+：SpeechAnalyzer 长音频端侧转写（仅「本机转写」，且没有被调试开关强制走服务端）
         if mode == .local, !forceServer, #available(iOS 26.0, *) {
             do {
-                let analyzerOutput = try await analyzerSentences(url: normalizedURL, locale: locale, glossary: glossary)
+                progress?(TranscriptionProgress(stage: .preparingEngine, engine: "speech-analyzer", note: "准备本机语音识别资源"))
+                let analyzerOutput = try await analyzerSentences(url: normalizedURL, locale: locale, glossary: glossary, progress: progress)
                 let raw = analyzerOutput.sentences
                 let analyzerQuality = analyzerOutput.quality
                 // 审计区间取自**原始 result 层**、先截断再拆句：一条 60 秒的 result
@@ -223,7 +283,7 @@ enum LocalTranscriber {
                     // 非空 ≠ 完整：10 分钟只出 1 句也会走到这里。按缺口局部补转，
                     // 补不到的地方保留在 audit.gaps 里交给界面提示与再次补转。
                     LinkLog.write("手机：SpeechAnalyzer 结果不完整 覆盖 \(Int((audit.speechCoverage * 100).rounded()))% 缺口 \(audit.gaps.count) 处 共 \(String(format: "%.1f", audit.gapSeconds))s，尝试局部补转")
-                    if let repaired = await repairGaps(url: normalizedURL, duration: report.duration, gaps: audit.gaps, locale: locale, forceSystem: false, glossary: glossary),
+                    if let repaired = await repairGaps(url: normalizedURL, duration: report.duration, gaps: audit.gaps, locale: locale, forceSystem: false, glossary: glossary, progress: progress),
                        !repaired.sentences.isEmpty {
                         let merged = TranscriptMerge.merge(primary: raw, supplement: repaired.sentences)
                         let mergedAudit = auditor(mainSpans + repaired.spans, report: report, hasText: !merged.isEmpty)
@@ -253,7 +313,12 @@ enum LocalTranscriber {
 
         // 4. 兜底/系统转写：SFSpeechRecognizer 分窗
         do {
-            let result = try await windowed(url: normalizedURL, locale: locale, forceSystem: allowServer, glossary: glossary)
+            progress?(TranscriptionProgress(
+                stage: .transcribing,
+                engine: allowServer ? "server" : "on-device",
+                note: "开始分窗识别"
+            ))
+            let result = try await windowed(url: normalizedURL, locale: locale, forceSystem: allowServer, glossary: glossary, progress: progress)
             var raw = result.sentences
             // 审计优先用逐词/逐 segment 的细粒度时间，而不是聚句后的外包区间：
             // 聚句会把「我明天，……发给你。」合成一段跨越几十秒的句子，中间漏转会被盖住。
@@ -262,7 +327,7 @@ enum LocalTranscriber {
             var audit = auditor(fineSpans, report: report, failedRanges: failedRanges, hasText: !raw.isEmpty)
             if !audit.isComplete {
                 LinkLog.write("手机：分窗识别结果不完整 覆盖 \(Int((audit.speechCoverage * 100).rounded()))% 缺口 \(audit.gaps.count) 处 共 \(String(format: "%.1f", audit.gapSeconds))s，尝试局部补转")
-                if let repaired = await repairGaps(url: normalizedURL, duration: report.duration, gaps: audit.gaps, locale: locale, forceSystem: allowServer, glossary: glossary),
+                if let repaired = await repairGaps(url: normalizedURL, duration: report.duration, gaps: audit.gaps, locale: locale, forceSystem: allowServer, glossary: glossary, progress: progress),
                    !repaired.sentences.isEmpty {
                     raw = TranscriptMerge.merge(primary: raw, supplement: repaired.sentences)
                     fineSpans += repaired.spans
@@ -332,10 +397,16 @@ enum LocalTranscriber {
     private static func whisperOutcome(
         url: URL,
         report: AudioNormalizer.Report,
-        locale: Locale
+        locale: Locale,
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
     ) async throws -> Outcome? {
         let language = locale.language.languageCode?.identifier ?? "zh"
-        let result = try await WhisperTranscription.transcribe(url: url, language: language, audioDuration: report.duration)
+        let result = try await WhisperTranscription.transcribe(
+            url: url,
+            language: language,
+            audioDuration: report.duration,
+            progress: progress
+        )
         guard !result.sentences.isEmpty else { return nil }
         let grouped = grouping(result.sentences)
         guard !grouped.isEmpty else { return nil }
@@ -421,7 +492,8 @@ enum LocalTranscriber {
         gaps: [TranscriptGap],
         locale: Locale,
         forceSystem: Bool,
-        glossary: [String]
+        glossary: [String],
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
     ) async -> RepairResult? {
         guard !gaps.isEmpty else { return nil }
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
@@ -471,7 +543,15 @@ enum LocalTranscriber {
         var collectedSpans: [TranscriptSpan] = []
         var failed = 0
         var silent = 0
-        for sequence in selected {
+        progress?(TranscriptionProgress(
+            stage: .repairing,
+            engine: onDevice ? "on-device" : "server",
+            completed: 0,
+            total: Double(selected.count),
+            note: "补转识别缺口",
+            unit: "处"
+        ))
+        for (repairIndex, sequence) in selected.enumerated() {
             let partURL = scratch.appendingPathComponent(UUID().uuidString + ".wav")
             defer { try? FileManager.default.removeItem(at: partURL) }
             do {
@@ -494,6 +574,14 @@ enum LocalTranscriber {
             } catch {
                 failed += 1
             }
+            progress?(TranscriptionProgress(
+                stage: .repairing,
+                engine: onDevice ? "on-device" : "server",
+                completed: Double(repairIndex + 1),
+                total: Double(selected.count),
+                note: "补转识别缺口",
+                unit: "处"
+            ))
         }
         LinkLog.write("手机：缺口补转 缺口 \(gaps.count) 处 → 计划 \(sequences.count) 窗，补 \(selected.count) 窗：成功 \(selected.count - failed - silent) · 无语音 \(silent) · 失败 \(failed)，得 \(collected.count) 句 engine=\(onDevice ? "on-device" : "server")")
         return RepairResult(sentences: collected, spans: collectedSpans)
@@ -510,7 +598,12 @@ enum LocalTranscriber {
     }
 
     @available(iOS 26.0, *)
-    private static func analyzerSentences(url: URL, locale: Locale, glossary: [String]) async throws -> AnalyzerOutput {
+    private static func analyzerSentences(
+        url: URL,
+        locale: Locale,
+        glossary: [String],
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> AnalyzerOutput {
         guard SpeechTranscriber.isAvailable else { throw TranscribeError.unavailable }
         var supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale)
         if supported == nil {
@@ -548,16 +641,36 @@ enum LocalTranscriber {
         }
 
         // 先开始收结果再喂音频：结果流必须在分析完成前被消费
+        let audioFile = try AVAudioFile(forReading: url)
+        let totalSeconds = max(0.1, Double(audioFile.length) / audioFile.processingFormat.sampleRate)
+        progress?(TranscriptionProgress(
+            stage: .transcribing,
+            engine: "speech-analyzer",
+            completed: 0,
+            total: totalSeconds,
+            note: "识别中",
+            unit: "秒"
+        ))
         let collector = Task { () throws -> [SpeechTranscriber.Result] in
             var collected: [SpeechTranscriber.Result] = []
             for try await result in transcriber.results {
                 collected.append(result)
+                let end = result.range.end.seconds
+                if let progress, end.isFinite {
+                    progress(TranscriptionProgress(
+                        stage: .transcribing,
+                        engine: "speech-analyzer",
+                        completed: min(totalSeconds, max(0, end)),
+                        total: totalSeconds,
+                        note: "识别中",
+                        unit: "秒"
+                    ))
+                }
             }
             return collected
         }
 
         do {
-            let audioFile = try AVAudioFile(forReading: url)
             let last = try await analyzer.analyzeSequence(from: audioFile)
             if let last {
                 try await analyzer.finalizeAndFinish(through: last)
@@ -693,7 +806,13 @@ enum LocalTranscriber {
         let failedRanges: [TranscriptSpan]
     }
 
-    private static func windowed(url: URL, locale: Locale, forceSystem: Bool = false, glossary: [String] = []) async throws -> WindowedOutcome {
+    private static func windowed(
+        url: URL,
+        locale: Locale,
+        forceSystem: Bool = false,
+        glossary: [String] = [],
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> WindowedOutcome {
         guard let engineRecognizer = Self.recognizer(locale), engineRecognizer.isAvailable else {
             throw TranscribeError.unavailable
         }
@@ -722,6 +841,14 @@ enum LocalTranscriber {
         var collectedSpans: [TranscriptSpan] = []
         var failedRanges: [TranscriptSpan] = []
         var windowErrors: [String] = []
+        progress?(TranscriptionProgress(
+            stage: .transcribing,
+            engine: engine,
+            completed: 0,
+            total: Double(windows),
+            note: "分窗识别",
+            unit: "窗"
+        ))
 
         for index in 0..<windows {
             let start = points[index]
@@ -753,6 +880,14 @@ enum LocalTranscriber {
                 // 失败的窗口不能当成静默：它的时间范围必须参与审计（H01）。
                 failedRanges.append(TranscriptSpan(start: offset, end: offset + Double(end - start) / rate))
             }
+            progress?(TranscriptionProgress(
+                stage: .transcribing,
+                engine: engine,
+                completed: Double(index + 1),
+                total: Double(windows),
+                note: "分窗识别",
+                unit: "窗"
+            ))
         }
 
         guard !collected.isEmpty else {

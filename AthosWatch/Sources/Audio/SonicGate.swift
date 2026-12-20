@@ -45,6 +45,23 @@ public struct SonicGateConfig: Sendable {
     /// 变成 10 分钟（MP4 的 moov 只在关闭时落盘），这是明知而取的交换。
     public var maxSegmentSeconds: Double = 600
 
+    /// 自适应封存开关：手表端开启后不再按固定 10 分钟切片，
+    /// 而是在自然停顿处按「有效录音时长 / 连续静默」封存并交给系统传输。
+    /// 默认关闭以保持纯门控回归用例的确定性；`RecordingController` 启动时会打开。
+    public var adaptiveSealEnabled: Bool = false
+
+    /// 有效录音（真正写盘）达到该时长后，遇到自然停顿即可封存。
+    public var softTargetRecordedSeconds: Double = 75
+
+    /// 判为「自然停顿」的连续静默秒数（有效录音达标后才生效）。
+    public var naturalPauseSeconds: Double = 3.0
+
+    /// 已有足够内容且持续静默达到该时长时直接封存，避免整段对话长时间压在手表里。
+    public var silenceSealSeconds: Double = 45
+
+    /// 触发静默封存前至少已录下的有效时长，避免产出只有一两个字的碎片。
+    public var minimumSealContentSeconds: Double = 3.0
+
     /// 开录前回吐的预录时长，保证「第一个字」不被切掉
     public var preRollSeconds: Double = 1.5
 
@@ -63,6 +80,38 @@ public struct SonicGateConfig: Sendable {
     public var speechZeroCrossingRange: ClosedRange<Double> = 0.008...0.5
 
     public init() {}
+}
+
+/// 切片封存决策（纯逻辑）：硬上限一定封存；自适应模式下满足自然停顿或静默条件也封存。
+public enum SegmentSealDecision: Equatable, Sendable {
+    case keep
+    case seal
+}
+
+public enum SegmentRotationPolicy {
+    public static func decide(
+        wallSeconds: Double,
+        recordedSeconds: Double,
+        silenceSeconds: Double,
+        config: SonicGateConfig
+    ) -> SegmentSealDecision {
+        guard wallSeconds >= 0, recordedSeconds >= 0, silenceSeconds >= 0 else { return .keep }
+        // 硬上限：无论是否停顿，到了就必须封存，保证传输时延和故障损失上限
+        if wallSeconds >= config.maxSegmentSeconds { return .seal }
+        guard config.adaptiveSealEnabled else { return .keep }
+        // 内容太短时不因为静默就封存，避免碎片
+        guard recordedSeconds >= config.minimumSealContentSeconds else { return .keep }
+        // 有效录音达到软目标后，等一个自然停顿再封存（不在连续说话中间硬切）
+        if recordedSeconds >= config.softTargetRecordedSeconds,
+           silenceSeconds >= config.naturalPauseSeconds {
+            return .seal
+        }
+        // 已有足够内容但长时间没人说话：直接封存先送去转写
+        if silenceSeconds >= config.silenceSealSeconds {
+            return .seal
+        }
+        return .keep
+    }
 }
 
 public enum GateState: String, Sendable {
@@ -108,6 +157,9 @@ public final class SonicGate {
     private var aboveSeconds: Double = 0
     private var belowSeconds: Double = 0
     private var segmentSeconds: Double = 0
+    /// 当前切片内连续静默（未写盘）的秒数：录音中低于收场阈值，或门处于 idle 时累加；
+    /// 一旦重新开口写盘就清零。自适应封存用它判断「自然停顿」。
+    private var silenceSeconds: Double = 0
     /// 当前切片已跑的墙钟秒数。与 `segmentSeconds` 的区别：后者只累加「正在写盘」
     /// 的时间，前者每帧都涨。切片边界必须用它，否则半场会议只有几分钟在说话时，
     /// 「10 分钟一片」要拖到 20 分钟才成立。
@@ -129,6 +181,7 @@ public final class SonicGate {
         chunkSeconds = 0
         sessionSeconds = 0
         recordingSeconds = 0
+        silenceSeconds = 0
     }
 
     /// 中断恢复时的温和重置（P1-R2-03）：只清「连续帧判定」状态，保留当前切片的
@@ -159,6 +212,14 @@ public final class SonicGate {
         let openAt = currentOpenAt
         let closeAt = currentCloseAt
 
+        // 连续静默统计：idle（没在写盘）或录音中电平低于收场阈值都算静默；
+        // 正在说话（写盘且高于收场阈值）则清零。
+        if state == .idle || level < closeAt {
+            silenceSeconds += dt
+        } else {
+            silenceSeconds = 0
+        }
+
         switch state {
         case .idle:
             let looksLikeSpeech = level >= openAt && config.speechZeroCrossingRange.contains(zcr)
@@ -175,11 +236,15 @@ public final class SonicGate {
                 state = .recording
                 belowSeconds = 0
                 aboveSeconds = 0
+                silenceSeconds = 0
                 return .opened(makeReading(level: level, zcr: zcr))
             }
 
         case .recording:
-            segmentSeconds += dt
+            // 有效语音时长：只统计高于收场阈值的帧，避免静默尾部把「内容」凑够门槛。
+            if level >= closeAt {
+                segmentSeconds += dt
+            }
             recordingSeconds += dt
 
             if level < closeAt {
@@ -201,12 +266,26 @@ public final class SonicGate {
         // 到点该轮换时不吞掉「刚刚开了门」这件事，否则那一段预录会被记到
         // 下一片头上，前后各错 1.5 秒。
         //
-        // 判据是墙钟 `chunkSeconds`，不是累计说话时长 `segmentSeconds`：
-        // 「每 10 分钟传一次」说的是会议时间，不是录音时间。
-        if chunkSeconds >= config.maxSegmentSeconds {
+        // 固定上限仍是墙钟 `chunkSeconds`；自适应模式下由 `SegmentRotationPolicy`
+        // 根据有效录音时长与自然停顿决定封存时机（不再固定 10 分钟一刀切）。
+        let reachedHardCap = chunkSeconds >= config.maxSegmentSeconds
+        if SegmentRotationPolicy.decide(
+            wallSeconds: chunkSeconds,
+            recordedSeconds: segmentSeconds,
+            silenceSeconds: silenceSeconds,
+            config: config
+        ) == .seal {
+            // 静默/停顿触发的封存（非硬上限）：若此刻门还开着但电平已低于收场阈值，
+            // 直接回到 idle，避免引擎在新片里继续写静默；下一轮开口再按需开新片。
+            // 硬上限保持原语义：不因一个低电平帧提前关门，收场仍由 closeDwell 决定。
+            if !reachedHardCap && state == .recording && level < closeAt {
+                state = .idle
+                aboveSeconds = 0
+            }
             chunkSeconds = 0
             segmentSeconds = 0
             belowSeconds = 0
+            silenceSeconds = 0
             return .rotated(makeReading(level: level, zcr: zcr))
         }
 

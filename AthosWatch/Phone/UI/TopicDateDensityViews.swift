@@ -1,123 +1,187 @@
 import SwiftUI
 
-/// 连续日期密度条（周视图）：7 天横排，用柱高与数量直观体现哪几天话题更多。
-/// 只采用当前有效快照的话题数量；待整理/失败/过期/空日不制造虚假的 0。
-struct WeekDensityStrip: View {
-    let weekDays: [TopicDayDensity]
+/// 连续日期密度条：横向无限滚动的按天日期列（周一…周日不再整块翻页），
+/// 保留星期、日期、柱形密度与计数状态。
+///
+/// 交互约定：
+/// - 拖动时日期逐列跟手移动，停稳后吸附到最近一天（`.viewAligned`）；
+/// - 滚动经过的日期只更新预览高亮与月标题，不作为选日提交；
+/// - 停稳后（约 0.26 秒无新位置）才提交一次 `onSelect`，避免拖动中途停播/收起/
+///   瀑布流跳动；
+/// - 点选日期、左右箭头（前一天/后一天）、月历选择会立即提交并滚动居中；
+/// - 长按 0.45 秒展开月视图。
+struct DayDensityStrip: View {
     let selected: Date
     let calendar: Calendar
-    /// 相邻周（上一周/下一周）的密度：分页滑动时实时显示前后周，松手吸附后成为当前周。
     let density: (Date) -> TopicDayDensity
     let onSelect: (Date) -> Void
-    let onPreviousWeek: () -> Void
-    let onNextWeek: () -> Void
     let onOpenMonth: () -> Void
 
-    /// 0 = 上一周，1 = 当前周，2 = 下一周；日期切周后同步回到中间页，视觉上停在刚滑出的那一周。
-    @State private var page = 1
+    @State private var window = TopicDayWindow(days: [])
+    @State private var scrolledDay: Date?
+    @State private var previewDay: Date
+    @State private var initialised = false
+    @State private var commitTask: Task<Void, Never>?
+    /// 用户手势驱动的滚动（含松手后的减速阶段）：只有它为真时，位置变化才会在停稳后提交选日。
+    @State private var userScrolling = false
+    @State private var isDragging = false
+    @State private var pendingCommitDay: Date?
 
     private let weekdayNames = ["一", "二", "三", "四", "五", "六", "日"]
-    /// 一周日期行固定高度（周几、日期、柱形、计数与内外边距之和）。
-    private let weekRowHeight: CGFloat = 120
+    private let columnWidth: CGFloat = 50
+    private let stripHeight: CGFloat = 112
+
+    init(
+        selected: Date,
+        calendar: Calendar,
+        density: @escaping (Date) -> TopicDayDensity,
+        onSelect: @escaping (Date) -> Void,
+        onOpenMonth: @escaping () -> Void
+    ) {
+        self.selected = selected
+        self.calendar = calendar
+        self.density = density
+        self.onSelect = onSelect
+        self.onOpenMonth = onOpenMonth
+        _previewDay = State(initialValue: calendar.startOfDay(for: selected))
+    }
 
     var body: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button(action: onOpenMonth) {
-                    HStack(spacing: 4) {
-                        Text(monthTitle)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(Theme.ink)
-                        Image(systemName: "calendar")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
+            header
+
+            GeometryReader { geo in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(window.days, id: \.self) { day in
+                            dayColumn(density(day), weekday: weekdayName(for: day))
+                                .frame(width: columnWidth)
+                        }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Theme.card.opacity(0.85), in: Capsule())
+                    .scrollTargetLayout()
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("\(monthTitle)，打开月历查看每天话题数量")
-
-                Spacer(minLength: 0)
-
-                Button(action: onPreviousWeek) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 30, height: 28)
-                        .background(Theme.card.opacity(0.85), in: Circle())
-                        .foregroundStyle(Theme.ink.opacity(0.8))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("上一周")
-
-                Button(action: onNextWeek) {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 30, height: 28)
-                        .background(Theme.card.opacity(0.85), in: Circle())
-                        .foregroundStyle(Theme.ink.opacity(0.8))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("下一周")
+                .contentMargins(.horizontal, max(0, (geo.size.width - columnWidth) / 2), for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollPosition(id: $scrolledDay, anchor: .center)
+                .scrollClipDisabled(false)
             }
-
-            // 跟手分页：拖动时上一周/下一周的日期与柱形实时滑入，松手吸附到整周，不再一滑就整块跳变。
-            TabView(selection: $page) {
-                ForEach(0..<3, id: \.self) { index in
-                    weekRow(for: index)
-                        .tag(index)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .frame(height: weekRowHeight)
-            .background(Color.clear)
-            .onChange(of: page) { _, newValue in
-                guard newValue != 1 else { return }
-                // 先无动画回到中间页，再切换选中周：新数据推入后中间页正好是用户刚滑到的那一周，无回弹闪烁。
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) { page = 1 }
-                if newValue == 0 {
-                    onPreviousWeek()
-                } else {
-                    onNextWeek()
-                }
-            }
+            .frame(height: stripHeight)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Theme.ink.opacity(0.05), lineWidth: 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
-        // 长按日期条展开月视图。
+        // 长按日期条展开月视图；允许轻微位移，拖动滚动时自动取消。长按打开月历时放弃未提交的候选日。
         .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.45)
+            LongPressGesture(minimumDuration: 0.45, maximumDistance: 14)
                 .onEnded { _ in
+                    cancelPendingCommit()
+                    isDragging = false
+                    userScrolling = false
                     onOpenMonth()
                 }
         )
-    }
-
-    /// 第 index 页对应的整周密度：中间页用当前周，两侧按 ±7 天取密度。
-    private func pageDays(_ index: Int) -> [TopicDayDensity] {
-        guard index != 1 else { return weekDays }
-        let offset = (index - 1) * 7
-        return weekDays.map { item in
-            guard let shifted = calendar.date(byAdding: .day, value: offset, to: item.day) else { return item }
-            return density(calendar.startOfDay(for: shifted))
+        // 只有真实拖动才进入「用户滚动」状态：程序定位（初始化、月历、箭头、同步）不触发提交。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 8, coordinateSpace: .local)
+                .onChanged { _ in
+                    if !isDragging {
+                        isDragging = true
+                        userScrolling = true
+                    }
+                    commitTask?.cancel()
+                }
+                .onEnded { _ in
+                    isDragging = false
+                    // 手势已被长按/月历/外部定位取消时，不再重建候选
+                    guard userScrolling else { return }
+                    // 松手后可能还有减速滚动，等位置不再变化再提交
+                    if let target = pendingCommitDay {
+                        scheduleCommit(target)
+                    } else if let current = scrolledDay {
+                        let day = calendar.startOfDay(for: current)
+                        pendingCommitDay = day
+                        scheduleCommit(day)
+                    }
+                }
+        )
+        .onAppear { initialiseIfNeeded() }
+        .onChange(of: selected) { _, newValue in
+            syncSelection(newValue)
         }
-    }
-
-    private func weekRow(for index: Int) -> some View {
-        let days = pageDays(index)
-        return HStack(spacing: 4) {
-            ForEach(Array(days.enumerated()), id: \.element.id) { column, item in
-                dayColumn(item, weekday: weekdayNames[min(column, 6)])
+        .onChange(of: scrolledDay) { _, newValue in
+            guard let newValue else { return }
+            let day = calendar.startOfDay(for: newValue)
+            previewDay = day
+            extendWindowIfNeeded(around: day)
+            guard userScrolling else {
+                // 程序定位或提交后的回调：只同步视觉，不产生新的提交
+                pendingCommitDay = nil
+                commitTask?.cancel()
+                return
+            }
+            pendingCommitDay = day
+            if !isDragging {
+                // 减速阶段的每次位置变化都顺延提交计时
+                scheduleCommit(day)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 10)
-        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Theme.ink.opacity(0.05), lineWidth: 1)
-        )
+        .onDisappear {
+            cancelPendingCommit()
+            isDragging = false
+            userScrolling = false
+        }
+    }
+
+    // MARK: - 顶栏
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Button {
+                cancelPendingCommit()
+                isDragging = false
+                userScrolling = false
+                onOpenMonth()
+            } label: {
+                HStack(spacing: 4) {
+                    Text(monthTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Theme.ink)
+                    Image(systemName: "calendar")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Theme.card.opacity(0.85), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(monthTitle)，打开月历查看每天话题数量")
+
+            Spacer(minLength: 0)
+
+            Button { step(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 30, height: 28)
+                    .background(Theme.card.opacity(0.85), in: Circle())
+                    .foregroundStyle(Theme.ink.opacity(0.8))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("前一天")
+
+            Button { step(1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 30, height: 28)
+                    .background(Theme.card.opacity(0.85), in: Circle())
+                    .foregroundStyle(Theme.ink.opacity(0.8))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("后一天")
+        }
     }
 
     private var monthTitle: String {
@@ -125,16 +189,104 @@ struct WeekDensityStrip: View {
         formatter.calendar = calendar
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy年M月"
-        return formatter.string(from: selected)
+        return formatter.string(from: previewDay)
     }
 
+    // MARK: - 状态同步
+
+    private func initialiseIfNeeded() {
+        guard !initialised else { return }
+        initialised = true
+        let anchor = calendar.startOfDay(for: selected)
+        window = TopicDayWindow.initial(center: anchor, calendar: calendar)
+        previewDay = anchor
+        cancelPendingCommit()
+        Task { @MainActor in
+            await Task.yield()
+            guard !userScrolling, !isDragging else { return }
+            scrolledDay = anchor
+        }
+    }
+
+    /// 外部改变选中日（月历、箭头、瀑布流标题、路由等）：窗口不覆盖时重建，并居中到目标日。
+    private func syncSelection(_ newValue: Date) {
+        let target = calendar.startOfDay(for: newValue)
+        previewDay = target
+        cancelPendingCommit()
+        userScrolling = false
+        guard initialised else { return }
+        if !window.covers(target, calendar: calendar) {
+            window = TopicDayWindow.initial(center: target, calendar: calendar)
+            Task { @MainActor in
+                await Task.yield()
+                guard !userScrolling, !isDragging else { return }
+                scrolledDay = target
+            }
+            return
+        }
+        if let scrolledDay, calendar.isDate(scrolledDay, inSameDayAs: target) { return }
+        scrolledDay = target
+    }
+
+    private func extendWindowIfNeeded(around day: Date) {
+        guard let extended = window.extended(near: day, calendar: calendar) else { return }
+        let trimmed = extended.trimmed(around: day, calendar: calendar) ?? extended
+        if trimmed != window {
+            window = trimmed
+        }
+    }
+
+    private func cancelPendingCommit() {
+        commitTask?.cancel()
+        commitTask = nil
+        pendingCommitDay = nil
+    }
+
+    /// 用户手势停稳后提交一次选日：拖动中不提交，松手且位置不再变化达到静置阈值才提交；
+    /// 每次位置变化都会取消并重排，拖回原处则不提交。
+    private func scheduleCommit(_ day: Date) {
+        commitTask?.cancel()
+        let target = calendar.startOfDay(for: day)
+        commitTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 260_000_000)
+            guard !Task.isCancelled else { return }
+            guard !isDragging, userScrolling else { return }
+            guard let current = scrolledDay.map({ calendar.startOfDay(for: $0) }),
+                  calendar.isDate(current, inSameDayAs: target) else { return }
+            defer {
+                userScrolling = false
+                pendingCommitDay = nil
+            }
+            guard !calendar.isDate(target, inSameDayAs: selected) else { return }
+            previewDay = target
+            onSelect(target)
+        }
+    }
+
+    private func step(_ delta: Int) {
+        guard let target = calendar.date(byAdding: .day, value: delta, to: calendar.startOfDay(for: selected)) else { return }
+        cancelPendingCommit()
+        isDragging = false
+        userScrolling = false
+        onSelect(calendar.startOfDay(for: target))
+    }
+
+    private func weekdayName(for day: Date) -> String {
+        let index = (calendar.component(.weekday, from: day) - 2 + 7) % 7
+        return weekdayNames[min(index, 6)]
+    }
+
+    // MARK: - 单日列
+
     private func dayColumn(_ item: TopicDayDensity, weekday: String) -> some View {
-        let isSelected = calendar.isDate(item.day, inSameDayAs: selected)
+        let isSelected = calendar.isDate(item.day, inSameDayAs: previewDay)
         let isToday = calendar.isDateInToday(item.day)
         // review R13：未来日期用虚线边框与降权文字区分，不与历史空日混淆。
         let isFuture = calendar.startOfDay(for: item.day) > calendar.startOfDay(for: Date())
         return Button {
-            onSelect(item.day)
+            previewDay = calendar.startOfDay(for: item.day)
+            commitTask?.cancel()
+            onSelect(calendar.startOfDay(for: item.day))
         } label: {
             VStack(spacing: 3) {
                 Text(weekday)
@@ -180,6 +332,7 @@ struct WeekDensityStrip: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 6)
+            .padding(.horizontal, 2)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(isSelected ? Theme.accent.opacity(0.10) : Color.clear)
@@ -199,7 +352,7 @@ struct WeekDensityStrip: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityText(item))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityAddTraits(calendar.isDate(item.day, inSameDayAs: selected) ? .isSelected : [])
     }
 
     private func barHeight(_ level: Int) -> CGFloat {

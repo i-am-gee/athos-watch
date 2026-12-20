@@ -709,6 +709,30 @@ final class TopicStore: ObservableObject {
         await task.value
     }
 
+    /// 会话内检测到语义切换、前一话题已封口后调用：把这些日期设为优先整理对象，
+    /// 等待当前整理任务结束后立即排上，生成对应话题的分析。复用 `organize(day:)` 的
+    /// 互斥、断点续跑与原话证据校验。
+    /// 返回是否已被接收执行：模型不可用、只读或被取消时返回 false，
+    /// 调用方据此保留可重试状态，避免「标记已触发但实际未分析」。
+    @discardableResult
+    func analyzeSettledTopic(days: [Date]) async -> Bool {
+        guard !isDemoMode, TopicModelProvider.isAvailable, !storeReadOnly else { return false }
+        let normalized = Array(Set(days.map { calendar.startOfDay(for: $0) })).sorted()
+        guard !normalized.isEmpty else { return false }
+        preferredDay = normalized.last
+        for day in normalized {
+            guard !Task.isCancelled else { return false }
+            // 其它日期正在整理：等它收尾（不丢弃封口事件），再排这一天。
+            while let running = organizeTasks.values.first {
+                await running.value
+                guard !Task.isCancelled else { return false }
+            }
+            guard !Task.isCancelled, !storeReadOnly else { return false }
+            await organize(day: day)
+        }
+        return !Task.isCancelled
+    }
+
     /// 整理期间保持屏幕常亮：本机模型串行整理一天可能数分钟，设备自动锁屏后 App 被挂起/回收，
     /// 会中断任务且此前的分段/内容进度不保留，下次又从头开始。整理全部结束后恢复系统自动锁屏；
     /// 退后台或回前台时由 App 入口再次调用，保证状态与 `organizeTasks` 一致。

@@ -89,8 +89,15 @@ enum WhisperTranscription {
 
     /// 转写整段音频（传入已归一化的 16k 单声道 WAV）。
     /// 返回按时间排序的句子与词级审计区间；没有识别出内容时句子为空。
-    static func transcribe(url: URL, language: String, audioDuration: Double) async throws -> TranscriptResult {
-        let whisper = try await loadModel()
+    static func transcribe(
+        url: URL,
+        language: String,
+        audioDuration: Double,
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> TranscriptResult {
+        progress?(TranscriptionProgress(stage: .preparingEngine, engine: engineLabel, note: "加载本机模型"))
+        let whisper = try await loadModel(progress: progress)
+        progress?(TranscriptionProgress(stage: .transcribing, engine: engineLabel, note: "模型已就绪，开始识别"))
         var options = DecodingOptions(
             task: .transcribe,
             language: language,
@@ -113,10 +120,24 @@ enum WhisperTranscription {
         // 超过 30 分钟的超长文件仍用 `.incremental` 限制内存。
         let loadingMode = audioDuration > 1800 ? "incremental" : "fullFile"
         let input = AudioInputOptions(audioLoadingMode: audioDuration > 1800 ? .incremental : .fullFile)
+        let totalWindows = max(1, Int(ceil(audioDuration / 30.0)))
         let results = try await whisper.transcribe(
             audioPath: url.path,
             audioInputOptions: input,
-            decodeOptions: options
+            decodeOptions: options,
+            callback: { update in
+                guard let progress else { return true }
+                // windowId 为当前正在解码的 30 秒窗口序号（0 起）
+                let completed = Double(max(0, min(update.windowId, totalWindows)))
+                progress(TranscriptionProgress(
+                    stage: .transcribing,
+                    engine: engineLabel,
+                    completed: completed,
+                    total: Double(totalWindows),
+                    note: "已处理 \(Int(completed))/\(totalWindows) 窗"
+                ))
+                return true
+            }
         )
 
         let allSegments = results.flatMap { $0.segments }
@@ -367,12 +388,12 @@ enum WhisperTranscription {
     private static let stagingOverrideKey = "athos.whisper.stagingModelPath"
     private static var activeFolder: URL?
 
-    private static func loadModel() async throws -> WhisperKit {
+    private static func loadModel(progress: (@Sendable (TranscriptionProgress) -> Void)? = nil) async throws -> WhisperKit {
         if let loaded { return loaded }
         if loadingTask == nil {
             loadingTask = Task { @MainActor in
                 do {
-                    let kit = try await createModelWithRecovery()
+                    let kit = try await createModelWithRecovery(progress: progress)
                     loaded = kit
                 } catch {
                     loadingTask = nil
@@ -391,9 +412,9 @@ enum WhisperTranscription {
 
     /// 首次创建；只有确认是缓存损坏类错误才隔离缓存并重下一次（R10）：
     /// 内存压力/中断/超时等临时错误不隔离，避免无谓重下 620MB。
-    private static func createModelWithRecovery() async throws -> WhisperKit {
+    private static func createModelWithRecovery(progress: (@Sendable (TranscriptionProgress) -> Void)? = nil) async throws -> WhisperKit {
         do {
-            return try await createModel()
+            return try await createModel(progress: progress)
         } catch {
             guard isLikelyCacheDamage(error) else {
                 LinkLog.write("手机：WhisperKit 模型加载遇到临时错误（\(DiagnosticLogParser.errorCode(error))），不隔离缓存")
@@ -408,7 +429,7 @@ enum WhisperTranscription {
                 UserDefaults.standard.removeObject(forKey: stagingOverrideKey)
             }
             activeFolder = nil
-            return try await createModel()
+            return try await createModel(progress: progress)
         }
     }
 
@@ -426,7 +447,7 @@ enum WhisperTranscription {
         return false
     }
 
-    private static func createModel() async throws -> WhisperKit {
+    private static func createModel(progress: (@Sendable (TranscriptionProgress) -> Void)? = nil) async throws -> WhisperKit {
         // 分词器必须在加载模型前就位：WhisperKit 若找不到本地 tokenizer.json 会联网下载，
         // 而该请求默认 60 秒超时，会让已下载好的 620MB 模型权重也加载失败。
         installBundledTokenizerIfNeeded()
@@ -434,7 +455,8 @@ enum WhisperTranscription {
         if let cached = cachedModelFolder() {
             folder = cached
         } else {
-            folder = try await downloadModel()
+            progress?(TranscriptionProgress(stage: .preparingEngine, engine: engineLabel, note: "首次使用，正在下载端侧模型（约 620MB）"))
+            folder = try await downloadModel(progress: progress)
         }
         activeFolder = folder
         let config = WhisperKitConfig(
@@ -652,16 +674,20 @@ enum WhisperTranscription {
     /// 镜像只用于下载公开模型权重，成功后同样落规范缓存目录并做完整性校验。
     private static let mirrorEndpoint = "https://hf-mirror.com"
 
-    private static func downloadModel() async throws -> URL {
+    private static func downloadModel(progress: (@Sendable (TranscriptionProgress) -> Void)? = nil) async throws -> URL {
         do {
-            return try await downloadModel(endpoint: Constants.defaultRemoteEndpoint, label: "默认端点")
+            return try await downloadModel(endpoint: Constants.defaultRemoteEndpoint, label: "默认端点", progress: progress)
         } catch {
             LinkLog.write("手机：WhisperKit 默认端点下载失败（\(DiagnosticLogParser.errorCode(error))），改试镜像 \(mirrorEndpoint)")
-            return try await downloadModel(endpoint: mirrorEndpoint, label: "镜像")
+            return try await downloadModel(endpoint: mirrorEndpoint, label: "镜像", progress: progress)
         }
     }
 
-    private static func downloadModel(endpoint: String, label: String) async throws -> URL {
+    private static func downloadModel(
+        endpoint: String,
+        label: String,
+        progress: (@Sendable (TranscriptionProgress) -> Void)? = nil
+    ) async throws -> URL {
         LinkLog.write("手机：WhisperKit 开始下载模型 \(modelVariant)（约 620MB，来自 \(modelRepo) · \(label) \(endpoint)）")
         let logger = DownloadProgressLogger()
         let stagingBase = modelBase.appendingPathComponent("Staging-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(6))", isDirectory: true)
@@ -673,8 +699,15 @@ enum WhisperTranscription {
                 downloadBase: stagingBase,
                 from: modelRepo,
                 endpoint: endpoint
-            ) { progress in
-                logger.update(progress)
+            ) { update in
+                logger.update(update)
+                progress?(TranscriptionProgress(
+                    stage: .preparingEngine,
+                    engine: engineLabel,
+                    completed: update.fractionCompleted * 100,
+                    total: 100,
+                    note: "正在下载端侧模型（约 620MB）"
+                ))
             }
         } catch {
             // 失败（超时/中断）时清掉这次暂存，避免残留半份 620MB 缓存占空间

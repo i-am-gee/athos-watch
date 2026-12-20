@@ -55,9 +55,15 @@ enum AudioNormalizer {
 
     /// 读 `source`，归一化后写成 16 kHz 单声道 16-bit WAV 到 `destination`。
     @discardableResult
-    static func normalize(source: URL, destination: URL) throws -> Report {
+    static func normalize(
+        source: URL,
+        destination: URL,
+        progress: ((Double) -> Void)? = nil
+    ) throws -> Report {
         let file = try AVAudioFile(forReading: source)
-        let samples = try readMono(file)
+        // 读入约占总进度 0–45%
+        let samples = try readMono(file) { fraction in progress?(fraction * 0.45) }
+        progress?(0.5)
 
         let analysis = analyze(samples)
         // 用放大前的样本做语音活动估计：保留原始信噪比，避免把底噪一起泵起来。
@@ -69,7 +75,12 @@ enum AudioNormalizer {
         let ceiling: Float = 0.98
         var limited = 0
         var outputPeak: Float = 0
+        let stride = max(1, samples.count / 200)
         for index in samples.indices {
+            if index % stride == 0 {
+                // 放大与限幅约占 50–90%
+                progress?(0.5 + 0.4 * Double(index) / Double(max(1, samples.count)))
+            }
             let amplified = samples[index] * gain
             let magnitude = abs(amplified)
             let value: Float
@@ -84,7 +95,9 @@ enum AudioNormalizer {
             outputPeak = max(outputPeak, abs(value))
         }
 
+        progress?(0.92)
         try writeMono(output, to: destination)
+        progress?(1.0)
 
         return Report(
             duration: Double(samples.count) / sampleRate,
@@ -101,7 +114,7 @@ enum AudioNormalizer {
 
     /// 读成 16 kHz 单声道 Float32。手表录的 m4a 本来就是
     /// 16 kHz 单声道 float PCM，走直读；其他格式才过转换器。
-    static func readMono(_ file: AVAudioFile) throws -> [Float] {
+    static func readMono(_ file: AVAudioFile, progress: ((Double) -> Void)? = nil) throws -> [Float] {
         let sourceFormat = file.processingFormat
         let target = AVAudioFormat(
             commonFormat: .pcmFormatFloat32,
@@ -120,6 +133,9 @@ enum AudioNormalizer {
                 guard let buffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: capacity) else { break }
                 try file.read(into: buffer)
                 if buffer.frameLength == 0 { break }
+                if file.length > 0 {
+                    progress?(min(1, Double(file.framePosition) / Double(file.length)))
+                }
                 if let channel = buffer.floatChannelData?[0] {
                     samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
                 }

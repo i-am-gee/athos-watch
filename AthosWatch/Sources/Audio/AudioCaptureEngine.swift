@@ -65,6 +65,10 @@ final class AudioCaptureEngine {
     /// 音频中断后引擎可能已停止，但 tap 仍然挂着（P1-R2-03）。
     private var tapInstalled = false
 
+    /// 采集会话标识与片序：只在 `beginSession()` 换发新会话，同一会话内每个新片段递增片序。
+    private var captureSessionID = UUID()
+    private var segmentSequence = 0
+
     // MARK: 后台存活心跳
     //
     // 「切到后台还在录吗」这个问题没法靠读文档回答——watchOS 的实现细节会变，
@@ -134,6 +138,8 @@ final class AudioCaptureEngine {
             token = sessionSequence.begin()
             sessionSegments.removeAll()
             settlement.reset()
+            captureSessionID = UUID()
+            segmentSequence = 0
         }
         setCaptureToken(token)
         deliveryToken = token
@@ -303,16 +309,23 @@ final class AudioCaptureEngine {
         let total = Int(converted.frameLength)
 
         var offset = 0
-        // 这一整块里有没有涉及录音。写盘必须在循环结束后做且只做一次——
+        // 这一整块里有没有涉及录音（当前分片段）。写盘必须在循环结束后做且只做一次——
         // 之前写在 switch 里，每个 20ms 判断帧都把整块（约 33ms）写一遍，
         // 音频被重复约 1.4 倍：41 秒的会话产出 59.2 秒文件，播放像卡带，
         // ASR 只能听出「嘟嘟嘟嘟」。
-        var recordedInThisBuffer = false
+        var recordedInPortion = false
+        // 一块缓冲里跨越轮换点时拆成两段：轮换前的帧写入旧片，轮换后的写入新片，
+        // 每帧只写一次，不整块错位进新片。
+        var rotatedInBuffer = false
+        var suffixStart = 0
 
         while offset < total {
             let count = min(framesPerStep, total - offset)
             let frame = Array(UnsafeBufferPointer(start: channel + offset, count: count))
+            let wasRecording = gate.state == .recording
+            if wasRecording { recordedInPortion = true }
             let event = gate.process(frame: frame, sampleRate: converted.format.sampleRate)
+            let frameEnd = offset + count
 
             switch event {
             case .opened:
@@ -320,20 +333,25 @@ final class AudioCaptureEngine {
                 Self.trace("gate opened")
                 #endif
                 flushPreRollThenOpenSegment(format: converted.format, token: token)
-                recordedInThisBuffer = true
+                recordedInPortion = true
             case .closed:
                 #if DEBUG
                 Self.trace("gate closed（只暂停写盘，不收片）")
                 #endif
                 // 不再 closeSegment()。收片（关文件 → 触发传输 → 手机转写）
-                // 只发生在切片满 10 分钟或用户手动停止时，见 `.rotated` 与 `stop()`。
-                recordedInThisBuffer = true
+                // 只发生在切片达到封存条件或用户手动停止时，见 `.rotated` 与 `stop()`。
+                recordedInPortion = true
             case .rotated:
                 #if DEBUG
-                Self.trace("gate rotated（满一片，收尾并开新片）")
+                Self.trace("gate rotated（封存一片，按需开新片）")
                 #endif
-                recordedInThisBuffer = true
+                if recordedInPortion && frameEnd > 0 {
+                    enqueueWrite(converted, from: 0, to: frameEnd, token: token)
+                }
                 rotateChunk(format: converted.format, token: token)
+                rotatedInBuffer = true
+                suffixStart = frameEnd
+                recordedInPortion = false
             case .level:
                 break
             }
@@ -358,14 +376,24 @@ final class AudioCaptureEngine {
             offset += count
         }
 
-        // 整块只写一次：录过就写，没录过就只进预录缓冲。
-        if recordedInThisBuffer || gate.state == .recording {
+        if rotatedInBuffer {
+            // 轮换后的剩余帧写入新片（仅当这一段确实录到了内容）
+            if recordedInPortion || gate.state == .recording, total > suffixStart {
+                enqueueWrite(converted, from: suffixStart, to: total, token: token)
+            }
+        } else if recordedInPortion || gate.state == .recording {
+            // 整块只写一次：录过就写，没录过就只进预录缓冲。
             enqueueWrite(converted, token: token)
         }
 
-        // 未开门时维护预录环形缓冲
+        // 未开门时维护预录环形缓冲。轮换后前缀已写入旧片，
+        // 只把后缀（属于新一段的采样）放进预录，避免已写帧被回吐到下一片。
         if gate.state == .idle {
-            appendPreRoll(converted)
+            if rotatedInBuffer {
+                if total > suffixStart { appendPreRoll(converted, from: suffixStart, to: total) }
+            } else {
+                appendPreRoll(converted)
+            }
         }
 
         noteHeartbeat(converted.frameLength)
@@ -440,8 +468,18 @@ final class AudioCaptureEngine {
 
     // MARK: - 预录
 
-    private func appendPreRoll(_ buffer: AVAudioPCMBuffer) {
-        guard let copy = copyBuffer(buffer) else { return }
+    private func appendPreRoll(_ buffer: AVAudioPCMBuffer, from start: Int = 0, to end: Int? = nil) {
+        let upper = end ?? Int(buffer.frameLength)
+        let count = upper - start
+        guard count > 0,
+              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: AVAudioFrameCount(count)) else { return }
+        copy.frameLength = AVAudioFrameCount(count)
+        let channels = Int(buffer.format.channelCount)
+        for channel in 0..<channels {
+            guard let src = buffer.floatChannelData?[channel],
+                  let dst = copy.floatChannelData?[channel] else { continue }
+            dst.update(from: src + start, count: count)
+        }
         preRoll.append(copy)
         preRollFrames += AVAudioFramePosition(copy.frameLength)
         while preRollFrames > preRollLimitFrames, let first = preRoll.first {
@@ -540,10 +578,14 @@ final class AudioCaptureEngine {
             apply(existing.close(), token: token, notify: true)
         }
         do {
+            let sequence = segmentSequence
+            segmentSequence += 1
             writer = try SegmentWriter(
                 directory: directory,
                 format: format,
-                fault: writerFault
+                fault: writerFault,
+                sessionID: captureSessionID,
+                sequence: sequence
             )
         } catch {
             writer = nil
@@ -553,6 +595,22 @@ final class AudioCaptureEngine {
                 deliverError("无法创建录音文件：\(error.localizedDescription)", token: token)
             }
         }
+    }
+
+    /// 把一块缓冲的 `[start, end)` 帧单独写出（跨片时使用，保证每帧只写一次）。
+    private func enqueueWrite(_ buffer: AVAudioPCMBuffer, from start: Int, to end: Int, token: UInt64) {
+        let count = end - start
+        guard count > 0,
+              let slice = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: AVAudioFrameCount(count)) else { return }
+        slice.frameLength = AVAudioFrameCount(count)
+        let channels = Int(buffer.format.channelCount)
+        let source = buffer.floatChannelData
+        let target = slice.floatChannelData
+        for channel in 0..<channels {
+            guard let src = source?[channel], let dst = target?[channel] else { continue }
+            dst.update(from: src + start, count: count)
+        }
+        enqueueWrite(slice, token: token)
     }
 
     private func enqueueWrite(_ buffer: AVAudioPCMBuffer, token: UInt64) {

@@ -123,6 +123,7 @@ final class PhoneLink: NSObject, ObservableObject {
     private struct ActiveTask {
         let token: UUID
         let identity: AudioIdentity?
+        var task: Task<Void, Never>?
     }
     private var activeTasks: [String: ActiveTask] = [:]
     /// 注入模式是否已触发过，防止每收到一段就重放一遍
@@ -131,7 +132,10 @@ final class PhoneLink: NSObject, ObservableObject {
     /// 音频被删除时调用：作废该段正在排队/转写的任务，清掉在途状态。
     /// 之后同 ID 重投会当作全新的段接收、刷新列表并重新转写（R04）。
     func didDeleteAudio(_ identifier: String) {
+        // 取消正在排队/执行的转写任务，随后清掉状态；旧任务的迟到回调会因令牌失效被忽略。
+        activeTasks[identifier]?.task?.cancel()
         activeTasks.removeValue(forKey: identifier)
+        TranscriptionMonitor.shared.clear(identifier)
     }
 
     /// 是否用已知台词代替识别。
@@ -367,7 +371,9 @@ final class PhoneLink: NSObject, ObservableObject {
             supersedesOldTask = true
             // 立即作废旧令牌，不等它自己结束：哪怕本次因为自动转写关闭直接返回，
             // 旧任务也不会再写回或占着在途状态（R04）。
+            active.task?.cancel()
             activeTasks.removeValue(forKey: descriptor.id)
+            TranscriptionMonitor.shared.clear(descriptor.id)
             LinkLog.write("手机：\(descriptor.id) 同 ID 新文件到达，作废旧任务并重新排队")
         }
         // 已转写只看「落盘记录是否还在」且记录的源文件摘要与这次收到的一致：
@@ -447,7 +453,13 @@ final class PhoneLink: NSObject, ObservableObject {
         // 令牌绑定这一次接收；文件身份在收下时定好，排队期间发生替换也能识别（R04）。
         let token = UUID()
         let identity = incomingIdentity
-        activeTasks[descriptor.id] = ActiveTask(token: token, identity: identity)
+        activeTasks[descriptor.id] = ActiveTask(token: token, identity: identity, task: nil)
+        TranscriptionMonitor.shared.begin(descriptor.id, token: token)
+        TranscriptionMonitor.shared.report(
+            TranscriptionProgress(stage: .queued, note: "排队等待转写"),
+            for: descriptor.id,
+            token: token
+        )
         let previous = pipeline
         pipeline = Task { [weak self] in
             await previous.value
@@ -459,6 +471,9 @@ final class PhoneLink: NSObject, ObservableObject {
                 identity: identity,
                 token: token
             )
+        }
+        if activeTasks[descriptor.id]?.token == token {
+            activeTasks[descriptor.id]?.task = pipeline
         }
         return true
     }
@@ -504,13 +519,23 @@ final class PhoneLink: NSObject, ObservableObject {
             }
         }
         do {
-            let outcome = try await LocalTranscriber.transcribe(url: url)
+            TranscriptionMonitor.shared.report(
+                TranscriptionProgress(stage: .normalizing, note: "开始处理这段录音"),
+                for: descriptor.id,
+                token: token
+            )
+            let outcome = try await LocalTranscriber.transcribe(url: url) { update in
+                Task { @MainActor in
+                    TranscriptionMonitor.shared.report(update, for: descriptor.id, token: token)
+                }
+            }
             // 转写跨多个 await（归一化、长音频分析）。期间用户可能已经在列表里删除了这段
             // 录音（甚至又收到同 ID 的新文件）：令牌、文件身份或条目对不上就丢弃结果。
             guard taskIsCurrent(descriptor: descriptor, at: url, identity: identity, token: token),
                   AudioLibrary.shared.items.contains(where: { $0.id == descriptor.id }) else {
                 LinkLog.write("手机：\(descriptor.id) 转写完成前已被删除/替换，丢弃本次结果")
                 appendLog("转写完成前录音已删除，结果已丢弃")
+                TranscriptionMonitor.shared.clear(descriptor.id, token: token)
                 return
             }
             let chunks = outcome.sentences.map {
@@ -537,6 +562,11 @@ final class PhoneLink: NSObject, ObservableObject {
             }
 
             // 先落盘，再回传手表：写盘失败时不能告诉手表「这版可以用了」。
+            TranscriptionMonitor.shared.report(
+                TranscriptionProgress(stage: .saving, engine: outcome.engine, note: "正在保存转写结果"),
+                for: descriptor.id,
+                token: token
+            )
             let saved = AudioLibrary.shared.markTranscribed(
                 descriptor.id,
                 chunks: chunks,
@@ -551,15 +581,33 @@ final class PhoneLink: NSObject, ObservableObject {
                 record = value
                 // 转写有更新：刷新话题页句子；模型可用时自动重新整理这一天的话题。
                 TopicStore.shared.transcriptionDidChange(for: descriptor.startedAt)
+                // 同一场会话内检测语义换题：前一话题封口后自动生成对应分析。
+                SessionTopicCoordinator.shared.transcriptDidUpdate(segmentID: descriptor.id)
             case .kept(let old):
                 LinkLog.write("手机：\(descriptor.id) 保留旧稿 rev\(old.revision ?? 0)，不回传本次较差结果")
                 appendLog("保留旧稿（新转写更差）")
+                TranscriptionMonitor.shared.report(
+                    TranscriptionProgress(stage: .finished, engine: outcome.engine, note: "新结果不如旧稿，保留上次结果"),
+                    for: descriptor.id,
+                    token: token
+                )
                 return
             case .failed(let reason):
                 LinkLog.write("手机：\(descriptor.id) 转写保存失败 → \(reason)，不向手表回传")
                 appendLog("转写保存失败：\(reason)")
+                TranscriptionMonitor.shared.report(
+                    TranscriptionProgress(stage: .failed, engine: outcome.engine, note: "保存失败：\(reason)"),
+                    for: descriptor.id,
+                    token: token
+                )
                 return
             }
+
+            TranscriptionMonitor.shared.report(
+                TranscriptionProgress(stage: .finished, engine: outcome.engine, note: "已保存 \(chunks.count) 段"),
+                for: descriptor.id,
+                token: token
+            )
 
             let envelope = TranscriptEnvelope(
                 segmentID: descriptor.id,
@@ -586,15 +634,28 @@ final class PhoneLink: NSObject, ObservableObject {
             case .none:
                 appendLog("已转写 \(chunks.count) 段（完整度未核对）· \(outcome.engine)")
             }
+        } catch is CancellationError {
+            // 删除/替换时任务被取消：不写失败记录；若仍是当前任务则发布取消终态。
+            TranscriptionMonitor.shared.report(
+                TranscriptionProgress(stage: .cancelled, note: "已取消转写"),
+                for: descriptor.id,
+                token: token
+            )
         } catch {
             // 删除/替换后迟到的异常同样不能写成失败记录（否则会留下幽灵失败条目）
             guard taskIsCurrent(descriptor: descriptor, at: url, identity: identity, token: token),
                   AudioLibrary.shared.items.contains(where: { $0.id == descriptor.id }) else {
                 LinkLog.write("手机：\(descriptor.id) 转写异常前录音已被删除/替换，忽略本次失败")
+                TranscriptionMonitor.shared.clear(descriptor.id, token: token)
                 return
             }
             LinkLog.write("手机：转写失败 \(descriptor.id) → \(DiagnosticLogParser.errorCode(error))")
             appendLog("转写失败：\(error.localizedDescription)")
+            TranscriptionMonitor.shared.report(
+                TranscriptionProgress(stage: .failed, note: error.localizedDescription),
+                for: descriptor.id,
+                token: token
+            )
             AudioLibrary.shared.markFailed(descriptor.id, reason: error.localizedDescription)
         }
     }

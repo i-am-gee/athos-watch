@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 设置页（参考稿 图3）：关闭按钮 + 居中标题「设置」，
 /// 品牌卡（Athos、版本号、本机处理）、「转写」与「时光与记忆」两组。
@@ -15,6 +16,38 @@ struct SettingsView: View {
     @State private var showLog = false
     @State private var cacheBytes = 0
     @State private var cacheStatus: String?
+
+    // 云端转写配置（API Key 只存钥匙串，界面状态不持久化）
+    private enum CloudTestState: Equatable {
+        case idle
+        case testing
+        case success(String)
+        case failure(String)
+    }
+    @State private var cloudAPIKey = ""
+    @State private var cloudTestState: CloudTestState = .idle
+    @State private var showCloudKey = false
+    /// 每次提交配置或发起测试都递增；旧测试返回时编号不符则丢弃，避免覆盖新结果。
+    @State private var cloudTestGeneration = 0
+    // 云端配置草稿：编辑期间不写入生效配置，保存/测试时才整份提交，避免「地址已改、Key 还是旧的」。
+    @State private var draftCloudBaseURL = CloudTranscriptionConfig.default.baseURL
+    @State private var draftCloudModel = CloudTranscriptionConfig.default.model
+    @State private var draftCloudLanguage = CloudTranscriptionConfig.default.language
+    @State private var draftCloudSendsGlossary = CloudTranscriptionConfig.default.sendsGlossary
+    @State private var draftCloudTimeout = CloudTranscriptionConfig.default.timeoutSeconds
+    @State private var draftCloudMaxChunk = CloudTranscriptionConfig.default.maxChunkSeconds
+
+    private var draftCloudConfig: CloudTranscriptionConfig {
+        CloudTranscriptionConfig(
+            baseURL: draftCloudBaseURL,
+            model: draftCloudModel,
+            language: draftCloudLanguage,
+            sendsGlossary: draftCloudSendsGlossary,
+            timeoutSeconds: draftCloudTimeout,
+            maxChunkSeconds: draftCloudMaxChunk,
+            maxUploadBytes: CloudTranscriptionConfig.default.maxUploadBytes
+        )
+    }
 
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -46,6 +79,7 @@ struct SettingsView: View {
             }
             .onAppear {
                 cacheBytes = TopicClipCache.shared.totalBytes()
+                loadCloudDraft()
             }
             .onChange(of: localModel.state) { _, newState in
                 // 模型就绪后立刻补跑当天/历史缺整理或过期的话题（下载期间页面没有可整理的入口）。
@@ -120,6 +154,11 @@ struct SettingsView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 10)
 
+                if settings.transcriptionMode == .cloud {
+                    Divider().opacity(0.45).padding(.leading, 14)
+                    cloudConfigPanel
+                }
+
                 Divider().opacity(0.45).padding(.leading, 14)
 
                 HStack(spacing: 10) {
@@ -187,6 +226,257 @@ struct SettingsView: View {
             .padding(.vertical, 12)
             .background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .shadow(color: .black.opacity(0.04), radius: 6, x: 0, y: 2)
+        }
+    }
+
+    // MARK: - 云端转写配置
+
+    private var cloudConfigPanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                rowIcon("cloud")
+                Text("云端服务配置")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Theme.ink)
+                Spacer(minLength: 0)
+                if settings.isCloudConfigured {
+                    Label("已配置", systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Theme.accent)
+                } else {
+                    Text("未配置")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text("支持 OpenAI 兼容的 /audio/transcriptions 接口（如 OpenAI、兼容网关或自建服务）。音频与可选术语会发送到该服务，可能产生费用，请确认信任此服务商。API Key 只保存在本机钥匙串，不随 iCloud 同步，也不写入日志。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            cloudField(title: "Base URL", prompt: "https://api.openai.com/v1", text: $draftCloudBaseURL, keyboard: .URL)
+            if let endpoint = draftCloudConfig.validatedEndpoint {
+                Text("请求地址：\(endpoint.absoluteString)")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            } else if !draftCloudBaseURL.isEmpty {
+                Label("地址无效：需要 https:// 开头（本机调试可用 http://localhost）", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("API Key")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    if showCloudKey {
+                        TextField("sk-…", text: $cloudAPIKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        SecureField("sk-…", text: $cloudAPIKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                    Button {
+                        showCloudKey.toggle()
+                    } label: {
+                        Image(systemName: showCloudKey ? "eye.slash" : "eye")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showCloudKey ? "隐藏 API Key" : "显示 API Key")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            cloudField(title: "模型", prompt: "gpt-4o-transcribe", text: $draftCloudModel, keyboard: .default)
+            cloudField(title: "语言", prompt: "zh（留空自动识别）", text: $draftCloudLanguage, keyboard: .default)
+
+            Toggle(isOn: $draftCloudSendsGlossary) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("发送转写术语表")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.ink)
+                    Text("把上方术语表作为 prompt 发送，帮助识别专有名词")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(Theme.accent)
+
+            Stepper(value: $draftCloudTimeout, in: 30...600, step: 30) {
+                Text("请求超时：\(Int(draftCloudTimeout)) 秒")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.ink)
+            }
+            Stepper(value: $draftCloudMaxChunk, in: 30...900, step: 30) {
+                Text("单段上传最长：\(Int(draftCloudMaxChunk)) 秒（超长录音自动分片）")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.ink)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    saveCloudConfig()
+                } label: {
+                    Text("保存配置")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Theme.accent.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    testCloudConnection()
+                } label: {
+                    HStack(spacing: 5) {
+                        if cloudTestState == .testing {
+                            ProgressView().controlSize(.mini)
+                        }
+                        Text(cloudTestState == .testing ? "测试中…" : "保存并测试连接")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(Theme.accent.opacity(settings.isCloudConfigured ? 1 : 0.45), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(cloudTestState == .testing)
+            }
+
+            switch cloudTestState {
+            case .idle:
+                EmptyView()
+            case .testing:
+                Text("正在用一段合成提示音验证连接…")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            case .success(let message):
+                Label(message, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Theme.accent)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .failure(let message):
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text("启用云端转写后，新到和重转的录音会按当前配置上传识别；失败时保留原音频并提示原因，不会自动改走本机。")
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        // 换到另一个目标端点时，Key 草稿改为该端点自己的凭据（没有则留空），
+        // 不会把旧地址的 Key 带过去保存或发送给新服务。
+        .onChange(of: draftCloudConfig.validatedEndpoint) { _, newEndpoint in
+            cloudAPIKey = CloudCredentialStore.load(for: newEndpoint)
+        }
+    }
+
+    private func cloudField(
+        title: String,
+        prompt: String,
+        text: Binding<String>,
+        keyboard: UIKeyboardType
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+            TextField(prompt, text: text)
+                .font(.system(size: 13))
+                .keyboardType(keyboard)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+    }
+
+    /// 用当前生效配置填充草稿（打开设置页或提交成功后调用）。
+    private func loadCloudDraft() {
+        draftCloudBaseURL = settings.cloudBaseURL
+        draftCloudModel = settings.cloudModel
+        draftCloudLanguage = settings.cloudLanguage
+        draftCloudSendsGlossary = settings.cloudSendsGlossary
+        draftCloudTimeout = settings.cloudTimeoutSeconds
+        draftCloudMaxChunk = settings.cloudMaxChunkSeconds
+        cloudAPIKey = settings.cloudCredential
+    }
+
+    /// 校验草稿 → 把 Key 写入该端点对应的钥匙串位置 → 一次性提交整份配置。
+    /// 任一步失败都不改动当前生效配置。
+    private func commitCloudDraft(requireKey: Bool) -> Bool {
+        guard let endpoint = draftCloudConfig.validatedEndpoint else {
+            cloudTestState = .failure("Base URL 无效：需要 https:// 开头（本机调试可用 http://localhost）")
+            return false
+        }
+        let trimmedModel = draftCloudModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedModel.isEmpty else {
+            cloudTestState = .failure("请填写模型名称")
+            return false
+        }
+        let trimmedKey = cloudAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if requireKey && trimmedKey.isEmpty {
+            cloudTestState = .failure("请填写 API Key")
+            return false
+        }
+        guard CloudCredentialStore.save(trimmedKey, for: endpoint.absoluteString) else {
+            cloudTestState = .failure("API Key 保存到钥匙串失败，请重试（原配置未改动）")
+            return false
+        }
+        var committed = draftCloudConfig
+        committed.model = trimmedModel
+        committed.baseURL = draftCloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        committed.language = draftCloudLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        settings.commitCloudConfig(committed)
+        cloudTestGeneration += 1
+        // 重新按生效配置同步草稿（例如语言留空、地址去空格）。
+        draftCloudBaseURL = committed.baseURL
+        draftCloudModel = committed.model
+        draftCloudLanguage = committed.language
+        return true
+    }
+
+    private func saveCloudConfig() {
+        if commitCloudDraft(requireKey: false) {
+            cloudTestState = .idle
+        }
+    }
+
+    private func testCloudConnection() {
+        guard commitCloudDraft(requireKey: true) else { return }
+        cloudTestGeneration += 1
+        let generation = cloudTestGeneration
+        cloudTestState = .testing
+        let config = settings.cloudConfig
+        let key = settings.cloudCredential
+        Task { @MainActor in
+            do {
+                let message = try await CloudTranscriber.testConnection(config: config, apiKey: key)
+                guard generation == cloudTestGeneration else { return }
+                cloudTestState = .success(message)
+            } catch {
+                guard generation == cloudTestGeneration else { return }
+                cloudTestState = .failure(error.localizedDescription)
+            }
         }
     }
 

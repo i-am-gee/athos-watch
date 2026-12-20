@@ -122,6 +122,81 @@ do {
           ) == nil)
 }
 
+// 12. 连续日期窗口（按天滑动）
+do {
+    let center = date(2026, 12, 20)
+    let initial = TopicDayWindow.initial(center: center, calendar: calendar)
+    check("初始窗口含中心日", initial.covers(center, calendar: calendar))
+    check("初始窗口 2*radius+1 天", initial.count == 121, "count=\(initial.count)")
+    check("初始窗口升序无重复", initial.days == initial.days.sorted() && Set(initial.days).count == initial.count)
+    check("跨月跨年窗口连续", initial.covers(date(2026, 10, 22), calendar: calendar)
+          && initial.covers(date(2027, 2, 17), calendar: calendar))
+    check("窗口外日期不覆盖", !initial.covers(date(2027, 6, 1), calendar: calendar))
+
+    let rightEdge = date(2027, 2, 15)
+    let extended = initial.extended(near: rightEdge, calendar: calendar, chunk: 30, trigger: 10)
+    check("靠近右边缘向后追加", extended?.count == 151, "count=\(extended?.count ?? -1)")
+    check("追加后无重复", extended.map { Set($0.days).count == $0.count } ?? false)
+    check("窗口中部不追加", initial.extended(near: center, calendar: calendar, chunk: 30, trigger: 10) == nil)
+
+    let leftEdge = date(2026, 10, 24)
+    let extendedLeft = initial.extended(near: leftEdge, calendar: calendar, chunk: 30, trigger: 10)
+    check("靠近左边缘向前追加", extendedLeft?.count == 151 && extendedLeft?.covers(date(2026, 9, 22), calendar: calendar) == true)
+
+    var big = initial
+    for _ in 0..<5 { big = big.extended(near: big.days.first!, calendar: calendar, chunk: 30, trigger: 10) ?? big }
+    let trimmed = big.trimmed(around: date(2026, 9, 1), calendar: calendar, radius: 120)
+    check("超长窗口按锚点裁剪", trimmed != nil && (trimmed?.count ?? 999) <= 241 && trimmed?.covers(date(2026, 9, 1), calendar: calendar) == true, "count=\(trimmed?.count ?? -1)")
+    check("未超长窗口不裁剪", initial.trimmed(around: center, calendar: calendar, radius: 120) == nil)
+
+    // 夏令时切换日按自然日计算，不出现 23/25 小时偏移丢天
+    var la = Calendar(identifier: .gregorian)
+    la.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    let dst = TopicDayWindow.initial(center: la.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12))!, calendar: la, radius: 5)
+    let components = dst.days.map { la.component(.day, from: $0) }
+    check("夏令时切换窗口不丢天", components == [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], "\(components)")
+}
+
+// 13. 转写进度模型（阶段/可信比例/节流/乱序保护）
+do {
+    let queued = TranscriptionProgress(stage: .queued)
+    let normalizing = TranscriptionProgress(stage: .normalizing, completed: 0.5, total: 1)
+    check("排队无百分比", queued.fraction == nil && !queued.hasMeasuredFraction)
+    check("归一化一半显示 50%", normalizing.fraction == 0.5 && normalizing.detailText.contains("50%"))
+    check("归一化标题明确", normalizing.title == "正在预处理音频")
+
+    let windows = TranscriptionProgress(stage: .transcribing, engine: "whisperkit-large-v3", completed: 2, total: 4, unit: "窗")
+    check("窗口进度比例", windows.fraction == 0.5)
+    check("窗口详情带分母", windows.detailText.contains("2/4 窗"), windows.detailText)
+    check("引擎显示中文名", windows.title.contains("本机模型"), windows.title)
+
+    let secs = TranscriptionProgress(stage: .transcribing, engine: "speech-analyzer", completed: 30, total: 120, unit: "秒")
+    check("秒进度详情", secs.detailText.contains("30/120 秒") && secs.detailText.contains("25%"), secs.detailText)
+
+    let repair = TranscriptionProgress(stage: .repairing, completed: 1, total: 3, unit: "处")
+    check("补核进度文案", repair.title == "正在补转缺口" && repair.detailText.contains("已补 1/3 处"), repair.detailText)
+
+    let bad = TranscriptionProgress(stage: .transcribing, completed: 5, total: 0)
+    check("总量为 0 不给虚假比例", bad.fraction == nil)
+
+    var throttle = TranscriptionProgressThrottle(minimumInterval: 0.3)
+    let t0 = Date(timeIntervalSince1970: 1000)
+    check("首次发布", throttle.shouldPublish(normalizing, now: t0))
+    throttle.markPublished(normalizing, at: t0)
+    let sameStageLater = TranscriptionProgress(stage: .normalizing, completed: 0.7, total: 1)
+    check("节流窗口内同阶段不重复发布", !throttle.shouldPublish(sameStageLater, now: t0.addingTimeInterval(0.1)))
+    check("节流窗口外发布", throttle.shouldPublish(sameStageLater, now: t0.addingTimeInterval(0.31)))
+    check("阶段切换立即发布", throttle.shouldPublish(windows, now: t0.addingTimeInterval(0.05)))
+    let saving = TranscriptionProgress(stage: .saving)
+    throttle.markPublished(windows, at: t0.addingTimeInterval(0.06))
+    check("保存阶段立即发布", throttle.shouldPublish(saving, now: t0.addingTimeInterval(0.07)))
+
+    check("允许同一引擎进度前进", TranscriptionProgressOrder.accepts(previous: windows, next: TranscriptionProgress(stage: .transcribing, engine: "whisperkit-large-v3", completed: 3, total: 4)))
+    check("拒绝同一引擎进度回退", !TranscriptionProgressOrder.accepts(previous: TranscriptionProgress(stage: .transcribing, engine: "x", completed: 3, total: 4), next: TranscriptionProgress(stage: .transcribing, engine: "x", completed: 1, total: 4)))
+    check("允许换引擎重新计时", TranscriptionProgressOrder.accepts(previous: TranscriptionProgress(stage: .transcribing, engine: "x", completed: 3, total: 4), next: TranscriptionProgress(stage: .preparingEngine, engine: "y")))
+    check("终态后不再接受非终态", !TranscriptionProgressOrder.accepts(previous: TranscriptionProgress(stage: .finished), next: TranscriptionProgress(stage: .transcribing, engine: "x", completed: 1, total: 4)))
+}
+
 print("---------------------------------------------")
 print(failed == 0 ? "全部通过（\(passed) 项）" : "失败 \(failed) / \(passed + failed) 项")
 exit(failed == 0 ? 0 : 1)

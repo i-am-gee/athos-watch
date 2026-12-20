@@ -23,15 +23,27 @@ final class AppSettings: ObservableObject {
     enum TranscriptionMode: String, CaseIterable, Identifiable {
         case local
         case system
+        case cloud
 
         var id: String { rawValue }
 
-        var label: String { self == .local ? "本机转写" : "系统转写" }
+        var label: String {
+            switch self {
+            case .local: return "本机转写"
+            case .system: return "系统转写"
+            case .cloud: return "云端转写"
+            }
+        }
 
         var caption: String {
-            self == .local
-                ? "Whisper large-v3 端侧模型（首次使用下载约 620MB），录音不离开这台手机"
-                : "改用系统语音服务做识别，需要网络时由系统决定"
+            switch self {
+            case .local:
+                return "Whisper large-v3 端侧模型（首次使用下载约 620MB），录音不离开这台手机"
+            case .system:
+                return "改用系统语音服务做识别，需要网络时由系统决定"
+            case .cloud:
+                return "上传录音到你配置的云端语音服务（OpenAI 兼容接口），识别速度取决于网络与服务"
+            }
         }
     }
 
@@ -104,6 +116,82 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    // MARK: - 云端转写配置（API Key 存钥匙串，不在此处持久化）
+
+    @Published var cloudBaseURL: String {
+        didSet {
+            guard oldValue != cloudBaseURL else { return }
+            defaults.set(cloudBaseURL, forKey: Keys.cloudBaseURL)
+        }
+    }
+
+    @Published var cloudModel: String {
+        didSet {
+            guard oldValue != cloudModel else { return }
+            defaults.set(cloudModel, forKey: Keys.cloudModel)
+        }
+    }
+
+    @Published var cloudLanguage: String {
+        didSet {
+            guard oldValue != cloudLanguage else { return }
+            defaults.set(cloudLanguage, forKey: Keys.cloudLanguage)
+        }
+    }
+
+    @Published var cloudSendsGlossary: Bool {
+        didSet {
+            guard oldValue != cloudSendsGlossary else { return }
+            defaults.set(cloudSendsGlossary, forKey: Keys.cloudSendsGlossary)
+        }
+    }
+
+    @Published var cloudTimeoutSeconds: Double {
+        didSet {
+            guard oldValue != cloudTimeoutSeconds else { return }
+            defaults.set(cloudTimeoutSeconds, forKey: Keys.cloudTimeout)
+        }
+    }
+
+    @Published var cloudMaxChunkSeconds: Double {
+        didSet {
+            guard oldValue != cloudMaxChunkSeconds else { return }
+            defaults.set(cloudMaxChunkSeconds, forKey: Keys.cloudMaxChunk)
+        }
+    }
+
+    var cloudConfig: CloudTranscriptionConfig {
+        CloudTranscriptionConfig(
+            baseURL: cloudBaseURL,
+            model: cloudModel,
+            language: cloudLanguage,
+            sendsGlossary: cloudSendsGlossary,
+            timeoutSeconds: cloudTimeoutSeconds,
+            maxChunkSeconds: cloudMaxChunkSeconds,
+            maxUploadBytes: CloudTranscriptionConfig.default.maxUploadBytes
+        )
+    }
+
+    /// 当前配置对应的钥匙串凭据（按端点隔离，改地址后不会沿用旧地址的 Key）。
+    var cloudCredential: String {
+        CloudCredentialStore.load(for: cloudConfig.validatedEndpoint)
+    }
+
+    /// 当前云端配置是否可用（地址合法、模型与 API Key 已填写）。
+    var isCloudConfigured: Bool {
+        cloudConfig.isConfigured(apiKey: cloudCredential)
+    }
+
+    /// 一次性提交整份云端配置（草稿校验通过、对应端点的 Key 写入成功后再调用）。
+    func commitCloudConfig(_ config: CloudTranscriptionConfig) {
+        cloudBaseURL = config.baseURL
+        cloudModel = config.model
+        cloudLanguage = config.language
+        cloudSendsGlossary = config.sendsGlossary
+        cloudTimeoutSeconds = config.timeoutSeconds
+        cloudMaxChunkSeconds = config.maxChunkSeconds
+    }
+
     /// 转写术语表原文（设置页直接编辑；解析规则见 `TranscriptionGlossary.parse`）。
     @Published var transcriptionGlossary: String {
         didSet {
@@ -123,6 +211,12 @@ final class AppSettings: ObservableObject {
         static let range = "athos.settings.memoryRange"
         static let autoSync = "athos.settings.autoSyncCommitments"
         static let glossary = "athos.settings.transcriptionGlossary"
+        static let cloudBaseURL = "athos.settings.cloudBaseURL"
+        static let cloudModel = "athos.settings.cloudModel"
+        static let cloudLanguage = "athos.settings.cloudLanguage"
+        static let cloudSendsGlossary = "athos.settings.cloudSendsGlossary"
+        static let cloudTimeout = "athos.settings.cloudTimeout"
+        static let cloudMaxChunk = "athos.settings.cloudMaxChunk"
     }
 
     private init(defaults: UserDefaults = .standard) {
@@ -132,5 +226,12 @@ final class AppSettings: ObservableObject {
         memoryRange = MemoryRange(rawValue: defaults.string(forKey: Keys.range) ?? "") ?? .allDay
         autoSyncCommitments = defaults.object(forKey: Keys.autoSync) as? Bool ?? false
         transcriptionGlossary = defaults.string(forKey: Keys.glossary) ?? TranscriptionGlossary.defaultText
+        let cloudDefault = CloudTranscriptionConfig.default
+        cloudBaseURL = defaults.string(forKey: Keys.cloudBaseURL) ?? cloudDefault.baseURL
+        cloudModel = defaults.string(forKey: Keys.cloudModel) ?? cloudDefault.model
+        cloudLanguage = defaults.string(forKey: Keys.cloudLanguage) ?? cloudDefault.language
+        cloudSendsGlossary = defaults.object(forKey: Keys.cloudSendsGlossary) as? Bool ?? cloudDefault.sendsGlossary
+        cloudTimeoutSeconds = defaults.object(forKey: Keys.cloudTimeout) as? Double ?? cloudDefault.timeoutSeconds
+        cloudMaxChunkSeconds = defaults.object(forKey: Keys.cloudMaxChunk) as? Double ?? cloudDefault.maxChunkSeconds
     }
 }

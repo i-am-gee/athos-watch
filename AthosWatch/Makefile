@@ -37,7 +37,7 @@ SHELL := /bin/bash
 BUNDLE_ID := com.kakaqiang.athos.phone.watchkitapp
 SIM_UDID := $(shell xcrun simctl list devices booted 2>/dev/null | grep -i watch | grep Booted | head -1 | sed -E "s/.*\(([0-9A-F-]{36})\).*/\1/")
 
-.PHONY: help promises watchcheck segmentcheck enginecheck topiccheck clipcheck actioncheck comiccheck commandcheck outboxcheck projectioncheck issuecheck densitycheck feedcheck topicclipcheck transcriptsharecheck coordinatorcheck mediacheck comicrender link phone review audio icon doctor gate gen sim run export pull-phone device clean
+.PHONY: help promises watchcheck segmentcheck enginecheck topiccheck clipcheck actioncheck comiccheck commandcheck outboxcheck projectioncheck issuecheck densitycheck cloudcheck boundarycheck feedcheck topicclipcheck transcriptsharecheck coordinatorcheck mediacheck comicrender link phone review audio icon doctor gate gen sim run export pull-phone device clean
 
 help:
 	@grep -E "^#   make " Makefile | sed "s/^# \{0,1\}//"
@@ -96,6 +96,18 @@ issuecheck:
 	@mkdir -p build-tools
 	swiftc -O Shared/Domain/*.swift Shared/Transport/*.swift Phone/Services/ActiveIssueCoordinator.swift Tests/issue/main.swift -o build-tools/issuecheck
 	@./build-tools/issuecheck
+
+# 云端转写回归（地址校验 / 分片规划 / 响应解析 / WAV 编码）
+cloudcheck:
+	@mkdir -p build-tools
+	swiftc -O Shared/Domain/*.swift Shared/Transport/*.swift Tests/cloud/main.swift -o build-tools/cloudcheck
+	@./build-tools/cloudcheck
+
+# 语义换题边界与手表自适应封存策略回归
+boundarycheck:
+	@mkdir -p build-tools
+	swiftc -O Shared/Domain/*.swift Shared/Transport/*.swift Sources/Audio/SonicGate.swift Tests/topicboundary/main.swift -o build-tools/boundarycheck
+	@./build-tools/boundarycheck
 
 # 话题日期密度展示回归（分级 / 状态 / 周视图 / 月历范围）
 densitycheck:

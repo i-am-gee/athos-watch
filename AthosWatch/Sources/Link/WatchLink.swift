@@ -414,7 +414,11 @@ final class WatchLink: NSObject, ObservableObject {
                 // sidecar 的字节数可能是 0（收尾时取属性失败），发出去会让手机校验失败：
                 // 退回到此刻文件的实际大小（R05）。
                 bytes: info.bytes > 0 ? info.bytes : size,
-                digest: TranscriptFingerprint.file(at: url)
+                digest: TranscriptFingerprint.file(at: url),
+                sessionID: info.sessionID,
+                sequence: info.sequence,
+                wallEndedAt: info.wallEndedAt,
+                schemaVersion: info.schemaVersion
             )
         }
 

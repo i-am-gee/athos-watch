@@ -23,9 +23,9 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-20 07时第一版：话题日期条改为跟手横向分页——拖动时上一周/下一周实时滑入并吸附到整周，
-    /// 替代原先松手即整周跳变的滑动手势）
-    public static let current = "0700261220"
+    /// （2026-12-20 13时第二版：转写全程进度反馈、云端大模型转写可配置、话题日期条按天跟手滑动、
+    /// 手表自适应封存切片与会话语义换题自动分析）
+    public static let current = "1334261220"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

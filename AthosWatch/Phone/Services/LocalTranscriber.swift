@@ -161,7 +161,17 @@ enum LocalTranscriber {
         let glossary = AppSettings.shared.transcriptionTerms
         // 设置 → 转写方式。系统转写跳过端侧长音频引擎，直接走 SFSpeechRecognizer 的系统服务；
         // 速度/网络策略由系统决定。默认本机，录音不出这台手机。
-        let mode = AppSettings.shared.transcriptionMode
+        var mode = AppSettings.shared.transcriptionMode
+        // 选了云端转写但配置不完整（没填地址/模型/Key）：直接失败会让所有录音卡在失败态，
+        // 这里退回本机引擎并明确提示；已配置完整时云端请求失败仍照常报错，不静默回退。
+        if mode == .cloud && !AppSettings.shared.isCloudConfigured {
+            LinkLog.write("手机：已选云端转写但配置不完整，本次改用本机转写")
+            progress?(TranscriptionProgress(
+                stage: .preparingEngine,
+                note: "云端转写未配置完整，本次改用本机转写"
+            ))
+            mode = .local
+        }
         // 调试开关 `-serverASR`：跳过长音频端侧引擎，强制走服务端分窗（排查用）。
         let forceServer = Self.forceServerRequested
         let allowServer = mode == .system || forceServer
@@ -201,6 +211,25 @@ enum LocalTranscriber {
         //    再回退到下面的 Apple 端侧识别，保证转写链路不中断。
         //    R09：WhisperKit 结果先按词级时间审计，不完整时保留为候选并继续尝试
         //    Apple 端侧，最后按完整度/覆盖率比较，避免低质量结果直接覆盖更好的候选。
+        //
+        //    内存互斥：真机 8GB 设备上 Whisper large-v3 与端侧语义模型 Qwen3-4B（约 2.2GB）
+        //    同时驻留会触到系统 per-process 内存上限被 Jetsam 杀掉（reason=per-process-limit，
+        //    约 3.55GB），10 分钟录音总在转写中段被杀、永远转不完。进本机重内存引擎前先让
+        //    语义模型把内存让出来，期间整理请求排队等待；全部转写结束后由配对调用释放。
+        var holdsTranscriptionMemory = false
+        defer {
+            if holdsTranscriptionMemory {
+                LocalTopicModelStore.shared.endTranscriptionExclusive()
+            }
+        }
+        if mode == .local, !forceServer {
+            if preferWhisper {
+                LinkLog.write("手机：WhisperProbe 等语义模型让出内存后再载入 WhisperKit")
+            }
+            await LocalTopicModelStore.shared.beginTranscriptionExclusive()
+            holdsTranscriptionMemory = true
+        }
+
         var whisperCandidate: Outcome?
         if mode == .local, !forceServer {
             do {

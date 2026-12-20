@@ -371,6 +371,7 @@ actor LocalTopicModelEngine {
     private var wantsUnload = false
 
     var isLoaded: Bool { container != nil }
+    var isLoading: Bool { loadingTask != nil }
 
     // MARK: 下载
 
@@ -414,10 +415,18 @@ actor LocalTopicModelEngine {
             try await Self.load(snapshotDirectory: snapshotDirectory, progress: progress)
         }
         loadingTask = task
-        defer { loadingTask = nil }
-        let loaded = try await task.value
-        container = loaded
-        return loaded
+        do {
+            let loaded = try await task.value
+            loadingTask = nil
+            container = loaded
+            // 载入期间若已进入「本机重内存转写」独占（wantsUnload 被置位），载完立刻让出，
+            // 由等待方（本机转写或下一次 ensureLoaded）重新载入；不把权重留在内存里两头挤。
+            releaseIfIdle()
+            return loaded
+        } catch {
+            loadingTask = nil
+            throw error
+        }
     }
 
     private static func load(
@@ -510,9 +519,14 @@ actor LocalTopicModelEngine {
         releaseIfIdle()
     }
 
+    /// 空闲时按需释放权重：只有当前没有生成、也没有载入任务在跑才丢容器。
     private func releaseIfIdle() {
         guard wantsUnload, activity.active == 0, loadingTask == nil else { return }
+        guard container != nil else { return }
         container = nil
+        // 同时清空 MLX 可复用缓冲池：只丢容器不清缓存时，池里仍可能留着 256MB 级中间缓冲，
+        // 接着载入 WhisperKit 时这部分内存还没还给系统。
+        Memory.clearCache()
     }
 
     /// 删除模型前调用：等加载任务收尾并丢掉内存里的容器。
@@ -558,6 +572,82 @@ final class LocalTopicModelStore: ObservableObject {
     private let cacheDirectory: URL?
     private var downloadTask: Task<Void, Never>?
     private var lastProgress: Double = -1
+
+    // MARK: 与「本机重内存转写」的内存互斥
+
+    /// 正在占用内存的本机转写层数（补转批次算一层，批次内每次 `LocalTranscriber.transcribe` 再各算一层）。
+    private var transcriptionHold = 0
+    /// 因本机转写而排队等待的生成请求。
+    private var transcriptionWaiters: [CheckedContinuation<Void, Never>] = []
+    /// 是否处于后台：后台时不解除「让出内存」，等回前台再按 hold 状态恢复。
+    private var inBackground = false
+
+    /// 同步登记一层「本机转写占用内存」：调用后新的整理请求会排队，直到配对 `endTranscriptionExclusive()`。
+    func holdForTranscription() {
+        transcriptionHold += 1
+    }
+
+    /// 等端侧语义模型把内存真正让出来（进行中的生成先结束，载入中的先载完再释放）。
+    /// 调用前必须先 `holdForTranscription()`，保证让出后不会马上被新请求重新载入。
+    func awaitSemanticMemoryReleased() async {
+        let engine = self.engine
+        await engine.setWantsUnload(true)
+        while true {
+            let loaded = await engine.isLoaded
+            let loading = await engine.isLoading
+            if !loaded, !loading { break }
+            if Task.isCancelled { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    /// 登记独占并等待语义模型让出：`LocalTranscriber.transcribe` 进入本机重内存引擎前调用。
+    func beginTranscriptionExclusive() async {
+        holdForTranscription()
+        await awaitSemanticMemoryReleased()
+    }
+
+    /// 结束一层独占。最后一层结束时卸下 WhisperKit 权重、放行排队的整理请求。
+    func endTranscriptionExclusive() {
+        guard transcriptionHold > 0 else { return }
+        transcriptionHold -= 1
+        guard transcriptionHold == 0 else { return }
+        // 转写全部结束：先把 WhisperKit 权重卸掉再放行语义模型，
+        // 保证任何时刻内存里最多只有其中一个重模型（见 WhisperTranscription.unload 注释）。
+        WhisperTranscription.unload()
+        if !inBackground {
+            let engine = self.engine
+            Task.detached(priority: .utility) { await engine.setWantsUnload(false) }
+        }
+        releaseTranscriptionWaiters()
+    }
+
+    private func releaseTranscriptionWaiters() {
+        let waiters = transcriptionWaiters
+        transcriptionWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// 本机转写占用期间排队等待；取消时抛 `CancellationError`，不留在等待队列里。
+    private func waitForTranscriptionIdle() async throws {
+        while transcriptionHold > 0 {
+            if Task.isCancelled { throw CancellationError() }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    if Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        transcriptionWaiters.append(continuation)
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    // 唤醒全部等待者：被取消的那个醒来后抛错退出，其余重新挂回队列。
+                    self?.releaseTranscriptionWaiters()
+                }
+            }
+        }
+    }
 
     private init() {
         var installed = false
@@ -750,14 +840,31 @@ final class LocalTopicModelStore: ObservableObject {
         let started = Date()
         LinkLog.write("语义模型：请求开始（指令 \(system.count) 字，原话提示 \(user.count) 字）")
         do {
-            try await ensureLoaded()
-            let output = try await engine.generate(
-                system: system,
-                user: user,
-                schema: schema ?? LocalTopicModelSpec.draftJSONSchema
-            )
-            LinkLog.write("语义模型：请求完成 \(String(format: "%.1f", Date().timeIntervalSince(started)))s，输出 \(output.count) 字")
-            return output
+            var retries = 0
+            while true {
+                // 本机 Whisper 转写占用内存期间先排队：Qwen3-4B（约 2.2GB）与 Whisper large-v3
+                // 同时驻留会触到系统 per-process 内存上限并被系统内存终止，两边必须串行用内存。
+                try await waitForTranscriptionIdle()
+                try await ensureLoaded()
+                // 载入期间可能又开始了本机转写（hold 重新 > 0）：让出并重新排队。
+                if transcriptionHold > 0 { continue }
+                do {
+                    let output = try await engine.generate(
+                        system: system,
+                        user: user,
+                        schema: schema ?? LocalTopicModelSpec.draftJSONSchema
+                    )
+                    LinkLog.write("语义模型：请求完成 \(String(format: "%.1f", Date().timeIntervalSince(started)))s，输出 \(output.count) 字")
+                    return output
+                } catch LocalTopicModelError.notLoaded where retries < 2 {
+                    // 载入完成到开始生成之间被转写独占让出了内存：重新排队再来一次。
+                    retries += 1
+                    LinkLog.write("语义模型：生成前模型已让出内存，重新排队（第 \(retries) 次）")
+                }
+            }
+        } catch is CancellationError {
+            LinkLog.write("语义模型：请求已取消")
+            throw CancellationError()
         } catch let error as TopicModelUnavailableError {
             LinkLog.write("语义模型：请求失败 \(String(format: "%.1f", Date().timeIntervalSince(started)))s：\(error.message)")
             throw error
@@ -773,6 +880,7 @@ final class LocalTopicModelStore: ObservableObject {
 
     /// 退到后台时释放模型权重，避免长期占用 2GB+ 内存被系统回收；回到前台首次整理会重新载入。
     func handleDidEnterBackground() {
+        inBackground = true
         guard installed else { return }
         let engine = self.engine
         Task.detached(priority: .utility) {
@@ -781,6 +889,9 @@ final class LocalTopicModelStore: ObservableObject {
     }
 
     func handleWillEnterForeground() {
+        inBackground = false
+        // 本机转写仍占着内存（hold > 0）时不解除让出，等转写结束由 endTranscriptionExclusive 恢复。
+        guard transcriptionHold == 0 else { return }
         let engine = self.engine
         Task.detached(priority: .utility) {
             await engine.setWantsUnload(false)

@@ -739,11 +739,13 @@ final class TopicStore: ObservableObject {
     func refreshIdleTimer() {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-smokeTopicModel") {
-            UIApplication.shared.isIdleTimerDisabled = false
+            ScreenAwakeKeeper.set("organize", false)
             return
         }
         #endif
-        UIApplication.shared.isIdleTimerDisabled = !organizeTasks.isEmpty
+        // 与转写任务共用「按原因登记」：转写期间清的应是整理这一份原因，
+        // 不能直接把整机常亮关掉（本机转写补转时屏幕同样不能锁）。
+        ScreenAwakeKeeper.set("organize", !organizeTasks.isEmpty)
     }
 
     private func runOrganize(day dayStart: Date) async {

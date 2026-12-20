@@ -27,6 +27,13 @@ final class TranscriptionMonitor: ObservableObject {
 
     private init() {}
 
+    /// 当前是否有排队/转写中的任务（补转批次期间保持屏幕常亮用）。
+    var hasActiveTasks: Bool { !tokens.isEmpty }
+
+    private func syncScreenAwake() {
+        ScreenAwakeKeeper.set("transcribe", !tokens.isEmpty)
+    }
+
     /// 为一次新的转写任务登记令牌，并清掉该条目上一次的进度与延迟清理。
     @discardableResult
     func begin(_ id: String, token: UUID = UUID()) -> UUID {
@@ -35,6 +42,7 @@ final class TranscriptionMonitor: ObservableObject {
         throttles[id] = nil
         live.removeValue(forKey: id)
         tokens[id] = token
+        syncScreenAwake()
         return token
     }
 
@@ -84,6 +92,7 @@ final class TranscriptionMonitor: ObservableObject {
         throttles[id] = nil
         live.removeValue(forKey: id)
         tokens[id] = nil
+        syncScreenAwake()
     }
 
     func progress(for id: String) -> TranscriptionProgress? {
@@ -97,5 +106,6 @@ final class TranscriptionMonitor: ObservableObject {
         throttles[id] = nil
         live.removeValue(forKey: id)
         tokens[id] = nil
+        syncScreenAwake()
     }
 }

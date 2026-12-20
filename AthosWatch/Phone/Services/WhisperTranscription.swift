@@ -388,6 +388,18 @@ enum WhisperTranscription {
     private static let stagingOverrideKey = "athos.whisper.stagingModelPath"
     private static var activeFolder: URL?
 
+    /// 卸下已加载的 WhisperKit 模型：转写全部结束后调用，释放常驻的 Core ML 权重。
+    ///
+    /// 为什么不一直缓存：真机 8GB 设备上 Whisper large-v3 与端侧语义模型 Qwen3-4B
+    /// （约 2.2GB）同时驻留会触到系统 per-process 内存上限，进程被 Jetsam 杀掉
+    /// （reason=per-process-limit，约 3.55GB）——正在转写的 10 分钟录音从头再转，
+    /// 形成「每次都在这一步被杀、永远转不完」。两者串行使用后峰值只等于较大者。
+    /// 模型编译缓存仍在磁盘，下次加载/换出后重新载入的成本远低于整段重来。
+    static func unload() {
+        loaded = nil
+        loadingTask = nil
+    }
+
     private static func loadModel(progress: (@Sendable (TranscriptionProgress) -> Void)? = nil) async throws -> WhisperKit {
         if let loaded { return loaded }
         if loadingTask == nil {

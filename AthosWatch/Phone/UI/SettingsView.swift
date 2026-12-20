@@ -151,7 +151,7 @@ struct SettingsView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 4)
                     if settings.transcriptionMode == .cloud && !settings.isCloudConfigured {
-                        Label("云端转写尚未配置完整：请在下方填写 Base URL、API Key 与模型，否则新录音转写会提示未配置。", systemImage: "exclamationmark.triangle.fill")
+                        Label("云端转写尚未配置完整：请在下方填写 Base URL、API Key 与模型；未配置前转写会自动改用本机引擎，不会丢失录音。", systemImage: "exclamationmark.triangle.fill")
                             .font(.system(size: 10))
                             .foregroundStyle(.orange)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -383,7 +383,7 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Text("启用云端转写后，新到和重转的录音会按当前配置上传识别；失败时保留原音频并提示原因，不会自动改走本机。")
+            Text("启用云端转写后，新到和重转的录音会按当前配置上传识别；配置完整但服务请求失败时保留原音频并提示原因，不会自动改走本机；尚未配置完整时暂用本机引擎。")
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

@@ -169,6 +169,16 @@ final class PhoneLink: NSObject, ObservableObject {
         session.activate()
         LinkLog.write("手机：activate() 已调用，state=\(session.activationState.rawValue)")
 
+        // 上次转写因 App 被杀/切后台中断时，待转写项不会自己恢复：
+        // 开启「自动转写新录音」的前提下，启动后自动补转，避免录音整天停在待转写。
+        if AppSettings.shared.autoTranscribe {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard AppSettings.shared.autoTranscribe else { return }
+                self?.transcribePending()
+            }
+        }
+
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         LinkLog.write("手机：启动参数「\(args.dropFirst().joined(separator: " "))」注入=\(wantsInjection)")
@@ -797,8 +807,18 @@ final class PhoneLink: NSObject, ObservableObject {
         guard !pending.isEmpty else { return }
         LinkLog.write("手机：补转待转写 \(pending.count) 段")
         appendLog("补转待转写 \(pending.count) 段")
+        // 补转常常一次 6~7 段（每段 10 分钟）。本机 Whisper 与端侧语义模型必须互斥使用内存，
+        // 整批期间先占住互斥：话题整理排到整批转完之后，而不是每转完一段就加载 2.2GB
+        // 语义模型、转下一段再把它请出去，来回抖动还被系统内存终止打断。
+        let store = LocalTopicModelStore.shared
+        store.holdForTranscription()
         for item in pending {
             retranscribe(item.id)
+        }
+        let tail = pipeline
+        Task { @MainActor in
+            await tail.value
+            store.endTranscriptionExclusive()
         }
     }
 

@@ -23,8 +23,8 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-20 14时第一版：转写方式选择器升级为带图标的卡片式三选一，选中态强调色高亮并显示当前选择）
-    public static let current = "1405261220"
+    /// （2026-12-20 20时第一版：云端未配置完整时改走本机转写；启动时自动补转；本机转写与端侧语义模型内存互斥、转写期间保持常亮）
+    public static let current = "2016261220"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

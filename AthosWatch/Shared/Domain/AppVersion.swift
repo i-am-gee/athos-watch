@@ -23,8 +23,8 @@ import Foundation
 public enum AppVersion {
 
     /// 与 `project.yml` → `settings.base.MARKETING_VERSION` 一致
-    /// （2026-12-20 21时第 38 版：原话聚合改为 utterance 级（碎片吸收/重复幻觉拒识/桥接 4s 空洞，拼接后复核重复串整条拒识，去重占比仅对汉字）；Whisper 与 SpeechAnalyzer 增加质量门控；语音活动 0.30s/0.70s 平滑；归一化最大增益 42→36dB（24dB 实测漏识别回退）；候选比较覆盖率差距悬殊时覆盖率优先；转写记录带切分管线版本，新管线稿可替换旧管线碎片稿）
-    public static let current = "2138261220"
+    /// （2026-12-21 21时第二版：话题整理跨输入内容缓存——按内容键复用未受影响的分段与话题，当日新增/重转原话只补新增部分）
+    public static let current = "2101261221"
 
     /// 界面展示用：`v1701261217`
     public static var display: String { VersionStampGenerator.display(stamp) }

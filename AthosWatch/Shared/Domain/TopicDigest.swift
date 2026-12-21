@@ -282,7 +282,7 @@ public enum TopicEvidenceGuard {
             // 「下个月」不能写成 `下个月?`：否则「下个礼拜三」会被拆出「下个」token，
             // 而归一化后的原话是「下周三」，会误判摘要时间无依据。
             "(?:下周|上周|本周|这周|下个月|这个月|上个月|上月|这月|月底|月初|年底|去年|今年|明年)",
-            "(?:下|上|本|这)?(?:周|礼拜)[一二三四五六日天]",
+            "(?:下|上|本|这)?个?(?:周|礼拜)[一二三四五六日天]",
             "(?:今天|明天|后天|大后天|昨天|前天)",
             "(?:上午|中午|下午|晚上|凌晨|早上|傍晚)",
             "[零一二三四五六七八九十两]+(?:家|个|份|条|次|台|人|元|块|万|千|百|点|天|周|月|年|号)"
@@ -724,7 +724,9 @@ public enum TopicDigestValidator {
     ///     长话题按段提炼后用汇总阶段合成总标题/总摘要，避免一场会议被拆碎、摘要只覆盖碎片。
     /// v5：汇总必须覆盖全部事项（逐项分号列出），跟进清单一项一条、按原话顺序列全；
     ///     「下个礼拜三」与「下周三」视为同一时间说法（修复真机待办因期限归一化差异被整体略去）。
-    public static let currentAlgorithmVersion = 5
+    /// v6（2026-12-21）：分窗/分段预算改为按阶段真实开销计算、压缩系统指令、无纯寒暄候选窗口跳过模型；
+    /// 窗口划分与 v5 不同，版本号必须递增以让旧检查点/旧摘要失效重算。
+    public static let currentAlgorithmVersion = 6
 
     public static func validate(
         draft: TopicDigestDraft,
@@ -1032,6 +1034,59 @@ public enum TopicDigestFingerprint {
         }
         return String(format: "%016llx", hash)
     }
+
+    /// 分段内容缓存键：只由这一段自身的输入与生成配置决定，与整日输入指纹无关。
+    /// 当日新增/重转原话使整日断点失效时，未受影响分段仍可按此键直接复用，不必重新调用模型。
+    public static func makeChunkCacheKey(
+        sentences: [TranscriptSentence],
+        index: Int,
+        segmented: Bool,
+        algorithmVersion: Int,
+        modelID: String,
+        extraInstructions: String?,
+        notes: [String]
+    ) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        func feed(_ string: String) {
+            for byte in string.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* prime
+            }
+        }
+        feed(make(sentences))
+        feed("|v\(algorithmVersion)|")
+        feed(modelID)
+        // 段序号 + 是否分段整理（分段段带【分段整理】说明，短话题单段不带）：不含总段数，
+        // 这样长话题后面追加新段时，前面各段仍能命中缓存。
+        feed("|\(index)|\(segmented ? "M" : "S")|")
+        feed(extraInstructions ?? "-")
+        feed("|")
+        for note in notes.sorted() {
+            feed(note)
+            feed("\u{1e}")
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    /// 话题内容缓存键：由各段缓存键（顺序敏感）与汇总批大小决定；
+    /// 全部段与汇总配置都没变时，整个话题结果（含分层汇总）可直接复用，不再调用模型。
+    public static func makeTopicCacheKey(chunkKeys: [String], overviewBatchSize: Int) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let prime: UInt64 = 0x100000001b3
+        func feed(_ string: String) {
+            for byte in string.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* prime
+            }
+        }
+        for key in chunkKeys {
+            feed(key)
+            feed("|")
+        }
+        feed("b\(overviewBatchSize)")
+        return String(format: "%016llx", hash)
+    }
 }
 
 /// 会话完整性提示：缺片/重复片序/非法片序要交给模型与界面，不能推断缺失内容。
@@ -1135,7 +1190,9 @@ public struct TopicDigestBudget: Equatable {
     public init(
         // 真机实测：窗口/话题原话提示到 6000 字级时 KV cache 显著增长（peak > 3GB）被系统 signal 9 回收；
         // 3200 时每窗约 10 句、提示 ~1500 字、peak ≈ 2.8–3.0GB，可在手机上稳定完成。
-        maxWindowCharacters: Int = 3200,
+        // 2026-12-21：内容指令已压缩到千字内、输出/反馈预留改为真实所需，4000 预算下完整提示仍约原来的
+        // 3200 字规模（只把原先被固定开销吃掉的容量还给原话行），单次请求峰值内存不升反降。
+        maxWindowCharacters: Int = 4000,
         maxSentencesPerWindow: Int = 40,
         overlapSentences: Int = 2,
         maxAttempts: Int = 3,
@@ -1148,8 +1205,11 @@ public struct TopicDigestBudget: Equatable {
         maxActionsPerTopic: Int = 15,
         maxTopicsPerWindow: Int = 12,
         maxConsolidationCharacters: Int = 3600,
-        reservedOutputCharacters: Int = 700,
-        reservedFeedbackCharacters: Int = 300,
+        // 2026-12-21：700/300 把内容阶段的原话预算压到 ~500 字（每段 4~5 句），一天 170 句要 30+ 次调用。
+        // 实际输出由 schema 与各上限约束（标题 24 + 摘要 280 + 待办 15×60），预留 360/180 足够覆盖
+        // 一次生成/一次重试的提示开销；窗口上限仍由 maxWindowCharacters 严格限制。
+        reservedOutputCharacters: Int = 360,
+        reservedFeedbackCharacters: Int = 180,
         maxConversationGapSeconds: TimeInterval = 900,
         maxSentencesPerContentChunk: Int = 40,
         maxOverviewBatchSize: Int = 8
@@ -1204,17 +1264,19 @@ public enum TopicDigestPrompt {
         return 8 + 19 + speaker.count + 1 + text.count + 1
     }
 
-    /// 单次模型请求的固定开销（系统指令 + 输出预留 + 重试反馈预留 + 完整性提示），
-    /// 窗口长度预算按「完整请求」扣掉它，而不是只算原话行（N05）。
+    /// 阶段一（逐句标注）单次请求的固定开销：只带分段系统指令 + 固定长度标签 JSON（`{"labels":["K",…]}`，
+    /// 每句约 5 字）+ 一次重试反馈预留 + 完整性提示；窗口长度预算按「完整请求」扣掉它（N05）。
+    /// 2026-12-21：原实现把阶段二 1544 字的内容指令和 1000 字输出预留也算进来，3200 预算只剩
+    /// ~650 字原话 ≈ 4 句/窗，叠加 2 句重叠后每窗净推进 2 句，172 句要 ~86 次模型调用（约 13 分钟）
+    /// 才能完成 K/I 标注；现在按阶段真实开销计算，且无纯寒暄候选的窗口直接跳过模型调用。
     public static func requestOverheadCharacters(
         notes: [String],
         budget: TopicDigestBudget = TopicDigestBudget()
     ) -> Int {
         let notesChars = notes.reduce(0) { $0 + $1.count + 3 }
-        // 两阶段整理每次请求只带「分段」或「单话题内容」其中一套系统指令，取较长者计入预算（N05）。
-        let systemChars = max(segmentationSystemInstructions.count, contentSystemInstructions.count)
-        return systemChars
-            + max(0, budget.reservedOutputCharacters)
+        let labelReserve = 24 + max(1, budget.maxSentencesPerWindow) * 5
+        return segmentationSystemInstructions.count
+            + labelReserve
             + max(0, budget.reservedFeedbackCharacters)
             + notesChars
     }
@@ -1309,36 +1371,24 @@ public enum TopicDigestPrompt {
     /// 阶段一系统指令：每句只判断保留（K）还是忽略纯寒暄（I）。
     /// v4：话题边界不再由模型逐句切分——同一场连续对话整体算 1 个话题，边界由系统按静默间隔确定性切分。
     public static let segmentationSystemInstructions = """
-    你是 Athos 的对话整理助手。用户会给出按时间顺序排列的原话，每句都有唯一编号 [S1]、[S2]…（每次输入都从 S1 重新编号）。
-    你的任务：判断每句是「有内容的对话」还是「可忽略的纯寒暄」，每句恰好一个标签：
-    - "K"：保留。这句话在谈事情、说明情况、提问题、给信息、确认、承诺、安排、反对、补充，或属于同一场对话里不能省略的内容。
-    - "I"：忽略。只标纯粹的语气词、附和、笑声、寒暄应答、与任何事项都无关的短闲话（如「嗯」「啊」「好的」「对」「哈哈哈」「稍等」）。
-    判断规则：
-    1. 标签数量必须等于输入句子数，按句子顺序一一对应，不能遗漏、重复或调换顺序。
-    2. 话题边界不由你决定：同一场连续对话（哪怕谈了多个问题、换了说话人、被打断后回来继续）整体只算一个话题，系统会按时间间隔自动切分；你不需要区分「新话题」或「继续」。
-    3. 拿不准、句子包含任何信息、或者原话是语音转写（可能有错字或不完整）时，一律标 "K"，不要标 "I"；只有确定是纯寒暄/语气词才标 "I"。
-    只输出符合 JSON Schema 的 JSON，不要解释或 Markdown。
+    你是 Athos 的对话整理助手。用户给出按时间顺序排列的原话，每句有唯一编号 [S1]、[S2]…（每次从 S1 重新编号）。请判断每句是「有内容的对话」还是「可忽略的纯寒暄」，按顺序每句恰好一个标签：
+    - "K"：保留。谈事情、说明情况、提问、给信息、确认、承诺、安排、反对、补充，或同一场对话里不能省略的内容。
+    - "I"：忽略。仅纯语气词、附和、笑声、寒暄应答、与任何事项无关的短闲话（如「嗯」「啊」「好的」「对」「哈哈哈」「稍等」）。
+    拿不准、句子含任何信息、或语音转写可能有错字/不完整时，一律标 "K"；只有确定是纯寒暄才标 "I"。标签数必须等于句子数，不遗漏、不重复、不调换顺序。只输出符合 JSON Schema 的 JSON，不要解释或 Markdown。
     """
 
     /// 阶段二系统指令：为话题（或话题的一段）生成标题、汇总与跟进清单。
     /// 真机实测 4B 模型容易只概括最后一句、把多项跟进合并成一条或漏掉：
     /// 这里显式要求汇总逐项覆盖全部原话/事项，跟进事项一项一条、按原话顺序列全。
     public static let contentSystemInstructions = """
-    你是 Athos 的对话整理助手。用户会给你一个话题对应的连续原话（话题较长时会按时间顺序分段给出其中一段），每句有唯一编号 [S1]、[S2]…（每次输入从 S1 重新编号）。请生成标题、汇总式摘要与需要跟进的明确清单：
-    1. title：简洁、具体的标题（不超过 20 个汉字），概括这个话题的整体内容或主要目的。话题里可能包含多个相关的问题或安排，标题要点出共同主题，不要只写其中一句，不要把某句原话碎片原样当标题，也不要写「未知说话人提到N」「关于某事的讨论」这类空泛或残缺的标题。
-    2. summary（汇总）：2–4 句、不超过 280 个汉字，必须按原话顺序覆盖从 [S1] 到最后一句谈到的**每个事项**（多个事项用分号「；」逐项分开写清），不能只写开头、只写其中一句或只写最后一段；写清每件事的结论、安排、决定与未定事项。摘要直接陈述事项，不要写「未知说话人提到」「某人说」等说话人前缀或转述口气。时间必须保留周次限定：原话「下周三」要写「下周三」，不能简写成「周三」，也要按归一化写法写「周几」（原话「下个礼拜三」写成「下周三」）。只写这些原话能支持的事实：原话里没有出现的数字、日期、数量、人名一律不写、不推算、不统计；只写原话正文里说过的时间（如「明天下午三点」「下周三」「周五之前」），不要写录音日期或时间戳。
-    3. 原话来自语音转写，可能有同音错字、漏字或不通顺。请结合上下文理解，用通顺、语义完整的说法概括；明显是同音误写的词可以按上下文写成正确的常用词，但不得改变事实、数字、日期、人名、数量，也不得添加原话没有的内容。
-    4. actionItems（需要跟进的明确清单）：从原话里提取所有**明确需要跟进的事项**——本人 / 团队明确答应、约定、安排、计划要做的事，以及明确要参加、准备、收集、提交、确认、讨论、拜访、联系的事。规则：
-       - **一项一条**：每条只写一件独立的事，逐条分行列出；不要把两件不同的事合并成一条，也不要把整段概括成一条泛泛的总结；按原话出现的顺序排列；原话里有多少件明确事项就列多少条，不能漏。
-       - text：待办正文（不超过 40 个汉字），尽量沿用原话里的说法，主体是本人/团队时用「我」/「我们」，不要改写时间或数量；
-       - 时间和期限必须保留周次限定：原话「下个礼拜三」写「下周三」，不能只写「周三」；
-       - evidenceSentenceIDs：支撑这条事项的原话编号（只能引用本次输入里的编号，且必须确实说了这件事）；
-       - deadlineText：原话正文里明确说出的期限（没有就不写这个字段），照抄原话正文里的时间说法（如「下周三」「周五」「明天下午三点」），保留「下/上/本/这」周次，不能把「下周三」简写成「周三」；不要用任何日期时间戳或自行推断的日期。
-       - 纯提问、否定、撤回、取消、未确定、已完成的事都不是跟进事项；对方说的话里只有明确答应或安排要做的事才列，并在正文写清由谁做。没有就输出空数组 []。
-    5. 同一件事后文修改、撤回、取消或改期时，以后面的话为准：不保留已撤回或已取消的事项，汇总反映最新结论。
-    6. 如果给出了【分段整理】，说明这只是整个话题按时间顺序分成的若干段中的一段：只提炼本段的标题、要点汇总与跟进事项，之后会与其他段合并成整个话题的总标题与汇总；摘要仍要覆盖本段的所有事项，不要只写其中一句。
-    7. 【补充要求】仅用于理解上下文（例如跨天承接、修改或撤回）；不要为其中的原话生成跟进事项，也不要把其中未在本话题原话出现的内容写进汇总。
-    8. 只输出符合 JSON Schema 的 JSON，不要输出解释或 Markdown 代码块。
+    你是 Athos 的对话整理助手。用户给出一个话题的连续原话（话题较长时只给出其中一段），每句有编号 [S1]、[S2]…（每次从 S1 重新编号）。请生成标题、摘要与需要跟进的明确清单：
+    1. title：不超过 20 个汉字，具体概括整段主题，不要只取其中一句或原话碎片，不要「关于某事的讨论」类空泛标题。
+    2. summary：2–4 句、不超过 280 个汉字，按原话顺序覆盖本段每个事项（多项用分号「；」分开），直接陈述结论、安排、决定与未定事项，不写「某人说」等转述前缀。只写原话支持的事实，不新增或推算数字、日期、数量、人名；只写原话说出的时间（如「明天下午三点」「下周三」），必须保留周次，不能简写成「周三」，不能把「下周三」简写成「周三」；原话「下个礼拜三」写成「下周三」。
+    3. 原话来自语音转写，可按上下文把同音错字改成常用词使句子通顺，但不得改变事实、数字、日期、人名、数量，也不得添加原话没有的内容。
+    4. actionItems：提取所有明确需要跟进的事项（本人/团队答应、约定、安排、计划要做，以及明确要参加、准备、收集、提交、确认、讨论、拜访、联系的事），一项一条、按原话顺序列全，不合并；text 不超过 40 个汉字，主体是本人/团队用「我」/「我们」，保留时间数量写法与周次；evidenceSentenceIDs 必须非空，只能引用本段确实支持该事项的编号；deadlineText 照抄原话说出的期限（保留「下/上/本/这」），没说就不写，不推断日期。纯提问、否定、撤回、取消、未确定、已完成的不算；对方的话只有明确答应或安排才列，并写清由谁做。没有就输出空数组 []。后文修改、撤回、取消或改期的，以后面的话为准。
+    5. 若给出【分段整理】，这只是整个话题按时间分成的一段：只提炼本段的标题、摘要与跟进事项，之后会与其他段合并；摘要仍要覆盖本段全部事项。
+    6. 【补充要求】仅用于理解上下文（如跨天承接、修改、撤回），不要为其提待办，也不要把其中未在本段出现的内容写进摘要。
+    7. 只输出符合 JSON Schema 的 JSON，不要解释或 Markdown。
     """
 
     /// 阶段二（长话题汇总）系统指令：把各段标题/摘要综合成整个话题的总标题与总汇总。
@@ -1453,9 +1503,10 @@ public enum TopicDigestPrompt {
         extraInstructions: String? = nil
     ) -> String {
         var sections: [String] = []
+        // 阶段一只判断保留/忽略，不需要墙上时间戳：去掉每行 19 字日期后同一窗口能多容纳约 15% 原话。
         sections.append(
             "\(segmentationMarker)\n共 \(sentences.count) 句，请按顺序给出恰好 \(sentences.count) 个标签（\"K\" 保留有内容的对话 / \"I\" 忽略纯寒暄或语气词）：\n"
-                + numberedLines(for: sentences, calendar: calendar)
+                + numberedLines(for: sentences, calendar: calendar, includeTimestamp: false)
         )
         sections.append(contentsOf: commonSections(
             sentences: sentences,
@@ -1727,18 +1778,23 @@ public enum TopicDigestService {
         var actions: [TopicActionDraft]
     }
 
-    /// 整理断点：本机模型整理一天可能数分钟，期间 App 被挂起/回收时从已完成的部分继续，
-    /// 不把整天的分段与内容生成重做一遍。调用方按「日期 + 输入指纹 + 算法版本 + 模型」决定是否采用。
+    /// 整理断点/内容缓存：本机模型整理一天可能数分钟，期间 App 被挂起/回收时从已完成的部分继续，
+    /// 不把整天的分段与内容生成重做一遍。运行断点按「日期 + 输入指纹 + 算法版本 + 模型」采用；
+    /// 内容缓存中的条目带独立内容键（`key`），整日输入新增/重转原话时未受影响的段与话题仍可复用。
     public struct OrganizeCheckpoint: Codable, Equatable {
         public struct Topic: Codable, Equatable {
             public var sentenceIDs: [String]
             public var draft: TopicDraft
             public var notes: [String]
+            /// 话题内容键：由本话题各段内容键与汇总批大小决定；与整日输入指纹无关。
+            /// 旧断点文件没有该字段（nil），仍按句子 id 兼容续跑。
+            public var key: String?
 
-            public init(sentenceIDs: [String], draft: TopicDraft, notes: [String]) {
+            public init(sentenceIDs: [String], draft: TopicDraft, notes: [String], key: String? = nil) {
                 self.sentenceIDs = sentenceIDs
                 self.draft = draft
                 self.notes = notes
+                self.key = key
             }
         }
 
@@ -1747,11 +1803,14 @@ public enum TopicDigestService {
             public var sentenceIDs: [String]
             public var draft: TopicDraft
             public var notes: [String]
+            /// 分段内容键：本段原话 + 段序号/总段数 + 算法版本 + 模型 + 补充要求 + 完整性提示。
+            public var key: String?
 
-            public init(sentenceIDs: [String], draft: TopicDraft, notes: [String]) {
+            public init(sentenceIDs: [String], draft: TopicDraft, notes: [String], key: String? = nil) {
                 self.sentenceIDs = sentenceIDs
                 self.draft = draft
                 self.notes = notes
+                self.key = key
             }
         }
 
@@ -1782,6 +1841,8 @@ public enum TopicDigestService {
         contextFingerprint: String? = nil,
         progress: ProgressHandler? = nil,
         checkpoint: OrganizeCheckpoint? = nil,
+        cachedChunks: [OrganizeCheckpoint.Chunk] = [],
+        cachedTopics: [OrganizeCheckpoint.Topic] = [],
         onCheckpoint: CheckpointHandler? = nil
     ) async throws -> ConversationDigest {
         guard !sentences.isEmpty else { throw TopicDigestError.emptyTopics }
@@ -1818,7 +1879,10 @@ public enum TopicDigestService {
         // 话题边界不在阶段一决定：稍后按「同一场连续对话 = 1 个话题」确定性切分（见 topicBlocks）。
         // 断点：只采用与当前窗口 id 集合一致、不重不漏的已完成结果；任一段不合法就丢弃它及其后的断点。
         var saved = OrganizeCheckpoint()
-        var resumedChunks: [OrganizeCheckpoint.Chunk] = []
+        // 内容缓存（跨输入复用）：按内容键匹配，不依赖整日输入指纹；运行断点里的同键条目优先。
+        var resumedChunks: [OrganizeCheckpoint.Chunk] = cachedChunks
+        var resumedTopics: [OrganizeCheckpoint.Topic] = cachedTopics
+        var legacyTopicsResumable = false
         if let checkpoint {
             let attempted = min(checkpoint.partitions.count, windows.count)
             for index in 0..<attempted {
@@ -1833,30 +1897,47 @@ public enum TopicDigestService {
                 saved.partitions.append(groups)
             }
             if saved.partitions.count == attempted && attempted > 0 {
+                legacyTopicsResumable = true
+                // 同一次运行的断点：按「日期 + 输入指纹」继续，已完成话题直接沿用
                 saved.topics = checkpoint.topics
-                // 长话题分段内容只在所有窗口标签都有效时复用（按句子 id 精确对齐）。
-                if attempted == windows.count {
-                    saved.chunks = checkpoint.chunks
-                    resumedChunks = checkpoint.chunks
-                }
             }
+            // 长话题分段续跑：仅当所有窗口标签都有效时沿用同一运行的断点分段；
+            // 缓存里的分段（带 key）始终参与后续按键匹配。
+            if attempted == windows.count && saved.partitions.count == attempted && attempted > 0 {
+                saved.chunks = checkpoint.chunks
+            }
+            resumedChunks.append(contentsOf: checkpoint.chunks)
+            resumedTopics.append(contentsOf: checkpoint.topics)
         }
         let resumedPartitionCount = saved.partitions.count
-        let resumedTopics = saved.topics
         progress?("正在识别原话：共 \(windows.count) 段窗口")
+        var skippedWindows = 0
         for (index, window) in windows.enumerated() {
             if index < resumedPartitionCount { continue }
             progress?("正在识别原话（\(index + 1)/\(windows.count)）")
-            let groups = try await segmentWindow(
-                window,
-                allNotes: notes,
-                model: model,
-                calendar: calendar,
-                budget: budget,
-                extraInstructions: extraInstructions
-            )
+            // 等价捷径：窗口里没有任何「纯寒暄候选」时，无论模型标 K 还是 I，
+            // 确定性兜底（I 且非纯寒暄仍保留）都会留下全部句子 → 结果必为整窗保留，
+            // 不需要花 8~12 秒调一次模型。只有含纯寒暄候选的窗口才真正询问模型。
+            let hasFillerCandidate = window.contains { TopicEvidenceGuard.isIgnorableFiller($0.text) }
+            let groups: [[String]]
+            if hasFillerCandidate {
+                groups = try await segmentWindow(
+                    window,
+                    allNotes: notes,
+                    model: model,
+                    calendar: calendar,
+                    budget: budget,
+                    extraInstructions: extraInstructions
+                )
+            } else {
+                groups = [window.map(\.id)]
+                skippedWindows += 1
+            }
             saved.partitions.append(groups)
             onCheckpoint?(saved)
+        }
+        if skippedWindows > 0 {
+            LinkLog.write("话题：原话标记跳过 \(skippedWindows)/\(windows.count) 窗（无纯寒暄候选，全部保留）")
         }
         let partitions = saved.partitions
 
@@ -1877,16 +1958,34 @@ public enum TopicDigestService {
         var topicDrafts: [TopicDraft] = []
         let total = groups.count
         for (index, ids) in groups.enumerated() {
-            // 断点复用：归并分组与已完成话题的句子 id 完全一致
-            if let done = resumedTopics.first(where: { $0.sentenceIDs == ids }) {
+            let group = orderedSentences(ids, in: sentences)
+            let plan = makeChunkPlan(
+                group: group,
+                allNotes: notes,
+                budget: budget,
+                extraInstructions: extraInstructions,
+                algorithmVersion: algorithmVersion,
+                modelID: model.modelID
+            )
+            let topicKey = TopicDigestFingerprint.makeTopicCacheKey(
+                chunkKeys: plan.map(\.key),
+                overviewBatchSize: budget.maxOverviewBatchSize
+            )
+            // 内容缓存复用：整话题所有段与汇总配置都没变（按内容键判断），直接沿用结果。
+            // 旧断点条目没有 key，只在同一次运行的断点续跑里按句子 id 兼容。
+            let matched = resumedTopics.last(where: { $0.key == topicKey })
+                ?? (legacyTopicsResumable ? resumedTopics.last(where: { $0.key == nil && $0.sentenceIDs == ids }) : nil)
+            if let done = matched {
+                #if DEBUG
+                LinkLog.write("话题：第 \(index + 1) 个话题命中内容缓存，跳过生成")
+                #endif
                 reviewNotes.append(contentsOf: done.notes)
                 topicDrafts.append(done.draft)
                 continue
             }
             progress?("正在整理话题（\(index + 1)/\(total)）")
-            let group = orderedSentences(ids, in: sentences)
-            let (draft, topicNotes) = try await makeTopicContent(
-                group,
+            let (draft, topicNotes, singleChunk) = try await makeTopicContent(
+                plan: plan,
                 ordinal: index + 1,
                 allNotes: notes,
                 model: model,
@@ -1904,7 +2003,9 @@ public enum TopicDigestService {
             )
             reviewNotes.append(contentsOf: topicNotes)
             topicDrafts.append(draft)
-            saved.topics.append(OrganizeCheckpoint.Topic(sentenceIDs: ids, draft: draft, notes: topicNotes))
+            // 短话题（单段）的内容缓存随话题一起落断点，不额外多发一次断点回调
+            if let singleChunk { saved.chunks.append(singleChunk) }
+            saved.topics.append(OrganizeCheckpoint.Topic(sentenceIDs: ids, draft: draft, notes: topicNotes, key: topicKey))
             onCheckpoint?(saved)
         }
 
@@ -2070,11 +2171,55 @@ public enum TopicDigestService {
         return chunks
     }
 
-    /// 阶段二入口：短话题一次生成；长话题先分段提炼（每段独立校验、可断点续跑），
+    /// 一段内容的生成计划：本段原话 + 序号/总段数 + 内容缓存键。
+    private struct ChunkPlan {
+        let sentences: [TranscriptSentence]
+        let index: Int
+        let total: Int
+        let key: String
+    }
+
+    /// 计算话题的分段与每段缓存键；分段规则与 `contentChunks` 完全一致。
+    private static func makeChunkPlan(
+        group: [TranscriptSentence],
+        allNotes: [String],
+        budget: TopicDigestBudget,
+        extraInstructions: String?,
+        algorithmVersion: Int,
+        modelID: String
+    ) -> [ChunkPlan] {
+        let chunks = contentChunks(sentences: group, notes: allNotes, budget: budget)
+        let total = chunks.count
+        return chunks.enumerated().map { index, chunk in
+            let key = TopicDigestFingerprint.makeChunkCacheKey(
+                sentences: chunk,
+                index: index + 1,
+                segmented: total > 1,
+                algorithmVersion: algorithmVersion,
+                modelID: modelID,
+                extraInstructions: extraInstructions,
+                notes: allNotes
+            )
+            return ChunkPlan(sentences: chunk, index: index + 1, total: total, key: key)
+        }
+    }
+
+    /// 按键匹配已生成的分段：优先内容键；没有键的旧断点只在同一运行续跑场景下按句子 id 兼容。
+    private static func cachedChunk(
+        matching plan: ChunkPlan,
+        in resumed: [OrganizeCheckpoint.Chunk]
+    ) -> OrganizeCheckpoint.Chunk? {
+        if let exact = resumed.last(where: { $0.key == plan.key }) { return exact }
+        let ids = plan.sentences.map(\.id)
+        return resumed.last(where: { $0.key == nil && $0.sentenceIDs == ids })
+    }
+
+    /// 阶段二入口：短话题一次生成；长话题先分段提炼（每段独立校验、可断点/缓存续跑），
     /// 再汇总总标题/总摘要并合并待办。长话题按「整场对话 = 1 个话题」合并后可能上百句，
     /// 绝不能整段塞给 4B 模型（提示过长会被系统回收），所以按输入预算分段。
+    /// 返回值第三项：短话题新生成时附带其内容缓存条目（由调用方随话题一起落断点），长话题/命中缓存时为 nil。
     private static func makeTopicContent(
-        _ group: [TranscriptSentence],
+        plan: [ChunkPlan],
         ordinal: Int,
         allNotes: [String],
         model: TopicLanguageModel,
@@ -2086,11 +2231,16 @@ public enum TopicDigestService {
         onChunk: (OrganizeCheckpoint.Chunk) -> Void,
         progress: ProgressHandler?,
         progressPrefix: String
-    ) async throws -> (TopicDraft, [String]) {
-        let chunks = contentChunks(sentences: group, notes: allNotes, budget: budget)
-        guard chunks.count > 1 else {
-            return try await makeTopic(
-                group,
+    ) async throws -> (TopicDraft, [String], OrganizeCheckpoint.Chunk?) {
+        let total = plan.count
+        let group = plan.flatMap(\.sentences)
+        guard total > 1 else {
+            let item = plan[0]
+            if let cached = cachedChunk(matching: item, in: resumedChunks) {
+                return (cached.draft, cached.notes, nil)
+            }
+            let (draft, notes) = try await makeTopic(
+                item.sentences,
                 ordinal: ordinal,
                 allNotes: allNotes,
                 model: model,
@@ -2099,19 +2249,27 @@ public enum TopicDigestService {
                 budget: budget,
                 extraInstructions: extraInstructions
             )
+            let chunk = OrganizeCheckpoint.Chunk(
+                sentenceIDs: item.sentences.map(\.id),
+                draft: draft,
+                notes: notes,
+                key: item.key
+            )
+            return (draft, notes, chunk)
         }
-        let total = chunks.count
         var parts: [(chunk: [TranscriptSentence], draft: TopicDraft, notes: [String])] = []
-        for (index, chunk) in chunks.enumerated() {
-            let ids = chunk.map(\.id)
-            if let cached = resumedChunks.first(where: { $0.sentenceIDs == ids }) {
-                parts.append((chunk, cached.draft, cached.notes))
+        var reusedChunks = 0
+        for item in plan {
+            let ids = item.sentences.map(\.id)
+            if let cached = cachedChunk(matching: item, in: resumedChunks) {
+                reusedChunks += 1
+                parts.append((item.sentences, cached.draft, cached.notes))
                 continue
             }
-            progress?("\(progressPrefix) · 第 \(index + 1)/\(total) 段")
-            let subject = "第 \(ordinal) 个话题第 \(index + 1) 段"
+            progress?("\(progressPrefix) · 第 \(item.index)/\(total) 段")
+            let subject = "第 \(ordinal) 个话题第 \(item.index) 段"
             let (draft, notes) = try await makeTopic(
-                chunk,
+                item.sentences,
                 ordinal: ordinal,
                 allNotes: allNotes,
                 model: model,
@@ -2119,13 +2277,22 @@ public enum TopicDigestService {
                 calendar: calendar,
                 budget: budget,
                 extraInstructions: extraInstructions,
-                chunkOrdinal: index + 1,
-                chunkCount: total,
+                chunkOrdinal: item.index,
                 salvageSubject: subject
             )
-            onChunk(OrganizeCheckpoint.Chunk(sentenceIDs: ids, draft: draft, notes: notes))
-            parts.append((chunk, draft, notes))
+            onChunk(OrganizeCheckpoint.Chunk(
+                sentenceIDs: ids,
+                draft: draft,
+                notes: notes,
+                key: item.key
+            ))
+            parts.append((item.sentences, draft, notes))
         }
+        #if DEBUG
+        if reusedChunks > 0 {
+            LinkLog.write("话题：第 \(ordinal) 个话题复用缓存分段 \(reusedChunks)/\(total) 段，仅生成其余分段并重新汇总")
+        }
+        #endif
         var notes: [String] = []
         for part in parts {
             for note in part.notes where !notes.contains(note) { notes.append(note) }
@@ -2177,7 +2344,7 @@ public enum TopicDigestService {
         // 真不过就走统一降级修复，绝不让整天失败。
         do {
             _ = try validateSingle(draft, sentences: group, algorithmVersion: algorithmVersion, modelID: model.modelID)
-            return (draft, notes)
+            return (draft, notes, nil)
         } catch let error as TopicDigestError {
             #if DEBUG
             LinkLog.write("话题：第 \(ordinal) 个话题汇总后校验未通过：\(describe(error, shortID: { shortID(for: $0, in: group) }))")
@@ -2189,7 +2356,7 @@ public enum TopicDigestService {
                 budget: budget
             )
             for note in salvaged.notes where !notes.contains(note) { notes.append(note) }
-            return (makeTopicDraft(salvaged.content, sentences: group), notes)
+            return (makeTopicDraft(salvaged.content, sentences: group), notes, nil)
         }
     }
 
@@ -2204,7 +2371,6 @@ public enum TopicDigestService {
         budget: TopicDigestBudget,
         extraInstructions: String?,
         chunkOrdinal: Int? = nil,
-        chunkCount: Int? = nil,
         salvageSubject: String? = nil
     ) async throws -> (TopicDraft, [String]) {
         let maxAttempts = max(1, budget.maxAttempts)
@@ -2212,8 +2378,9 @@ public enum TopicDigestService {
         var lastError: TopicDigestServiceError = .generationFailed("模型没有返回话题内容")
         var lastMapped: MappedTopicContent?
         let subject = salvageSubject ?? "第 \(ordinal) 个话题"
+        // 不写总段数：长话题后续追加新段时，已生成段的提示逐字不变，缓存键才能稳定命中。
         let chunkInstruction: String? = chunkOrdinal.map { index in
-            "【分段整理】这是整个话题按时间顺序分成的 \(chunkCount ?? 0) 段中的第 \(index) 段：只提炼本段的标题、要点摘要与待办，之后会与其他段合并成整个话题的总标题与总摘要；摘要要覆盖本段的主要事项，不要只写其中一句。"
+            "【分段整理】这是整个话题按时间顺序分出的第 \(index) 段：只提炼本段的标题（12 字内）、要点摘要（120 字内，覆盖本段主要事项）与待办，之后会与其他段合并成总标题与总摘要。"
         }
 
         for attempt in 1...maxAttempts {

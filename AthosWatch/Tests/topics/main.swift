@@ -454,8 +454,10 @@ do {
         },
         content: { _ in contentJSON(title: "T", summary: "S") }
     )
+    // 窗口里含纯寒暄候选（「嗯。」）才会真正调模型，验证标签数量不符的重试上限
+    let badSentences = sentences + [sentence("F0", "嗯。", at: base.addingTimeInterval(130))]
     do {
-        _ = try await TopicDigestService.organize(sentences: sentences, model: badLabels, calendar: calendar, budget: small)
+        _ = try await TopicDigestService.organize(sentences: badSentences, model: badLabels, calendar: calendar, budget: small)
         check("分段标签数量不符重试耗尽后抛解析错误", false, "应抛错")
     } catch let error as TopicDigestServiceError {
         if case .parsing = error {
@@ -742,6 +744,47 @@ do {
 }
 
 do {
+    // 2026-12-21 提速回归：无纯寒暄候选的窗口跳过模型；含纯寒暄候选的窗口仍交给模型裁决
+    let mixed = [
+        sentence("B1", "我周五前把名单发给你。", at: base),
+        sentence("B2", "嗯。", at: base.addingTimeInterval(5))
+    ]
+    let minLog = CallLog()
+    let contentLog = CallLog()
+    let minModel = TwoStageModel(
+        segment: { user in
+            minLog.record(user)
+            return labelsJSON(Array(repeating: "I", count: promptShortIDs(user).count))
+        },
+        content: { user in
+            contentLog.record(user)
+            return contentJSON(title: "发名单", summary: "我周五前把名单发给你。")
+        }
+    )
+    let minDigest = try await TopicDigestService.organize(sentences: mixed, model: minModel, calendar: calendar)
+    check("含纯寒暄候选的窗口仍调模型，且只忽略纯寒暄、保留有内容句",
+          minLog.count == 1 && contentLog.count == 1
+          && minDigest.topics.first?.sentenceIDs == ["B1"]
+          && minDigest.ignoredSentenceIDs == ["B2"],
+          "seg=\(minLog.count) content=\(contentLog.count) topics=\(minDigest.topics.map(\.sentenceIDs)) ignored=\(String(describing: minDigest.ignoredSentenceIDs))")
+
+    // 预算默认值调整后：120 句×90 字的长输入在默认预算下分窗/分段数量应远小于旧口径（旧口径 120 句要 30+ 段）
+    var fastBudget = TopicDigestBudget()
+    check("默认窗口/内容预算改为 4000 与 360/180",
+          fastBudget.maxWindowCharacters == 4000
+          && fastBudget.reservedOutputCharacters == 360
+          && fastBudget.reservedFeedbackCharacters == 180)
+    let bulk = (0..<120).map { index in
+        sentence("L\(index)", String(repeating: "讲", count: 90), at: base.addingTimeInterval(Double(index) * 5))
+    }
+    let fastWindows = TopicDigestService.makeWindows(sentences: bulk, budget: fastBudget)
+    let fastChunks = TopicDigestService.contentChunks(sentences: bulk, notes: [], budget: fastBudget)
+    check("120 句长输入默认预算下分窗与内容分段均 ≤ 7",
+          fastWindows.count <= 7 && fastChunks.count <= 7,
+          "windows=\(fastWindows.count) chunks=\(fastChunks.count)")
+}
+
+do {
     // 预算切窗：完整请求字符预算（系统指令 + 输出/反馈预留 + 完整性提示 + 原话行）并保留重叠
     let longSentences = (0..<6).map { index in
         sentence("L\(index)", String(repeating: "讲", count: 30), at: base.addingTimeInterval(Double(index) * 5))
@@ -810,8 +853,8 @@ do {
           && merged.topics[0].sentenceIDs == ["W1", "W2"]
           && merged.topics[1].sentenceIDs == ["W3", "W4", "W5"],
           "\(merged.topics.map { ($0.title, $0.sentenceIDs) })")
-    check("识别原话逐窗调用 4 次、每个话题只生成一次内容且只带本话题原话",
-          segLog.count == 4 && contentLog.count == 2
+    check("无纯寒暄候选时跳过识别模型，逐话题各生成一次内容且只带本话题原话",
+          segLog.count == 0 && contentLog.count == 2
           && (contentLog.recorded.first ?? "").contains("主题甲：周五前发名单")
           && (contentLog.recorded.first ?? "").contains("主题甲：北京选五家")
           && !(contentLog.recorded.first ?? "").contains("主题乙"),
@@ -1095,7 +1138,7 @@ do {
     )
     let digest = try await TopicDigestService.organize(sentences: chat, model: model, calendar: calendar, budget: budget)
     check("跨窗合并后内容阶段只调用一次且收到合并后的全部原话",
-          segLog.count == 2 && contentLog.count == 1
+          segLog.count == 0 && contentLog.count == 1
           && (contentLog.recorded.first ?? "").contains("我周五前把名单发给你")
           && (contentLog.recorded.first ?? "").contains("名单不用发了，先取消"),
           "seg=\(segLog.count) content=\(contentLog.count)")
@@ -1137,7 +1180,7 @@ do {
           digest.topics.count == 1
           && digest.topics[0].sentenceIDs == ["M1", "M2", "M3", "M4", "M5"]
           && digest.topics[0].title == "甲方案与乙方案安排"
-          && contentLog.count == 1 && segLog.count == 2
+          && contentLog.count == 1 && segLog.count == 0
           && (digest.reviewNotes ?? []).isEmpty,
           "topics=\(digest.topics.map { ($0.title, $0.sentenceIDs) }) seg=\(segLog.count) content=\(contentLog.count) notes=\(String(describing: digest.reviewNotes))")
 }
@@ -1283,8 +1326,8 @@ do {
           && (digest.ignoredSentenceIDs ?? []).isEmpty
           && digest.topics[0].actionItems.isEmpty,
           "titles=\(digest.topics.map(\.title)) covered=\(covered)")
-    check("三个窗口各分段一次，合并后只生成一次内容",
-          segLog.count == 3 && contentLog.count == 1
+    check("三个窗口无纯寒暄候选时跳过模型，合并后只生成一次内容",
+          segLog.count == 0 && contentLog.count == 1
           && (contentLog.recorded.first ?? "").contains("乙方案我明天确认")
           && (contentLog.recorded.first ?? "").contains("我周五前把甲方案发给你"),
           "seg=\(segLog.count) content=\(contentLog.count)")
@@ -1782,11 +1825,12 @@ do {
     let fullDigest = try await TopicDigestService.organize(
         sentences: chat, model: makeModel(baseSeg, baseContent), calendar: calendar, budget: budget
     )
-    let windowCount = baseSeg.count
+    let windowCount = TopicDigestService.makeWindows(sentences: chat, budget: budget).count
     let topicCount = baseContent.count
     check("断点测试基线：多窗口两场对话",
-          windowCount == 2 && topicCount == 2 && fullDigest.topics.map(\.title) == ["主题甲", "主题乙"],
-          "windows=\(windowCount) topics=\(topicCount) titles=\(fullDigest.topics.map(\.title))")
+          windowCount == 2 && topicCount == 2 && baseSeg.count == 0
+          && fullDigest.topics.map(\.title) == ["主题甲", "主题乙"],
+          "windows=\(windowCount) topics=\(topicCount) seg=\(baseSeg.count) titles=\(fullDigest.topics.map(\.title))")
 
     final class CheckpointBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -1820,8 +1864,8 @@ do {
             sentences: chat, model: makeModel(segLog, contentLog), calendar: calendar, budget: budget,
             checkpoint: afterFirstWindow
         )
-        check("从分段断点续跑：跳过已完成窗口、内容仍逐个生成且结果一致",
-              segLog.count == windowCount - 1 && contentLog.count == topicCount
+        check("从分段断点续跑：跳过已完成窗口（无候选窗口不再调模型）、内容仍逐个生成且结果一致",
+              segLog.count == 0 && contentLog.count == topicCount
               && resumed.topics.map(\.title) == fullDigest.topics.map(\.title)
               && resumed.topics.map(\.sentenceIDs) == fullDigest.topics.map(\.sentenceIDs),
               "seg=\(segLog.count) content=\(contentLog.count)")
@@ -1857,8 +1901,8 @@ do {
         sentences: chat, model: makeModel(segLog, contentLog), calendar: calendar, budget: budget,
         checkpoint: bad
     )
-    check("非法断点被丢弃：窗口与话题全部重算且不混入坏内容",
-          segLog.count == windowCount && contentLog.count == topicCount
+    check("非法断点被丢弃：窗口与话题全部重算（无候选窗口不调模型）且不混入坏内容",
+          segLog.count == 0 && contentLog.count == topicCount
           && resumed.topics.map(\.title) == fullDigest.topics.map(\.title),
           "seg=\(segLog.count) content=\(contentLog.count) titles=\(resumed.topics.map(\.title))")
 }
@@ -1910,12 +1954,22 @@ do {
     let otherDay = sentence("W2", "下个礼拜四开会。", at: base)
     check("期限与证据日期不符仍被拒绝",
           TopicEvidenceGuard.actionEvidenceProblem(text: "参加会议", deadlineText: "下周三", evidence: [otherDay]) != nil)
+    // 真机曾因「下个礼拜三」被抽出「礼拜三」→「周三」（缺「下」），照抄原话的摘要摘录也被判无依据，
+    // 导致该话题每次整理都失败并卡在断点里
+    let nextWeekPhrase = sentence("W0", "我下个礼拜三去上海植物园。", at: base)
+    check("摘要照抄「下个礼拜三」不会因周次前缀被误判无依据",
+          TopicEvidenceGuard.unsupportedSummaryToken(
+              title: "上海植物园",
+              summary: "我下个礼拜三去上海植物园。",
+              sentences: [nextWeekPhrase]
+          ) == nil
+          && TopicEvidenceGuard.semanticTokens(in: "我下个礼拜三去上海植物园。").contains("下个礼拜三"))
 
     var defaults = TopicDigestBudget()
     defaults.maxAttempts = 2
     check("默认预算允许 15 条待办与 280 字汇总",
           defaults.maxActionsPerTopic == 15 && defaults.maxSummaryCharacters == 280)
-    check("整理算法版本升到 5", TopicDigestValidator.currentAlgorithmVersion == 5)
+    check("整理算法版本升到 6", TopicDigestValidator.currentAlgorithmVersion == 6)
     check("内容提示词要求逐项汇总与明确清单一项一条",
           TopicDigestPrompt.contentSystemInstructions.contains("需要跟进的明确清单")
           && TopicDigestPrompt.contentSystemInstructions.contains("一项一条")
@@ -1943,6 +1997,204 @@ do {
           && digest.topics.first?.actionItems.map(\.deadlineText) == ["下周三", "下周四", "下周五前"]
           && !(digest.reviewNotes ?? []).contains(where: { $0.contains("已略去") }),
           "actions=\(String(describing: digest.topics.first?.actionItems)) notes=\(String(describing: digest.reviewNotes))")
+}
+
+do {
+    // v6.1 跨输入内容缓存：原话追加/变化导致整日输入指纹变化时，未受影响的分段与话题直接复用，
+    // 只生成新增部分，避免当天每来一条新录音就把整天重新跑一遍模型。
+    let a1 = sentence("I1", "主题甲：我周五前把名单发给你。", at: base)
+    let a2 = sentence("I2", "主题甲：北京先选五家门店。", at: base.addingTimeInterval(5))
+    let b1 = sentence("I3", "主题乙：明天下午确认报价。", at: base.addingTimeInterval(1200))
+    let b2 = sentence("I4", "主题乙：我周四前回复付款周期。", at: base.addingTimeInterval(1205))
+    let cacheBudget = TopicDigestBudget()
+
+    // 缓存键：同输入稳定；补充要求、完整性提示、段序号、是否分段任一变化都必须 miss
+    let keyBase = TopicDigestFingerprint.makeChunkCacheKey(
+        sentences: [a1], index: 1, segmented: false, algorithmVersion: 6,
+        modelID: "m", extraInstructions: nil, notes: []
+    )
+    check("内容缓存键：同输入稳定",
+          keyBase == TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 1, segmented: false, algorithmVersion: 6,
+              modelID: "m", extraInstructions: nil, notes: []
+          ))
+    check("内容缓存键：补充要求/完整性提示/段序号/是否分段/版本/模型变化都会变化",
+          keyBase != TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 1, segmented: false, algorithmVersion: 6,
+              modelID: "m", extraInstructions: "跨天上下文", notes: []
+          )
+          && keyBase != TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 1, segmented: false, algorithmVersion: 6,
+              modelID: "m", extraInstructions: nil, notes: ["缺第 3 片"]
+          )
+          && keyBase != TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 2, segmented: false, algorithmVersion: 6,
+              modelID: "m", extraInstructions: nil, notes: []
+          )
+          && keyBase != TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 1, segmented: true, algorithmVersion: 6,
+              modelID: "m", extraInstructions: nil, notes: []
+          )
+          && keyBase != TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 1, segmented: false, algorithmVersion: 7,
+              modelID: "m", extraInstructions: nil, notes: []
+          )
+          && keyBase != TopicDigestFingerprint.makeChunkCacheKey(
+              sentences: [a1], index: 1, segmented: false, algorithmVersion: 6,
+              modelID: "other-model", extraInstructions: nil, notes: []
+          ))
+
+    final class CacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [TopicDigestService.OrganizeCheckpoint] = []
+        func add(_ checkpoint: TopicDigestService.OrganizeCheckpoint) {
+            lock.lock(); items.append(checkpoint); lock.unlock()
+        }
+        var last: TopicDigestService.OrganizeCheckpoint? {
+            lock.lock(); defer { lock.unlock() }; return items.last
+        }
+    }
+    let firstContent = CallLog()
+    let firstModel = TwoStageModel(
+        segment: { user in labelsJSON(Array(repeating: "K", count: promptShortIDs(user).count)) },
+        content: { user in
+            firstContent.record(user)
+            if user.contains("名单") || user.contains("门店") {
+                return contentJSON(title: "主题甲", summary: "我周五前把名单发给你，北京先选五家门店。")
+            }
+            return contentJSON(title: "主题乙", summary: "明天下午确认报价，我周四前回复付款周期。")
+        }
+    )
+    let cacheBox = CacheBox()
+    let firstRun = try await TopicDigestService.organize(
+        sentences: [a1, a2, b1, b2], model: firstModel, calendar: calendar, budget: cacheBudget,
+        onCheckpoint: { cacheBox.add($0) }
+    )
+    if let cacheSource = cacheBox.last {
+        check("缓存基线：两个短话题各带内容键与单段缓存",
+              firstRun.topics.map(\.title) == ["主题甲", "主题乙"]
+              && firstContent.count == 2
+              && cacheSource.topics.count == 2 && cacheSource.topics.allSatisfy { $0.key != nil }
+              && cacheSource.chunks.count == 2 && cacheSource.chunks.allSatisfy { $0.key != nil },
+              "topics=\(cacheSource.topics.count) chunks=\(cacheSource.chunks.count) content=\(firstContent.count)")
+
+        // 追加一场新会话（主题丙）：前两个话题内容键完全未变 → 直接复用，不调用模型
+        let c1 = sentence("I5", "主题丙：我周一上午整理合同。", at: base.addingTimeInterval(3000))
+        let appendContent = CallLog()
+        let appendModel = TwoStageModel(
+            segment: { user in labelsJSON(Array(repeating: "K", count: promptShortIDs(user).count)) },
+            content: { user in
+                appendContent.record(user)
+                return contentJSON(title: "主题丙", summary: "我周一上午整理合同。")
+            }
+        )
+        let appended = try await TopicDigestService.organize(
+            sentences: [a1, a2, b1, b2, c1],
+            model: appendModel,
+            calendar: calendar,
+            budget: cacheBudget,
+            cachedChunks: cacheSource.chunks,
+            cachedTopics: cacheSource.topics
+        )
+        check("追加新会话后旧话题直接复用内容缓存，只为新增会话调用一次模型",
+              appended.topics.map(\.title) == ["主题甲", "主题乙", "主题丙"]
+              && appended.topics[0] == firstRun.topics[0]
+              && appended.topics[1] == firstRun.topics[1]
+              && appendContent.count == 1
+              && (appendContent.recorded.first ?? "").contains("主题丙"),
+              "titles=\(appended.topics.map(\.title)) content=\(appendContent.count)")
+
+        // 补充要求变化 → 内容键失效，旧话题不能复用
+        let contextContent = CallLog()
+        let contextModel = TwoStageModel(
+            segment: { user in labelsJSON(Array(repeating: "K", count: promptShortIDs(user).count)) },
+            content: { user in
+                contextContent.record(user)
+                if user.contains("名单") || user.contains("门店") {
+                    return contentJSON(title: "主题甲", summary: "周五前把名单发给你，北京先选五家门店。")
+                }
+                return contentJSON(title: "主题乙", summary: "明天下午确认报价，我周四前回复付款周期。")
+            }
+        )
+        let contextChanged = try await TopicDigestService.organize(
+            sentences: [a1, a2, b1, b2],
+            model: contextModel,
+            calendar: calendar,
+            budget: cacheBudget,
+            extraInstructions: "前一天遗留事项",
+            cachedChunks: cacheSource.chunks,
+            cachedTopics: cacheSource.topics
+        )
+        check("补充要求变化时内容缓存失效并重新生成",
+              contextChanged.topics.count == 2 && contextContent.count == 2,
+              "content=\(contextContent.count)")
+    } else {
+        check("内容缓存基线断点存在", false, "未收到断点")
+    }
+
+    // 长话题追加新段：前面各段按「段序号 + 是否分段」命中缓存，只生成新段并重新汇总
+    let l1 = sentence("L1", "我周五前把名单发给你。", at: base)
+    let l2 = sentence("L2", "北京先选五家门店。", at: base.addingTimeInterval(5))
+    let l3 = sentence("L3", "我周四前回复付款周期。", at: base.addingTimeInterval(10))
+    let l4 = sentence("L4", "下周一整理合同。", at: base.addingTimeInterval(15))
+    var growBudget = TopicDigestBudget()
+    growBudget.maxSentencesPerContentChunk = 2
+    growBudget.maxOverviewBatchSize = 8
+    let growBox = CacheBox()
+    let growModel = TwoStageModel(
+        segment: { user in labelsJSON(Array(repeating: "K", count: promptShortIDs(user).count)) },
+        content: { user in
+            if user.hasPrefix(TopicDigestPrompt.synthesisMarker) {
+                return #"{"title":"名单与合同安排","summary":"我周五前把名单发给你；北京先选五家门店；我周四前回复付款周期；下周一整理合同。"}"#
+            }
+            if user.contains("下周一整理合同") {
+                return contentJSON(title: "合同整理", summary: "下周一整理合同。")
+            }
+            if user.contains("周四前回复付款周期") {
+                return contentJSON(title: "付款周期", summary: "我周四前回复付款周期。")
+            }
+            return contentJSON(title: "名单与门店", summary: "我周五前把名单发给你，北京先选五家门店。")
+        }
+    )
+    let growFirst = try await TopicDigestService.organize(
+        sentences: [l1, l2, l3, l4], model: growModel, calendar: calendar, budget: growBudget,
+        onCheckpoint: { growBox.add($0) }
+    )
+    if let growCache = growBox.last {
+        check("长话题基线：切成 2 段并汇总",
+              growFirst.topics.count == 1 && growCache.chunks.count == 2 && growCache.topics.count == 1
+              && growCache.topics[0].key != nil,
+              "chunks=\(growCache.chunks.count) topics=\(growCache.topics.count)")
+
+        let l5 = sentence("L5", "周二上午复盘。", at: base.addingTimeInterval(20))
+        let growCalls = CallLog()
+        let growModel2 = TwoStageModel(
+            segment: { user in labelsJSON(Array(repeating: "K", count: promptShortIDs(user).count)) },
+            content: { user in
+                growCalls.record(user)
+                if user.hasPrefix(TopicDigestPrompt.synthesisMarker) {
+                    return #"{"title":"名单、付款与合同","summary":"我周五前把名单发给你；北京先选五家门店；我周四前回复付款周期；下周一整理合同；周二上午复盘。"}"#
+                }
+                return contentJSON(title: "复盘安排", summary: "周二上午复盘。")
+            }
+        )
+        let grew = try await TopicDigestService.organize(
+            sentences: [l1, l2, l3, l4, l5],
+            model: growModel2,
+            calendar: calendar,
+            budget: growBudget,
+            cachedChunks: growCache.chunks,
+            cachedTopics: growCache.topics
+        )
+        check("长话题追加新段：旧段命中缓存，只调用 1 次新段 + 1 次汇总",
+              growCalls.count == 2
+              && growCalls.recorded.contains(where: { $0.contains("【分段整理】") && $0.contains("周二上午复盘") })
+              && growCalls.recorded.contains(where: { $0.hasPrefix(TopicDigestPrompt.synthesisMarker) && $0.contains("[P3]") })
+              && grew.topics.count == 1 && grew.topics[0].summary.contains("复盘"),
+              "calls=\(growCalls.count) summary=\(grew.topics.first?.summary ?? "")")
+    } else {
+        check("长话题内容缓存基线断点存在", false, "未收到断点")
+    }
 }
 
 print()

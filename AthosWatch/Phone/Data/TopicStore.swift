@@ -793,6 +793,11 @@ final class TopicStore: ObservableObject {
                 if let resumed {
                     LinkLog.write("话题：从断点继续 \(key)：已完成分段 \(resumed.partitions.count) 段、话题内容 \(resumed.topics.count) 个")
                 }
+                // 跨输入内容缓存：当日新增/重转导致指纹变化、断点失效时，未受影响的分段/话题仍可复用
+                let contentCache = loadContentCache(dayKey: key, modelID: modelID)
+                if resumed == nil && (!contentCache.chunks.isEmpty || !contentCache.topics.isEmpty) {
+                    LinkLog.write("话题：内容缓存可用 \(key)：分段 \(contentCache.chunks.count) 段、话题 \(contentCache.topics.count) 个")
+                }
                 let digest = try await TopicDigestService.organize(
                     sentences: currentSentences,
                     sessionStatuses: statuses,
@@ -807,6 +812,8 @@ final class TopicStore: ObservableObject {
                         }
                     },
                     checkpoint: resumed,
+                    cachedChunks: contentCache.chunks,
+                    cachedTopics: contentCache.topics,
                     onCheckpoint: { [weak self] checkpoint in
                         Task { @MainActor in
                             self?.saveCheckpoint(checkpoint, dayKey: key, fingerprint: fingerprintBefore, modelID: modelID)
@@ -912,10 +919,83 @@ final class TopicStore: ObservableObject {
         var checkpoint: TopicDigestService.OrganizeCheckpoint
     }
 
+    /// 跨输入复用的内容缓存（按内容键）：当日新增/重转原话时整日输入指纹变化、运行断点失效，
+    /// 但未受影响的分段与话题内容仍可按键直接复用，避免每来一条新录音就把整天重新跑一遍模型。
+    private struct StoredContentCache: Codable {
+        var dayKey: String
+        var algorithmVersion: Int
+        var modelID: String
+        var chunks: [TopicDigestService.OrganizeCheckpoint.Chunk]
+        var topics: [TopicDigestService.OrganizeCheckpoint.Topic]
+    }
+
     /// 断点文件与 digest 同目录：`topic-organize-checkpoint-<dayKey>.json`（每天一份，互不覆盖）。
     private func checkpointURL(dayKey: String) -> URL {
         storeURL.deletingLastPathComponent()
             .appendingPathComponent("topic-organize-checkpoint-\(dayKey).json")
+    }
+
+    /// 内容缓存与运行断点分开存：整理成功后运行断点会清掉，但内容缓存保留供当天后续新增/重转复用。
+    private func contentCacheURL(dayKey: String) -> URL {
+        storeURL.deletingLastPathComponent()
+            .appendingPathComponent("topic-content-cache-\(dayKey).json")
+    }
+
+    private func loadContentCache(
+        dayKey: String,
+        modelID: String
+    ) -> (chunks: [TopicDigestService.OrganizeCheckpoint.Chunk], topics: [TopicDigestService.OrganizeCheckpoint.Topic]) {
+        guard let data = try? Data(contentsOf: contentCacheURL(dayKey: dayKey)),
+              let stored = try? JSONDecoder().decode(StoredContentCache.self, from: data),
+              stored.dayKey == dayKey,
+              stored.algorithmVersion == Self.algorithmVersion,
+              stored.modelID == modelID else {
+            return ([], [])
+        }
+        return (stored.chunks, stored.topics)
+    }
+
+    /// 把本次断点里新完成的带键条目并入当天内容缓存；同一键覆盖更新，并限制总量防止无限增长。
+    private func updateContentCache(
+        _ checkpoint: TopicDigestService.OrganizeCheckpoint,
+        dayKey: String,
+        modelID: String
+    ) {
+        guard !isDemoMode else { return }
+        var stored: StoredContentCache
+        if let data = try? Data(contentsOf: contentCacheURL(dayKey: dayKey)),
+           let existing = try? JSONDecoder().decode(StoredContentCache.self, from: data),
+           existing.dayKey == dayKey,
+           existing.algorithmVersion == Self.algorithmVersion,
+           existing.modelID == modelID {
+            stored = existing
+        } else {
+            stored = StoredContentCache(
+                dayKey: dayKey,
+                algorithmVersion: Self.algorithmVersion,
+                modelID: modelID,
+                chunks: [],
+                topics: []
+            )
+        }
+        for chunk in checkpoint.chunks where chunk.key != nil {
+            if let index = stored.chunks.lastIndex(where: { $0.key == chunk.key }) {
+                stored.chunks[index] = chunk
+            } else {
+                stored.chunks.append(chunk)
+            }
+        }
+        for topic in checkpoint.topics where topic.key != nil {
+            if let index = stored.topics.lastIndex(where: { $0.key == topic.key }) {
+                stored.topics[index] = topic
+            } else {
+                stored.topics.append(topic)
+            }
+        }
+        if stored.chunks.count > 120 { stored.chunks = Array(stored.chunks.suffix(120)) }
+        if stored.topics.count > 60 { stored.topics = Array(stored.topics.suffix(60)) }
+        guard let data = try? JSONEncoder().encode(stored) else { return }
+        try? data.write(to: contentCacheURL(dayKey: dayKey), options: .atomic)
     }
 
     /// 只有同一天、同一输入指纹、同一算法版本、同一模型的断点才会被继续使用；
@@ -954,6 +1034,8 @@ final class TopicStore: ObservableObject {
         )
         guard let data = try? JSONEncoder().encode(stored) else { return }
         try? data.write(to: checkpointURL(dayKey: dayKey), options: .atomic)
+        // 同时把新完成的内容条目并入当天内容缓存（与运行断点分开存，整理成功后仍保留）
+        updateContentCache(checkpoint, dayKey: dayKey, modelID: modelID)
     }
 
     private func clearCheckpoint(dayKey: String) {
